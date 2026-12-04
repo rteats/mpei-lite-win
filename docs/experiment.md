@@ -11,7 +11,7 @@ Evaluate a minimal-overhead Rust/Win32 desktop client for MPEI Lite. This is an 
 - BARS authentication, subjects, grades, grade calculator and grade-change detection.
 - Mail inbox, sent, search, composition and attachments.
 - Settings, diagnostics and application updates.
-- Exclude campus map and Android-specific widgets. Desktop notifications and toggleable background execution are included; detailed polling and notification policy remain undecided.
+- Exclude campus map and Android-specific widgets. Desktop notifications and toggleable background execution are included; adaptive power-aware synchronization and independent service notification toggles are agreed; exact intervals await profiling.
 - Traditional native Windows appearance.
 
 ## Compatibility and distribution
@@ -29,7 +29,7 @@ For a release build showing a cached schedule, without an active browser session
 
 ## Architecture
 
-See ADRs 0001–0004. The Rust core is independent of Win32. No Android changes during this experiment; shared behavior and regression contracts first, shared implementation later if justified.
+See ADRs 0001–0005. The Rust core is independent of Win32. No Android changes during this experiment; shared behavior and regression contracts first, shared implementation later if justified.
 
 ## Core implementation constraints
 
@@ -47,7 +47,7 @@ See ADRs 0001–0004. The Rust core is independent of Win32. No Android changes 
 - Information density is determined by human usability testing, not by minimizing whitespace or copying mobile constraints.
 - Prefer OS-provided visual styles, including dark mode wherever supported without a custom renderer; full dark mode is not guaranteed by Win32. Respect high contrast. Investigate documented OS capabilities first; unsupported cases remain open. See [Microsoft guidance](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/ui/apply-windows-themes).
 - Single resizable/maximizable window; restore size and position, preserve service state on tab changes, prevent independent duplicate instances, open Schedule by default, initialize other services on demand.
-- Closing the main window keeps the application running in the background by default; this behavior must be toggleable. Explicit exit terminates the application. Background polling and tray details remain open.
+- Closing the main window keeps the application running in the background by default; this behavior must be toggleable. Explicit exit terminates the application. Adaptive background policy is agreed; exact cadence and tray details remain open.
 - Russian UI initially, strings separate from business logic.
 - Keyboard: Ctrl+1/2/3 select services; Ctrl+F contextual search; Ctrl+R refresh; Ctrl+Tab next service; Ctrl+Shift+Tab previous service; Esc closes dialogs; Alt+F4 follows normal window-close behavior.
 
@@ -57,4 +57,4 @@ Evaluate startup and resource use relative to JVM alternatives, reliable univers
 
 ## Open decisions
 
-Precise feature behavior and API contracts, authentication fallback, storage and offline semantics, tray and notification policy, dark-mode feasibility, performance measurement, build and update mechanics, and implementation order.
+Storage and security, remaining API details, WebView2 runtime handling, tray details, dark-mode feasibility, performance measurement, build and update mechanics, and implementation order. See [Schedule](schedule-contract.md), [BARS](bars-contract.md), and [Mail](mail-contract.md) behavior contracts.
