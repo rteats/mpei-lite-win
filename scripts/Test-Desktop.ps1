@@ -404,13 +404,17 @@ function Test-NativeSchedule {
                 if ($candidate -ne [IntPtr]::Zero) {
                     $ownerPid = 0
                     [void][DesktopSmoke]::GetWindowThreadProcessId($candidate, [ref]$ownerPid)
-                    if ($ownerPid -eq $app.Id -and [DesktopSmoke]::GetDlgItem($candidate, 1) -ne [IntPtr]::Zero) { return $candidate }
+                    $ok = [DesktopSmoke]::GetDlgItem($candidate, 1)
+                    if ($ownerPid -eq $app.Id -and [DesktopSmoke]::IsWindowVisible($candidate) -and
+                        $ok -ne [IntPtr]::Zero -and [DesktopSmoke]::IsWindowVisible($ok)) { return $candidate }
                 }
             } while ($candidate -ne [IntPtr]::Zero)
         } 'Failed schedule preference write was not reported during close'
         Assert (!$app.HasExited) 'Shutdown must wait for acknowledgment of the failure'
-        [void][DesktopSmoke]::Send($warning, 0x0111, 1)
-        Assert ($app.WaitForExit(5000) -and $app.ExitCode -eq 0) 'Application did not close after acknowledging the write failure'
+        $ok = [DesktopSmoke]::GetDlgItem($warning, 1)
+        Assert ([DesktopSmoke]::PostMessage($warning, 0x0111, [IntPtr]1, $ok)) 'Could not acknowledge the save warning'
+        [void](Wait-Until { ![DesktopSmoke]::IsWindowVisible($warning) } 'The save warning did not dismiss')
+        Assert ($app.WaitForExit(5000) -and $app.ExitCode -eq 0) 'Application did not close after dismissing the write warning'
         Assert ((Get-Content -LiteralPath $previousProfile -Raw).Contains('Alias B')) 'The prior preferences were not preserved'
         'Windows native schedule smoke passed.'
     } finally {
