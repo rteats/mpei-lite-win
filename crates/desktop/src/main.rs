@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod schedule_work;
 mod ui;
 mod work;
 

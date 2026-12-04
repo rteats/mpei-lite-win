@@ -115,6 +115,10 @@ impl WeekStart {
         Self::containing(instant.to_offset(moscow).date())
     }
 
+    pub fn current_moscow() -> Self {
+        Self::at_moscow(OffsetDateTime::now_utc())
+    }
+
     pub const fn date(self) -> Date {
         self.0
     }

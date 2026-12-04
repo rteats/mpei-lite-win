@@ -1,5 +1,9 @@
 use crate::work::{COMMIT, Command, Event, VERSION, Worker};
 mod placement;
+mod schedule;
+
+use crate::schedule_work::ScheduleEvent;
+use schedule::SchedulePanel;
 
 use mpei_core::{Settings, SettingsStatus, Stage, WindowPlacement, millis};
 use placement::{capture_placement, restore_placement};
@@ -35,7 +39,7 @@ const EXPORT_STATUS: usize = 104;
 
 const TABS: [PCWSTR; 3] = [w!("Расписание"), w!("БАРС"), w!("Почта")];
 const UNAVAILABLE: [PCWSTR; 3] = [
-    w!("Просмотр расписания пока недоступен."),
+    w!(""),
     w!("Подключение к БАРС пока недоступно."),
     w!("Подключение к университетской почте пока недоступно."),
 ];
@@ -70,6 +74,7 @@ struct Ui {
     description: HWND,
     probe: HWND,
     status: HWND,
+    schedule: SchedulePanel,
     font: Cell<HFONT>,
     prefs: Cell<Option<Preferences>>,
     worker: Worker,
@@ -257,12 +262,19 @@ impl Ui {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
             }
+            let notify_window = window as usize;
+            let schedule_worker = worker.schedule(move || {
+                PostMessageW(notify_window as HWND, WORK_COMPLETE, 0, 0);
+            })?;
+            let schedule = SchedulePanel::create(window, schedule_worker)?;
+            ShowWindow(description, SW_HIDE);
             Some(Self {
                 window,
                 tab,
                 description,
                 probe,
                 status,
+                schedule,
                 font: Cell::new(null_mut()),
                 prefs: Cell::new(None),
                 worker,
@@ -315,6 +327,7 @@ impl Ui {
             SetFocus(self.tab);
             UpdateWindow(self.window);
             SetEvent(self.ready.0);
+            self.schedule.load();
             self.submit(Command::Record(
                 Stage::Started,
                 millis(self.started.elapsed()),
@@ -326,6 +339,12 @@ impl Ui {
         unsafe {
             for event in self.worker.events.try_iter() {
                 match event {
+                    Event::Schedule(ScheduleEvent::Flushed) if self.closing.get() => {
+                        self.finish_close();
+                        break;
+                    }
+                    Event::Schedule(event) if !self.closing.get() => self.schedule.receive(event),
+                    Event::Schedule(_) => {}
                     Event::Loaded(settings, status) => {
                         self.save_placement
                             .set(status != SettingsStatus::Unavailable);
@@ -423,21 +442,40 @@ impl Ui {
             let left = page.left + gap * 2;
             let top = page.top + gap * 2;
             let content_width = (page.right - left).max(0);
+            let content_height = (page.bottom - top).max(0);
+            let strip = scale.px(34);
+            self.schedule
+                .layout(&scale, left, top, content_width, content_height - strip);
             MoveWindow(self.description, left, top, content_width, scale.px(40), 1);
+            let probe_width = scale.px(184);
             MoveWindow(
                 self.probe,
                 left,
-                top + scale.px(54),
-                scale.px(270),
-                scale.px(30),
+                top + content_height - strip,
+                probe_width,
+                scale.px(28),
                 1,
             );
             MoveWindow(
                 self.status,
-                left,
-                top + scale.px(96),
-                content_width,
-                scale.px(70),
+                left + if self.selected.get() == 0 {
+                    probe_width + gap
+                } else {
+                    0
+                },
+                if self.selected.get() == 0 {
+                    top + content_height - strip
+                } else {
+                    top + scale.px(42)
+                },
+                (content_width
+                    - if self.selected.get() == 0 {
+                        probe_width + gap
+                    } else {
+                        0
+                    })
+                .max(0),
+                scale.px(29),
                 1,
             );
         }
@@ -452,6 +490,7 @@ impl Ui {
             for child in [self.tab, self.description, self.probe, self.status] {
                 SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
             }
+            self.schedule.font(font);
             DeleteObject(self.font.replace(font));
         }
     }
@@ -464,7 +503,13 @@ impl Ui {
             if self.selected.replace(index) != index {
                 SendMessageW(self.tab, TCM_SETCURSEL, index, 0);
                 SetWindowTextW(self.description, UNAVAILABLE[index]);
-                ShowWindow(self.probe, if index == 0 { SW_SHOW } else { SW_HIDE });
+                self.schedule.show(index == 0);
+                ShowWindow(
+                    self.description,
+                    if index == 0 { SW_HIDE } else { SW_SHOWNA },
+                );
+                ShowWindow(self.probe, if index == 0 { SW_SHOWNA } else { SW_HIDE });
+                self.layout();
                 SetWindowTextW(self.status, w!(""));
             }
         }
@@ -491,22 +536,37 @@ impl Ui {
 
     unsafe fn close(&self) {
         unsafe {
-            if !self.closing.replace(true) {
-                let placement = capture_placement(self.window);
-                let fallback = self.fallback_placement.get();
-                // Preserve previously saved placement if the fallback was left untouched.
-                if self.save_placement.get() && (fallback.is_none() || placement != fallback) {
-                    self.submit(Command::SaveAndExit(Settings::with_window(placement)));
-                } else {
-                    DestroyWindow(self.window);
-                }
+            if !self.closing.replace(true) && !self.schedule.close() {
+                self.finish_close();
+            }
+        }
+    }
+
+    unsafe fn finish_close(&self) {
+        unsafe {
+            let placement = capture_placement(self.window);
+            let fallback = self.fallback_placement.get();
+            if self.save_placement.get() && (fallback.is_none() || placement != fallback) {
+                self.submit(Command::SaveAndExit(Settings::with_window(placement)));
+            } else {
+                DestroyWindow(self.window);
             }
         }
     }
 
     unsafe fn shortcut(&self, message: &MSG) -> bool {
         unsafe {
-            if message.message != WM_KEYDOWN || GetKeyState(VK_CONTROL as i32) >= 0 {
+            if message.message != WM_KEYDOWN {
+                return false;
+            }
+            if self.selected.get() == 0
+                && !self.closing.get()
+                && message.wParam == VK_RETURN as usize
+                && self.schedule.enter()
+            {
+                return true;
+            }
+            if GetKeyState(VK_CONTROL as i32) >= 0 {
                 return false;
             }
             match message.wParam {
@@ -524,11 +584,15 @@ impl Ui {
                     SetFocus(self.tab);
                 }
                 0x46 => {
-                    SetWindowTextW(self.status, w!("Поиск в этом разделе пока недоступен."));
+                    if self.selected.get() == 0 && !self.closing.get() {
+                        self.schedule.focus_search();
+                    } else {
+                        SetWindowTextW(self.status, w!("Поиск в этом разделе пока недоступен."));
+                    }
                 }
                 0x52 => {
-                    if self.selected.get() == 0 {
-                        self.simulate();
+                    if self.selected.get() == 0 && !self.closing.get() {
+                        self.schedule.refresh();
                     } else {
                         SetWindowTextW(
                             self.status,
@@ -582,8 +646,8 @@ unsafe extern "system" fn window_proc(
                     let info = &mut *(lparam as *mut MINMAXINFO);
                     let scale = Scale::for_window(window);
                     info.ptMinTrackSize = POINT {
-                        x: scale.px(410),
-                        y: scale.px(290),
+                        x: scale.px(560),
+                        y: scale.px(415),
                     };
                 }
                 WM_NOTIFY => {
@@ -596,6 +660,7 @@ unsafe extern "system" fn window_proc(
                     OPEN_SETTINGS if !ui.closing.get() => ui.open_preferences(),
                     EXIT => ui.close(),
                     SIMULATE => ui.simulate(),
+                    id if !ui.closing.get() && ui.schedule.command(id, (wparam >> 16) as u32) => {}
                     _ => return false,
                 },
                 WM_CLOSE => ui.close(),

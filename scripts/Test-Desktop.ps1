@@ -1,6 +1,7 @@
 param(
     [string]$Executable = 'target/release/mpei-lite-win.exe',
-    [switch]$Profile
+    [switch]$Profile,
+    [switch]$ScheduleProfile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -92,6 +93,15 @@ public static class DesktopSmoke
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
     static extern IntPtr ReadTextTimeout(IntPtr hwnd, uint msg, IntPtr wp, System.Text.StringBuilder text,
                                          uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
+    static extern IntPtr WriteTextTimeout(IntPtr hwnd, uint msg, IntPtr wp, string text,
+                                          uint flags, uint timeout, out IntPtr result);
+    public static void WriteText(IntPtr hwnd, string text)
+    {
+        IntPtr result;
+        if (WriteTextTimeout(hwnd, 0xC, IntPtr.Zero, text, 2, 1000, out result) == IntPtr.Zero)
+            throw new Exception("Could not write control text");
+    }
     [DllImport("psapi.dll", SetLastError = true)]
     static extern bool QueryWorkingSet(IntPtr process, IntPtr buffer, int bytes);
     [DllImport("dwmapi.dll")]
@@ -204,6 +214,146 @@ function Open-Settings {
             }
         } while ($candidate -ne [IntPtr]::Zero)
     } 'Native settings dialog did not open'
+}
+
+function Schedule-Control([int]$Id) {
+    $control = [DesktopSmoke]::GetDlgItem($window, $Id)
+    Assert ($control -ne [IntPtr]::Zero) "Missing schedule control $Id"
+    $control
+}
+
+function Schedule-Click([int]$Id) {
+    [void][DesktopSmoke]::Send((Schedule-Control $Id), 0x00F5)
+}
+
+function Write-ScheduleFixture([string]$Root) {
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $moscow = [DateTime]::UtcNow.AddHours(3).Date
+    $monday = $moscow.AddDays(-(([int]$moscow.DayOfWeek + 6) % 7))
+    $group = @{ id = 321; name = 'Synthetic group'; kind = 'group'; description = '' }
+    $room = @{ id = 322; name = 'Synthetic room'; kind = 'room'; description = '' }
+    [void](New-Item -ItemType Directory -Force -Path (Join-Path $Root 'weeks'))
+    $profile = @{ version = 1; data = @{
+        selected = $group
+        favorites = @(@{ target = $group; custom_name = 'Alias A' })
+        recent = @($group, $room)
+    } }
+    $profile | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $Root 'profile.json') -Encoding ASCII
+    foreach ($offset in @(0,-7)) {
+        $start = $monday.AddDays($offset)
+        $key = $start.ToString('yyyy-MM-dd', $culture)
+        $lesson = @{ name = $(if ($offset -eq 0) { 'Cached algebra' } else { 'Historical algebra' });
+            kind = 'lab'; start = '13:45'; end = '15:20'; room = 'Synthetic room'; lecturer = ''; groups = @() }
+        $days = @(foreach ($day in 0..6) {
+            $items = @()
+            if ($day -eq 0) { $items = @($lesson) }
+            @{ date = $start.AddDays($day).ToString('yyyy-MM-dd', $culture); lessons = $items }
+        })
+        @{ version = 1; data = @{ target = $group; week = $key; days = $days; fetched_at_ms = 42 } } |
+            ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $Root "weeks/group-321-$key.json") -Encoding ASCII
+    }
+}
+
+function Assert-WeekText([string]$Expected) {
+    [void](Wait-Until { [DesktopSmoke]::ReadText((Schedule-Control 208)).Contains($Expected) } "Schedule did not render $Expected")
+}
+
+function Test-NativeSchedule {
+    $root = Join-Path $data 'schedule'
+    Write-ScheduleFixture $root
+    $originalProxy = $env:HTTPS_PROXY
+    $originalNoProxy = $env:NO_PROXY
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $socket = $null
+    try {
+        # Hold a CONNECT on a private local port. No request goes to the university
+        # and the release still exercises the same HTTPS and cancellation paths.
+        $listener.Start()
+        $env:HTTPS_PROXY = "http://127.0.0.1:$($listener.LocalEndpoint.Port)"
+        $env:NO_PROXY = ''
+        Start-Desktop
+        Assert-WeekText 'Cached algebra'
+        [void](Wait-Until { $listener.Pending() } 'The asynchronous refresh never opened its HTTPS proxy connection')
+        $socket = $listener.AcceptTcpClient()
+        Assert (![DesktopSmoke]::IsWindowEnabled((Schedule-Control 209))) 'Only refresh should be pending'
+        Assert (([DesktopSmoke]::ReadText((Schedule-Control 213))).Contains('Alias A')) 'Selected target or favorite alias did not restore'
+        Assert ([DesktopSmoke]::IsWindowEnabled((Schedule-Control 202))) 'Search blocked during network refresh'
+        Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 2) 'Favorites and recents were not restored or deduplicated'
+        Schedule-Click 210
+        Assert-WeekText 'Historical algebra'
+        # Old current-week completion must not replace the historical view.
+        $socket.Close()
+        $socket = $null
+        $listener.Stop()
+        Assert-WeekText 'Historical algebra'
+        Schedule-Click 211
+        Assert-WeekText 'Cached algebra'
+        [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209)) } 'Offline retry did not become available')
+        Assert-WeekText 'Cached algebra'
+
+        [DesktopSmoke]::WriteText((Schedule-Control 200), 'Alias A')
+        Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 1) 'Cached favorite-name search did not respond immediately'
+        $category = Schedule-Control 201
+        [void][DesktopSmoke]::Send($category, 0x014E, 3) # Room filter.
+        [void][DesktopSmoke]::Send($window, 0x0111, (201 + 65536)) # CBN_SELCHANGE.
+        Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 0) 'Category filter leaked a favorite from another type'
+        [void][DesktopSmoke]::Send($category, 0x014E, 1)
+        [void][DesktopSmoke]::Send($window, 0x0111, (201 + 65536))
+        Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 1) 'Group filter dropped its favorite'
+        [DesktopSmoke]::WriteText((Schedule-Control 206), 'Alias B')
+        Schedule-Click 207
+        # Close immediately to exercise the FIFO persistence barrier.
+        Stop-Desktop
+        Start-Desktop
+        Assert-WeekText 'Cached algebra'
+        Assert (([DesktopSmoke]::ReadText((Schedule-Control 213))).Contains('Alias B')) 'Custom name did not survive close and restart'
+        [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209)) } 'The refresh action did not recover after restart')
+        [void][DesktopSmoke]::Send((Schedule-Control 203), 0x0186, 1) # LB_SETCURSEL.
+        Schedule-Click 204
+        [void](Wait-Until {
+            ([DesktopSmoke]::ReadText((Schedule-Control 213))).Contains('Synthetic room') -and
+            [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209))
+        } 'Uncached offline target did not expose a retry')
+        Assert (([DesktopSmoke]::ReadText((Schedule-Control 208))).Length -eq 0) 'Uncached target displayed the old target week'
+        [void][DesktopSmoke]::Send((Schedule-Control 203), 0x0186, 0)
+        Schedule-Click 204
+        Assert-WeekText 'Cached algebra'
+        Stop-Desktop
+        if ($ScheduleProfile) {
+            $samples = @(foreach ($iteration in 1..5) {
+                $cachedTimer = [Diagnostics.Stopwatch]::StartNew()
+                Start-Desktop
+                Assert-WeekText 'Cached algebra'
+                $cachedTimer.Stop()
+                [pscustomobject]@{ shell_ms = $launchTimer.ElapsedMilliseconds; cached_week_ms = $cachedTimer.ElapsedMilliseconds }
+                [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209)) } 'Profiling refresh did not settle')
+                if ($iteration -lt 5) { Stop-Desktop }
+            })
+            $app.Refresh()
+            $cpu = $app.TotalProcessorTime
+            $idle = [Diagnostics.Stopwatch]::StartNew()
+            Start-Sleep -Seconds 5
+            $app.Refresh()
+            $idle.Stop()
+            'Schedule release profile (warm OS cache, offline proxy, synthetic week):'
+            [pscustomobject]@{
+                executable_bytes = (Get-Item -LiteralPath $executablePath).Length
+                dpi = [DesktopSmoke]::GetDpiForWindow($window)
+                samples = $samples
+                private_working_set_bytes = [DesktopSmoke]::PrivateWorkingSet($app.Handle)
+                total_working_set_bytes = $app.WorkingSet64
+                idle_ms = $idle.ElapsedMilliseconds
+                idle_cpu_ms = ($app.TotalProcessorTime - $cpu).TotalMilliseconds
+            } | ConvertTo-Json -Depth 4 -Compress
+            Stop-Desktop
+        }
+        'Windows native schedule smoke passed.'
+    } finally {
+        if ($socket) { $socket.Close() }
+        $listener.Stop()
+        $env:HTTPS_PROXY = $originalProxy
+        $env:NO_PROXY = $originalNoProxy
+    }
 }
 
 Assert ((Find-Main) -eq [IntPtr]::Zero) 'Close the existing MPEI Lite Win instance before the smoke test'
@@ -371,6 +521,7 @@ try {
     Assert ((Get-Item -LiteralPath $diagnosticsDirectory) -is [IO.FileInfo]) 'The failure fixture was replaced'
     [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($probe) } 'Failed simulation did not re-enable its action')
     Stop-Desktop
+    Test-NativeSchedule
     'Windows desktop smoke passed.'
 } finally {
     if ($app -and !$app.HasExited) {

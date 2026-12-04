@@ -1,0 +1,754 @@
+//! Native schedule controls and their UI-thread presentation state.
+use super::{Scale, control, wide};
+use crate::schedule_work::{ScheduleEvent, ScheduleWork};
+use mpei_core::schedule::{
+    ScheduleProfile, ScheduleSource, ScheduleState, SearchRequest, Target, TargetKey, TargetType,
+    WeekKey, WeekRequest, WeekStart,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::HFONT;
+use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::w;
+
+const QUERY: usize = 200;
+const CATEGORY: usize = 201;
+const SEARCH: usize = 202;
+const RESULTS: usize = 203;
+const OPEN: usize = 204;
+const FAVORITE: usize = 205;
+const NAME: usize = 206;
+const RENAME: usize = 207;
+const WEEK_TEXT: usize = 208;
+const REFRESH: usize = 209;
+const PREVIOUS: usize = 210;
+const TODAY: usize = 211;
+const NEXT: usize = 212;
+const ACTIVE: usize = 213;
+const WEEK_STATUS: usize = 214;
+const SEARCH_STATUS: usize = 215;
+const TYPES: [Option<TargetType>; 5] = [
+    None,
+    Some(TargetType::Group),
+    Some(TargetType::Lecturer),
+    Some(TargetType::Room),
+    Some(TargetType::Person),
+];
+
+#[derive(Default)]
+struct Model {
+    profile: ScheduleProfile,
+    state: ScheduleState,
+    rows: Vec<Target>,
+    ready: bool,
+    preferences_available: bool,
+    save_failed: bool,
+    week: Option<WeekStart>,
+    pending: Option<WeekRequest>,
+}
+
+pub struct SchedulePanel {
+    work: ScheduleWork,
+    model: RefCell<Model>,
+    visible: Cell<bool>,
+    query_label: HWND,
+    category_label: HWND,
+    query: HWND,
+    category: HWND,
+    search: HWND,
+    results_label: HWND,
+    results: HWND,
+    open: HWND,
+    favorite: HWND,
+    alias_label: HWND,
+    alias: HWND,
+    rename: HWND,
+    search_status: HWND,
+    active: HWND,
+    previous: HWND,
+    today: HWND,
+    next: HWND,
+    refresh: HWND,
+    week_status: HWND,
+    week_text: HWND,
+}
+
+impl SchedulePanel {
+    pub unsafe fn create(window: HWND, work: ScheduleWork) -> Option<Self> {
+        unsafe {
+            let make =
+                |class, text, style, id| control(window, class, text, style | WS_CLIPSIBLINGS, id);
+            let label = |text, id| make(w!("STATIC"), text, 0, id);
+            let button = |text, id| make(w!("BUTTON"), text, WS_TABSTOP, id);
+            let panel = Self {
+                work,
+                model: RefCell::new(Model::default()),
+                visible: Cell::new(true),
+                query_label: label(w!("Поисковый запрос"), 0),
+                query: make(
+                    w!("EDIT"),
+                    w!(""),
+                    WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+                    QUERY,
+                ),
+                category_label: label(w!("Категория"), 0),
+                category: make(
+                    w!("COMBOBOX"),
+                    w!(""),
+                    WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+                    CATEGORY,
+                ),
+                search: button(w!("Найти"), SEARCH),
+                results_label: label(w!("Избранное и недавнее"), 0),
+                results: make(
+                    w!("LISTBOX"),
+                    w!(""),
+                    WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY as u32,
+                    RESULTS,
+                ),
+                open: button(w!("Открыть"), OPEN),
+                favorite: button(w!("В избранное"), FAVORITE),
+                alias_label: label(w!("Имя в избранном"), 0),
+                alias: make(
+                    w!("EDIT"),
+                    w!(""),
+                    WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+                    NAME,
+                ),
+                rename: button(w!("Сохранить"), RENAME),
+                search_status: label(w!("Загрузка сохранённых настроек…"), SEARCH_STATUS),
+                active: label(w!("Расписание не выбрано"), ACTIVE),
+                previous: button(w!("Назад"), PREVIOUS),
+                today: button(w!("Сегодня"), TODAY),
+                next: button(w!("Вперёд"), NEXT),
+                refresh: button(w!("Обновить"), REFRESH),
+                week_status: label(
+                    w!("Выберите группу, преподавателя или аудиторию."),
+                    WEEK_STATUS,
+                ),
+                week_text: make(
+                    w!("EDIT"),
+                    w!(""),
+                    WS_TABSTOP
+                        | WS_BORDER
+                        | WS_VSCROLL
+                        | ES_MULTILINE as u32
+                        | ES_READONLY as u32
+                        | ES_AUTOVSCROLL as u32,
+                    WEEK_TEXT,
+                ),
+            };
+            if panel.controls().iter().any(|control| control.is_null()) {
+                return None;
+            }
+            // The tab paints the page background; keep native page controls
+            // above it while retaining their relative keyboard order.
+            for child in panel.controls().into_iter().rev() {
+                SetWindowPos(
+                    child,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            for label in [
+                w!("Все"),
+                w!("Группы"),
+                w!("Преподаватели"),
+                w!("Аудитории"),
+                w!("Люди"),
+            ] {
+                if SendMessageW(panel.category, CB_ADDSTRING, 0, label as LPARAM) < 0 {
+                    return None;
+                }
+            }
+            SendMessageW(panel.category, CB_SETCURSEL, 0, 0);
+            SendMessageW(panel.query, EM_SETLIMITTEXT, 256, 0);
+            SendMessageW(panel.alias, EM_SETLIMITTEXT, 80, 0);
+            panel.render_actions(&panel.model.borrow(), true);
+            panel.render_week(&panel.model.borrow(), true);
+            Some(panel)
+        }
+    }
+
+    fn controls(&self) -> [HWND; 20] {
+        [
+            self.query_label,
+            self.query,
+            self.category_label,
+            self.category,
+            self.search,
+            self.results_label,
+            self.results,
+            self.open,
+            self.favorite,
+            self.alias_label,
+            self.alias,
+            self.rename,
+            self.search_status,
+            self.active,
+            self.previous,
+            self.today,
+            self.next,
+            self.refresh,
+            self.week_status,
+            self.week_text,
+        ]
+    }
+
+    pub fn load(&self) {
+        self.work.load_profile();
+    }
+    pub fn close(&self) -> bool {
+        self.work.close()
+    }
+
+    pub unsafe fn show(&self, visible: bool) {
+        self.visible.set(visible);
+        for control in self.controls() {
+            unsafe {
+                ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+    }
+    pub unsafe fn font(&self, font: HFONT) {
+        for control in self.controls() {
+            unsafe {
+                SendMessageW(control, WM_SETFONT, font as WPARAM, 1);
+            }
+        }
+    }
+
+    pub unsafe fn layout(&self, scale: &Scale, x: i32, y: i32, width: i32, height: i32) {
+        let pad = scale.px(10);
+        let left = (width * 46 / 100).max(0);
+        let right = (width - left - pad).max(0);
+        let rx = x + left + pad;
+        let bottom = height.max(scale.px(242));
+        let at = |control, x, y, w: i32, h: i32| unsafe {
+            MoveWindow(control, x, y, w.max(0), h.max(0), 1);
+        };
+        let third = left / 3;
+        let half = (left - pad) / 2;
+        let small = scale.px(25);
+        at(self.query_label, x, y, half, small);
+        at(
+            self.category_label,
+            x + half + pad,
+            y,
+            left - half - pad,
+            small,
+        );
+        at(self.query, x, y + scale.px(20), half, small);
+        at(
+            self.category,
+            x + half + pad,
+            y + scale.px(20),
+            left - half - pad,
+            scale.px(150),
+        );
+        at(
+            self.results_label,
+            x,
+            y + scale.px(52),
+            left - third - pad,
+            small,
+        );
+        at(
+            self.search,
+            x + left - third,
+            y + scale.px(48),
+            third,
+            small,
+        );
+        let lower = bottom - scale.px(114);
+        at(
+            self.results,
+            x,
+            y + scale.px(79),
+            left,
+            lower - scale.px(83),
+        );
+        at(self.open, x, y + lower, half, small);
+        at(
+            self.favorite,
+            x + half + pad,
+            y + lower,
+            left - half - pad,
+            small,
+        );
+        at(self.alias_label, x, y + lower + scale.px(30), left, small);
+        at(
+            self.alias,
+            x,
+            y + lower + scale.px(49),
+            left - third - pad,
+            small,
+        );
+        at(
+            self.rename,
+            x + left - third,
+            y + lower + scale.px(49),
+            third,
+            small,
+        );
+        at(
+            self.search_status,
+            x,
+            y + lower + scale.px(79),
+            left,
+            scale.px(35),
+        );
+
+        at(self.active, rx, y, right, scale.px(40));
+        let each = (right - 3 * scale.px(4)) / 4;
+        for (i, button) in [self.previous, self.today, self.next, self.refresh]
+            .into_iter()
+            .enumerate()
+        {
+            at(
+                button,
+                rx + (each + scale.px(4)) * i as i32,
+                y + scale.px(42),
+                each,
+                small,
+            );
+        }
+        at(self.week_status, rx, y + scale.px(73), right, scale.px(38));
+        at(
+            self.week_text,
+            rx,
+            y + scale.px(115),
+            right,
+            bottom - scale.px(115),
+        );
+    }
+
+    fn category(&self) -> Option<TargetType> {
+        let index = unsafe { SendMessageW(self.category, CB_GETCURSEL, 0, 0) };
+        TYPES.get(index as usize).copied().flatten()
+    }
+
+    fn begin_search(&self, model: &mut Model, delay: Duration) {
+        self.work.cancel_search();
+        let query = get_text(self.query, 256);
+        let kind = self.category();
+        if model.ready
+            && let Some(request) = model.state.begin_search(&query, kind, &model.profile)
+        {
+            self.work.search(request, delay);
+        }
+        self.render_results(model);
+    }
+
+    fn begin_week(&self, model: &mut Model, week: WeekStart, force: bool) {
+        let Some(target) = model.profile.selected() else {
+            return;
+        };
+        self.work.cancel_week();
+        model.week = Some(week);
+        let key = WeekKey {
+            target: target.key(),
+            week,
+        };
+        model.pending = model.state.begin_week(key, None, force);
+        if let Some(request) = model.pending {
+            self.work.read_cache(request);
+        }
+        self.render_week(model, true);
+    }
+
+    fn chosen(&self, model: &Model) -> Option<Target> {
+        let index = unsafe { SendMessageW(self.results, LB_GETCURSEL, 0, 0) };
+        model.rows.get(index as usize).cloned()
+    }
+
+    pub fn focus_search(&self) {
+        unsafe {
+            SetFocus(self.query);
+            SendMessageW(self.query, EM_SETSEL, 0, -1);
+        }
+    }
+
+    pub fn refresh(&self) {
+        if let Ok(mut model) = self.model.try_borrow_mut()
+            && let Some(week) = model.week
+            && !model.state.week_pending()
+        {
+            self.begin_week(&mut model, week, true);
+        }
+    }
+
+    pub fn enter(&self) -> bool {
+        let focus = unsafe { GetFocus() };
+        let id = if focus == self.query {
+            SEARCH
+        } else if focus == self.results {
+            OPEN
+        } else if focus == self.alias {
+            RENAME
+        } else {
+            return false;
+        };
+        self.command(id, 0)
+    }
+
+    pub fn command(&self, id: usize, code: u32) -> bool {
+        if !self.visible.get() || !(QUERY..=NEXT).contains(&id) {
+            return false;
+        }
+        let Ok(mut model) = self.model.try_borrow_mut() else {
+            return true;
+        };
+        match (id, code) {
+            (QUERY, EN_CHANGE) => self.begin_search(&mut model, SearchRequest::TYPING_DEBOUNCE),
+            (CATEGORY, CBN_SELCHANGE) | (SEARCH, 0) => {
+                self.begin_search(&mut model, Duration::ZERO)
+            }
+            (RESULTS, LBN_SELCHANGE) => self.render_actions(&model, true),
+            (OPEN, 0) | (RESULTS, LBN_DBLCLK) if model.ready => {
+                if let Some(target) = self.chosen(&model) {
+                    let already = model
+                        .profile
+                        .selected()
+                        .is_some_and(|t| t.key() == target.key());
+                    model.profile.select(target);
+                    self.save_profile(&model);
+                    let current = WeekStart::current_moscow();
+                    if !already || model.week != Some(current) || !model.state.week_pending() {
+                        self.begin_week(&mut model, current, true);
+                    }
+                    self.render_results(&mut model);
+                }
+            }
+            (FAVORITE, 0) | (RENAME, 0) if model.ready => {
+                if let Some(target) = self.chosen(&model) {
+                    if id == FAVORITE {
+                        model.profile.toggle_favorite(target);
+                    } else {
+                        model
+                            .profile
+                            .rename_favorite(target.key(), &get_text(self.alias, 80));
+                    }
+                    self.save_profile(&model);
+                    // Recompute local results immediately with the renamed favorite.
+                    self.begin_search(&mut model, SearchRequest::TYPING_DEBOUNCE);
+                    self.render_week(&model, false);
+                }
+            }
+            (PREVIOUS, 0) | (TODAY, 0) | (NEXT, 0) | (REFRESH, 0) => {
+                if let Some(selected) = model.week {
+                    let current = WeekStart::current_moscow();
+                    let requested = match id {
+                        PREVIOUS => selected.offset(-1),
+                        NEXT => selected.offset(1),
+                        TODAY => Some(current),
+                        _ => Some(selected),
+                    };
+                    if let Some(week) = requested
+                        && (id == REFRESH || week != selected || model.state.week_error().is_some())
+                        && (week != selected || !model.state.week_pending())
+                    {
+                        self.begin_week(&mut model, week, id == REFRESH || week == current);
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn save_profile(&self, model: &Model) {
+        if model.preferences_available {
+            self.work.save_profile(model.profile.clone());
+        }
+    }
+
+    pub fn receive(&self, event: ScheduleEvent) {
+        let Ok(mut model) = self.model.try_borrow_mut() else {
+            return;
+        };
+        match event {
+            ScheduleEvent::Profile(result) => {
+                model.ready = true;
+                model.preferences_available = result.is_ok();
+                model.profile = result.unwrap_or_default();
+                let current = WeekStart::current_moscow();
+                if model.profile.selected().is_some() {
+                    self.begin_week(&mut model, current, true);
+                }
+                self.work.prune(current);
+                self.begin_search(&mut model, Duration::ZERO);
+            }
+            ScheduleEvent::Search(request, result) => {
+                let found = result.as_ref().ok().cloned();
+                let Model { state, profile, .. } = &mut *model;
+                if state.finish_search(request, result, profile) {
+                    if let Some(found) = found {
+                        profile.remember_targets(&found);
+                        self.work.save_index(profile.clone());
+                    }
+                    self.render_results(&mut model);
+                }
+            }
+            ScheduleEvent::Cache(request, result) if model.pending == Some(request) => {
+                if let Ok(Some(week)) = result {
+                    model.state.apply_week_cache(request, week);
+                }
+                if model.state.week_pending() {
+                    if let Some(target) = model
+                        .profile
+                        .selected()
+                        .filter(|t| t.key() == request.key.target)
+                    {
+                        self.work.refresh(request, target.clone());
+                    }
+                } else {
+                    model.pending = None;
+                }
+                self.render_week(&model, true);
+            }
+            ScheduleEvent::Week(request, result) if model.pending == Some(request) => {
+                if model.state.finish_week(request, result) {
+                    model.pending = None;
+                    if let Some(visible) = model.state.visible_week()
+                        && visible.source == ScheduleSource::Network
+                        && model.state.week_error().is_none()
+                    {
+                        self.work.save_week(visible.week.clone());
+                    }
+                    self.render_week(&model, true);
+                }
+            }
+            ScheduleEvent::PreferencesSaved(ok) => {
+                model.save_failed = !ok;
+                self.render_search_status(&model);
+            }
+            _ => {}
+        }
+    }
+
+    fn render_results(&self, model: &mut Model) {
+        let selected = self
+            .chosen(model)
+            .map(|t| t.key())
+            .or_else(|| model.profile.selected().map(Target::key));
+        let query = get_text(self.query, 256);
+        let kind = self.category();
+        let mut keys = HashSet::new();
+        model.rows = if query.trim().is_empty() {
+            model
+                .profile
+                .matching_favorites("", kind)
+                .into_iter()
+                .map(|f| f.target.clone())
+                .chain(
+                    model
+                        .profile
+                        .recent()
+                        .iter()
+                        .filter(|t| kind.is_none_or(|k| k == t.kind))
+                        .cloned(),
+                )
+                .filter(|t| keys.insert(t.key()))
+                .collect()
+        } else {
+            model
+                .state
+                .search_results()
+                .iter()
+                .filter(|t| keys.insert(t.key()))
+                .cloned()
+                .collect()
+        };
+        set(
+            self.results_label,
+            if query.trim().is_empty() {
+                "Избранное и недавнее"
+            } else {
+                "Результаты поиска"
+            },
+        );
+        unsafe {
+            SendMessageW(self.results, LB_RESETCONTENT, 0, 0);
+            for target in &model.rows {
+                let label = format!(
+                    "{} · {}",
+                    display_target(&model.profile, target),
+                    category_name(target.kind)
+                );
+                SendMessageW(
+                    self.results,
+                    LB_ADDSTRING,
+                    0,
+                    wide(&label).as_ptr() as LPARAM,
+                );
+            }
+            let selected = selected
+                .and_then(|key| model.rows.iter().position(|t| t.key() == key))
+                .or_else(|| (!model.rows.is_empty()).then_some(0));
+            if let Some(index) = selected {
+                SendMessageW(self.results, LB_SETCURSEL, index, 0);
+            }
+        }
+        self.render_actions(model, true);
+        self.render_search_status(model);
+    }
+
+    fn render_search_status(&self, model: &Model) {
+        let query = get_text(self.query, 256);
+        let label = if !model.ready {
+            "Загрузка сохранённых настроек…"
+        } else if !model.preferences_available || model.save_failed {
+            "Изменения настроек не сохранены."
+        } else if model.state.search_pending() {
+            "Поиск на сервере… Локальные результаты доступны."
+        } else if model.state.search_error().is_some() {
+            "Сервер недоступен. Повторите поиск."
+        } else if !query.trim().is_empty() && model.rows.is_empty() {
+            "Ничего не найдено."
+        } else {
+            ""
+        };
+        set(self.search_status, label);
+    }
+
+    fn render_actions(&self, model: &Model, reset_alias: bool) {
+        let picked = self.chosen(model);
+        let favorite = picked
+            .as_ref()
+            .and_then(|t| favorite(&model.profile, t.key()));
+        enable(self.open, model.ready && picked.is_some());
+        enable(self.favorite, model.ready && picked.is_some());
+        enable(self.alias, favorite.is_some());
+        enable(self.rename, favorite.is_some());
+        set(
+            self.favorite,
+            if favorite.is_some() {
+                "Убрать из избранного"
+            } else {
+                "В избранное"
+            },
+        );
+        if reset_alias {
+            let value = favorite
+                .filter(|f| f.name() != f.target.name)
+                .map_or("", |f| f.name());
+            set(self.alias, value);
+        }
+    }
+
+    fn render_week(&self, model: &Model, update_text: bool) {
+        let selected = model.profile.selected();
+        let pending = model.state.week_pending();
+        for button in [self.previous, self.today, self.next] {
+            enable(button, selected.is_some());
+        }
+        enable(self.refresh, selected.is_some() && !pending);
+        if let (Some(target), Some(week)) = (selected, model.week) {
+            set(
+                self.active,
+                &format!(
+                    "{}\r\n{} — {}",
+                    display_target(&model.profile, target),
+                    week.date(),
+                    week.sunday()
+                ),
+            );
+        }
+        let visible = model.state.visible_week();
+        let status = match (
+            visible.map(|v| v.source),
+            pending,
+            model.state.week_error().is_some(),
+        ) {
+            (Some(ScheduleSource::Cache), true, _) => "Сохранённая копия. Обновление…",
+            (Some(_), _, true) => "Не удалось обновить. Показаны сохранённые данные.",
+            (Some(ScheduleSource::Cache), _, _) => "Сохранённая копия.",
+            (Some(ScheduleSource::Network), true, _) => "Обновление…",
+            (Some(ScheduleSource::Network), _, _) => "Обновлено с сервера.",
+            (None, true, _) => "Загрузка расписания…",
+            (None, _, true) => "Расписание недоступно. Нажмите «Обновить».",
+            _ => "Выберите группу, преподавателя или аудиторию.",
+        };
+        set(self.week_status, status);
+        if update_text {
+            let mut lines = Vec::new();
+            if let Some(visible) = visible {
+                let mut lessons = 0;
+                for day in &visible.week.days {
+                    if day.lessons.is_empty() {
+                        continue;
+                    }
+                    lines.push(day.date.to_string());
+                    for lesson in &day.lessons {
+                        if lessons >= 150 {
+                            break;
+                        }
+                        lines.push(format!(
+                            "{}–{}  {}  {}  {}",
+                            lesson.start,
+                            lesson.end,
+                            single_line(&lesson.name),
+                            single_line(&lesson.kind),
+                            single_line(&lesson.room)
+                        ));
+                        lessons += 1;
+                    }
+                    if lessons >= 150 {
+                        lines.push("Показаны первые 150 занятий.".into());
+                        break;
+                    }
+                    lines.push(String::new());
+                }
+                if lines.is_empty() {
+                    lines.push("На этой неделе занятий нет.".into());
+                }
+            }
+            set(self.week_text, &lines.join("\r\n"));
+        }
+    }
+}
+
+fn favorite(profile: &ScheduleProfile, key: TargetKey) -> Option<&mpei_core::schedule::Favorite> {
+    profile.favorites().iter().find(|f| f.target.key() == key)
+}
+fn display_target(profile: &ScheduleProfile, target: &Target) -> String {
+    single_line(favorite(profile, target.key()).map_or(target.name.as_str(), |f| f.name()))
+}
+fn category_name(kind: TargetType) -> &'static str {
+    match kind {
+        TargetType::Group => "группа",
+        TargetType::Lecturer => "преподаватель",
+        TargetType::Room => "аудитория",
+        TargetType::Person => "люди",
+    }
+}
+fn single_line(text: &str) -> String {
+    text.chars()
+        .take(150)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+fn set(handle: HWND, text: &str) {
+    unsafe {
+        SetWindowTextW(handle, wide(text).as_ptr());
+    }
+}
+fn enable(handle: HWND, on: bool) {
+    unsafe {
+        EnableWindow(handle, i32::from(on));
+    }
+}
+fn get_text(handle: HWND, limit: usize) -> String {
+    let mut buffer = vec![0; limit + 1];
+    let len = unsafe { GetWindowTextW(handle, buffer.as_mut_ptr(), buffer.len() as i32) };
+    String::from_utf16_lossy(&buffer[..len.max(0) as usize])
+}

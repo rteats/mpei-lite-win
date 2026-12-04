@@ -1,6 +1,6 @@
 # Issue #2: portable schedule core
 
-This is the portable portion of [issue #2](https://github.com/rteats/mpei-lite-win/issues/2). It does not wire native controls, profile Windows, or complete issue #2 on its own.
+This documents the portable core and its Win32 integration for [issue #2](https://github.com/rteats/mpei-lite-win/issues/2). The native view shows a simple selectable week summary; the full timetable grid remains issue #3.
 
 ## Behavioral reference and evidence
 
@@ -19,7 +19,7 @@ On 2026-12-04 the Rust client on the Linux cloud host returned 15 results for a 
 
 ## Windows integration
 
-Keep `ScheduleState` and `ScheduleProfile` on the owner side. Use the existing Tokio runtime for async requests, a blocking worker for `ScheduleStore`, and typed responses posted to the window. No code in this PR calls the transport or filesystem from the UI.
+Keep `ScheduleState` and `ScheduleProfile` on the owner side. Use the existing Tokio runtime for async requests, a blocking worker for `ScheduleStore`, and typed responses posted to the window. The runtime enables both I/O and timers. The UI schedules work and receives typed events; it does not call the transport or filesystem directly. A FIFO disk queue serializes snapshot writes and flushes accepted preferences before a normal close.
 
 1. **Startup:** load the versioned profile from the user's local app data schedule directory. Restore the selected target if present; otherwise show unauthenticated search. Compute the current Monday with `WeekStart::at_moscow`. Prune old week snapshots on a blocking worker, not during redraws.
 2. **Search:** `begin_search` immediately exposes cached matches and returns an optional request. Cancel the previous job and use the 170 ms typing delay; submit and filter changes can dispatch immediately. Apply only the matching completion with `finish_search`; keep offline results on failure. Persist successful discovery with `remember_targets` and `write_search_index` on the blocking worker; save selection, recents and favorites independently via `write_profile`. Use `matching_favorites` for the favorites lane: original name, description, Russian type label, and custom name are case-insensitive substring matches in saved order. Keep the official target and its category/ID intact; `Favorite::name` supplies the display name. Do not fetch solely because focus moved.
@@ -27,6 +27,8 @@ Keep `ScheduleState` and `ScheduleProfile` on the owner side. Use the existing T
 4. **Validate on Windows:** run the existing locked workspace checks, then verify first run, last-target restore, cache-first display, filters/favorites, Moscow date boundaries, offline error and recovery, request supersession, and responsive native controls with delayed requests. Profile startup with cached data and measure the release binary with the integration present. Grid, lesson detail presentation and aliases remain issue #3 work.
 
 Snapshot filenames encode the target category, target ID and Moscow Monday. An invalid, oversized, foreign-key or unsupported version is a miss. A successfully downloaded replacement is written through a synced, unique same-directory temporary file and an atomic rename; errors leave the last good file untouched. Retention keeps the current Monday minus 12 weeks through plus 26 weeks, inclusive.
+
+See the [Windows smoke and cached-startup profile](performance/issue-2-native-schedule.md) for reproduction and the remaining local validation.
 
 ## Review follow-up: persistence and dependency choices
 
