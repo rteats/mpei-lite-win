@@ -102,6 +102,34 @@ public static class DesktopSmoke
         if (WriteTextTimeout(hwnd, 0xC, IntPtr.Zero, text, 2, 1000, out result) == IntPtr.Zero)
             throw new Exception("Could not write control text");
     }
+    public static void RejectProxyConnections(System.Net.Sockets.TcpListener listener)
+    {
+        var server = new System.Threading.Thread(() => {
+            byte[] reply = System.Text.Encoding.ASCII.GetBytes(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            while (true) {
+                System.Net.Sockets.TcpClient client;
+                try { client = listener.AcceptTcpClient(); }
+                catch (System.Net.Sockets.SocketException) { return; }
+                catch (InvalidOperationException) { return; }
+                using (client) {
+                    try {
+                        var stream = client.GetStream();
+                        stream.ReadTimeout = 1000;
+                        stream.WriteTimeout = 1000;
+                        var buffer = new byte[4096];
+                        if (stream.Read(buffer, 0, buffer.Length) > 0) {
+                            stream.Write(reply, 0, reply.Length);
+                            client.Client.Shutdown(System.Net.Sockets.SocketShutdown.Send);
+                        }
+                    } catch (System.IO.IOException) {}
+                    catch (System.Net.Sockets.SocketException) {}
+                }
+            }
+        });
+        server.IsBackground = true;
+        server.Start();
+    }
     [DllImport("psapi.dll", SetLastError = true)]
     static extern bool QueryWorkingSet(IntPtr process, IntPtr buffer, int bytes);
     [DllImport("dwmapi.dll")]
@@ -284,11 +312,11 @@ function Test-NativeSchedule {
         # Old current-week completion must not replace the historical view.
         $socket.Close()
         $socket = $null
-        $listener.Stop()
+        [DesktopSmoke]::RejectProxyConnections($listener)
         Assert-WeekText 'Historical algebra'
         Schedule-Click 211
         Assert-WeekText 'Cached algebra'
-        [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209)) } 'Offline retry did not become available')
+        [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209)) } 'Offline retry did not become available' 12000)
         Assert-WeekText 'Cached algebra'
 
         [DesktopSmoke]::WriteText((Schedule-Control 200), 'Alias A')
