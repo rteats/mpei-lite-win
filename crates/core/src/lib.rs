@@ -1,3 +1,5 @@
+pub mod schedule;
+
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};

@@ -1,0 +1,7 @@
+[
+  {"date":"2026.10.11","beginLesson":"9:20","endLesson":"10:55","discipline":" Воскресный практикум ","auditorium":null,"kindOfWork":null,"lecturer":null,"stream":" А-17-24 ","group":"А-17-24","subGroup":"Подгруппа 1"},
+  {"date":"2026.10.05","beginLesson":"20:30","endLesson":"21:55","discipline":"Эксперимент","auditorium":"В-206","kindOfWork":"лб","lecturer":"Семёнов Алексей"},
+  {"date":"2026.10.05","beginLesson":"20:30","endLesson":"21:55","discipline":"Алгебра"},
+  {"date":"2026.10.05","beginLesson":"9:05","endLesson":"10:10","discipline":"Нестандартное время"},
+  {"date":"2026.10.12","beginLesson":"09:20","endLesson":"10:55","discipline":"Следующая неделя"}
+]
