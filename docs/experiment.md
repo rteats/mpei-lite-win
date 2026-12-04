@@ -29,7 +29,16 @@ For a release build showing a cached schedule, without an active browser session
 
 ## Architecture
 
-See ADRs 0001–0003. The Rust core is independent of Win32. No Android changes during this experiment; shared behavior and regression contracts first, shared implementation later if justified.
+See ADRs 0001–0004. The Rust core is independent of Win32. No Android changes during this experiment; shared behavior and regression contracts first, shared implementation later if justified.
+
+## Core implementation constraints
+
+- Two crates: portable core and desktop executable.
+- Typed in-process API; core owns service state and UI owns presentation state.
+- One shared async runtime; no UI freezes during synchronization or other work. Disable an action while its request is outstanding when appropriate to prevent duplicate submissions; unrelated interactions remain responsive.
+- Behavioral rather than literal port; retain regression cases and sanitized fixtures. CI does not require live university credentials.
+- No Android bindings/builds yet; only necessary platform adapters and lazy service initialization.
+- Initial dependency candidates: windows, tokio, reqwest, serde/serde_json, scraper, chrono, tracing, webview2-com, DPAPI/Credential Manager. Final choice depends on compatibility, security and measured overhead.
 
 ## Desktop interaction
 
@@ -48,4 +57,4 @@ Evaluate startup and resource use relative to JVM alternatives, reliable univers
 
 ## Open decisions
 
-Precise feature behavior, internal API and state, authentication fallback, storage and offline semantics, tray and notification policy, dark-mode feasibility, performance measurement, build and update mechanics, and implementation order.
+Precise feature behavior and API contracts, authentication fallback, storage and offline semantics, tray and notification policy, dark-mode feasibility, performance measurement, build and update mechanics, and implementation order.
