@@ -1,4 +1,6 @@
-use super::{ScheduleProfile, ScheduleWeek, TargetType, WeekKey, WeekStart};
+use super::{
+    ScheduleProfile, ScheduleWeek, Target, TargetType, WeekKey, WeekStart, parse_calendar_date,
+};
 use crate::read_bounded;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs;
@@ -7,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 const VERSION: u32 = 1;
 const PROFILE_LIMIT: u64 = 1_000_000;
+const SEARCH_INDEX_LIMIT: usize = 1_000_000;
 const SNAPSHOT_LIMIT: u64 = 4_000_000;
 
 #[derive(Deserialize, Serialize)]
@@ -42,12 +45,48 @@ impl ScheduleStore {
     pub fn read_profile(&self) -> io::Result<ScheduleProfile> {
         let mut profile = read::<ScheduleProfile>(&self.root.join("profile.json"), PROFILE_LIMIT)?
             .unwrap_or_default();
+        // A missing separate index may be an old profile's embedded index.
+        // Cache I/O must never prevent restoration of user preferences.
+        if let Ok(Some(index)) =
+            read::<Vec<Target>>(&self.search_index_path(), SEARCH_INDEX_LIMIT as u64)
+        {
+            profile.index = index;
+        }
         profile.sanitize();
         Ok(profile)
     }
 
     pub fn write_profile(&self, profile: &ScheduleProfile) -> io::Result<()> {
         write(&self.root.join("profile.json"), profile, PROFILE_LIMIT)
+    }
+
+    /// Persist disposable discovery separately from essential preferences.
+    /// Keep a byte-bounded, newest-first set; a single large record cannot
+    /// crowd out all smaller entries.
+    pub fn write_search_index(&self, profile: &ScheduleProfile) -> io::Result<()> {
+        let overhead = serde_json::to_vec(&Envelope {
+            version: VERSION,
+            data: [(); 0],
+        })?
+        .len();
+        let mut bytes_remaining = SEARCH_INDEX_LIMIT - overhead;
+        let mut entries = Vec::new();
+        for entry in &profile.index {
+            let bytes = serde_json::to_vec(entry)?.len() + usize::from(!entries.is_empty());
+            if bytes <= bytes_remaining {
+                entries.push(entry);
+                bytes_remaining -= bytes;
+            }
+        }
+        write(
+            &self.search_index_path(),
+            &entries,
+            SEARCH_INDEX_LIMIT as u64,
+        )
+    }
+
+    fn search_index_path(&self) -> PathBuf {
+        self.root.join("search-index.json")
     }
 
     /// Run on the blocking worker at startup/date rollover, not on every read.
@@ -112,8 +151,7 @@ fn obsolete(name: &str, current: WeekStart) -> bool {
     {
         return false;
     }
-    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-        .ok()
+    parse_calendar_date(date, b'-')
         .and_then(|date| date.try_into().ok())
         .is_none_or(|week| !current.retains(week))
 }

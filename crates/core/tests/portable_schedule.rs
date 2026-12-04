@@ -1,11 +1,11 @@
-use chrono::NaiveDate;
 use mpei_core::schedule::*;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use time::{Date, Month, OffsetDateTime, format_description::well_known::Rfc3339};
 
-fn date(y: i32, m: u32, d: u32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(y, m, d).unwrap()
+fn date(y: i32, m: u8, d: u8) -> Date {
+    Date::from_calendar_date(y, Month::try_from(m).unwrap(), d).unwrap()
 }
 
 fn week() -> WeekStart {
@@ -116,8 +116,8 @@ fn schedule_wire_preserves_sunday_simultaneous_and_nonstandard_lessons() {
 
 #[test]
 fn sunday_utc_rolls_into_moscow_monday_and_retention_is_inclusive() {
-    let before = chrono::DateTime::parse_from_rfc3339("2026-10-04T20:59:59Z").unwrap();
-    let after = chrono::DateTime::parse_from_rfc3339("2026-10-04T21:00:00Z").unwrap();
+    let before = OffsetDateTime::parse("2026-10-04T20:59:59Z", &Rfc3339).unwrap();
+    let after = OffsetDateTime::parse("2026-10-04T21:00:00Z", &Rfc3339).unwrap();
     assert_eq!(WeekStart::at_moscow(before).date(), date(2026, 9, 28));
     assert_eq!(WeekStart::at_moscow(after), week());
     assert!(week().retains(week().offset(-12).unwrap()));
@@ -314,4 +314,117 @@ fn invalid_or_oversized_cache_cannot_replace_the_last_good_snapshot() {
     oversized.days[0].lessons[0].name = "x".repeat(4_000_001);
     assert!(store.write_week(&oversized).is_err());
     assert_eq!(store.read_week(initial.key()).unwrap(), Some(initial));
+}
+
+#[test]
+fn custom_favorite_names_are_searchable_without_changing_target_identity() {
+    let list = targets();
+    let mut profile = ScheduleProfile::default();
+    profile.remember_targets(&list);
+    profile.toggle_favorite(list[0].clone());
+    profile.rename_favorite(list[0].key(), "Моя любимая группа");
+
+    assert_eq!(profile.local_search("  ЛЮБИМАЯ  ", None), [list[0].clone()]);
+    assert!(
+        profile
+            .local_search("любимая", Some(TargetType::Room))
+            .is_empty()
+    );
+    assert_eq!(profile.local_search("А-17-24", None)[0], list[0]);
+
+    let mut state = ScheduleState::default();
+    let request = state.begin_search("любимая", None, &profile).unwrap();
+    assert!(state.finish_search(request, Ok(vec![list[0].clone()]), &profile));
+    assert_eq!(state.search_results(), &[list[0].clone()]);
+    profile.toggle_favorite(list[0].clone());
+    assert!(profile.local_search("любимая", None).is_empty());
+}
+
+#[test]
+fn discovery_growth_does_not_prevent_saving_essential_preferences() {
+    let dir = Temp::new();
+    let store = ScheduleStore::new(dir.0.clone());
+    let list = targets();
+    let mut profile = ScheduleProfile::default();
+    profile.select(list[0].clone());
+    profile.toggle_favorite(list[0].clone());
+    profile.rename_favorite(list[0].key(), "Мой поток");
+    let discovered: Vec<_> = (1_000..1_750)
+        .map(|id| Target {
+            id,
+            name: format!("Synthetic target {id}"),
+            description: "x".repeat(1_500),
+            kind: TargetType::Group,
+        })
+        .collect();
+    profile.remember_targets(&discovered);
+    store.write_profile(&profile).unwrap();
+    store.write_search_index(&profile).unwrap();
+    let restored = store.read_profile().unwrap();
+    assert_eq!(restored.selected(), Some(&list[0]));
+    assert_eq!(restored.recent(), &[list[0].clone()]);
+    assert_eq!(restored.favorites()[0].name(), "Мой поток");
+}
+
+#[test]
+fn discovered_targets_survive_restart_and_cache_damage_does_not_hide_preferences() {
+    let dir = Temp::new();
+    let store = ScheduleStore::new(dir.0.clone());
+    let list = targets();
+    let mut profile = ScheduleProfile::default();
+    profile.select(list[0].clone());
+    profile.remember_targets(&[list[2].clone()]);
+    store.write_profile(&profile).unwrap();
+    store.write_search_index(&profile).unwrap();
+    assert_eq!(
+        store.read_profile().unwrap().local_search("В-206", None),
+        [list[2].clone()]
+    );
+
+    let index = dir.0.join("search-index.json");
+    fs::remove_file(&index).unwrap();
+    fs::create_dir(&index).unwrap();
+    assert!(store.write_search_index(&profile).is_err());
+    profile.select(list[1].clone());
+    store.write_profile(&profile).unwrap();
+    let restored = store.read_profile().unwrap();
+    assert_eq!(restored.selected(), Some(&list[1]));
+    assert!(restored.local_search("В-206", None).is_empty());
+}
+
+#[test]
+fn original_combined_profile_reads_without_losing_selected_target() {
+    let dir = Temp::new();
+    let store = ScheduleStore::new(dir.0.clone());
+    let list = targets();
+    let old = serde_json::json!({"version":1,"data":{
+        "selected":&list[0], "favorites":[{"target":&list[0],"custom_name":"Мой поток"}],
+        "recent":[&list[0]], "index":[&list[2]]
+    }});
+    fs::write(
+        dir.0.join("profile.json"),
+        serde_json::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+    let profile = store.read_profile().unwrap();
+    assert_eq!(profile.selected(), Some(&list[0]));
+    assert_eq!(profile.favorites()[0].name(), "Мой поток");
+    assert_eq!(profile.local_search("В-206", None), [list[2].clone()]);
+    store.write_search_index(&profile).unwrap();
+    store.write_profile(&profile).unwrap();
+    assert_eq!(store.read_profile().unwrap(), profile);
+}
+
+#[test]
+fn former_week_snapshot_date_strings_are_still_compatible() {
+    let week = sample_week(42);
+    let mut json = serde_json::to_value(&week).unwrap();
+    assert_eq!(json["week"], "2026-10-05");
+    assert_eq!(json["days"][6]["date"], "2026-10-11");
+    assert_eq!(
+        serde_json::from_value::<ScheduleWeek>(json.clone()).unwrap(),
+        week
+    );
+    json["week"] = serde_json::json!("2026-10-06");
+    assert!(serde_json::from_value::<ScheduleWeek>(json).is_err());
 }

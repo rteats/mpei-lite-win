@@ -1,5 +1,7 @@
-use super::{Lesson, ScheduleDay, ScheduleWeek, Target, TargetType, WeekStart, local_time};
-use chrono::NaiveDate;
+use super::{
+    Lesson, ScheduleDay, ScheduleWeek, Target, TargetType, WeekStart, local_time,
+    parse_calendar_date,
+};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -95,8 +97,7 @@ pub fn parse_week(
         serde_json::from_slice(bytes).map_err(|_| RemoteError::InvalidPayload)?;
     let mut by_day: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for class in classes {
-        let date = NaiveDate::parse_from_str(&class.date, "%Y.%m.%d")
-            .map_err(|_| RemoteError::InvalidPayload)?;
+        let date = parse_calendar_date(&class.date, b'.').ok_or(RemoteError::InvalidPayload)?;
         if date < week.date() || date > week.sunday() {
             continue;
         }
@@ -116,8 +117,8 @@ pub fn parse_week(
         by_day.entry(date).or_default().push(Lesson {
             name,
             kind: trimmed(class.kind_of_work),
-            start: start.format("%H:%M").to_string(),
-            end: end.format("%H:%M").to_string(),
+            start: format!("{:02}:{:02}", start.hour(), start.minute()),
+            end: format!("{:02}:{:02}", end.hour(), end.minute()),
             room: trimmed(class.auditorium),
             lecturer: trimmed(class.lecturer),
             groups,

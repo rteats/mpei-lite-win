@@ -4,9 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
+time = { version = "0.3", default-features = false, features = ["serde-human-readable"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls-no-alpn"] }
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

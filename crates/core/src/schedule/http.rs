@@ -56,10 +56,19 @@ pub fn week_url(key: WeekKey) -> Result<Url, RemoteError> {
             &key.target.id.to_string(),
         ]);
     url.query_pairs_mut()
-        .append_pair("start", &key.week.date().format("%Y.%m.%d").to_string())
-        .append_pair("finish", &key.week.sunday().format("%Y.%m.%d").to_string())
+        .append_pair("start", &wire_date(key.week.date()))
+        .append_pair("finish", &wire_date(key.week.sunday()))
         .append_pair("lng", "1");
     Ok(url)
+}
+
+fn wire_date(date: time::Date) -> String {
+    format!(
+        "{:04}.{:02}.{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
 }
 
 /// Unauthenticated MPEI timetable transport. Instantiate lazily, then reuse on

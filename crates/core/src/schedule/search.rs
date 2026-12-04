@@ -140,6 +140,26 @@ pub fn rank_targets(
     recent: &[TargetKey],
     include_unmatched: bool,
 ) -> Vec<Target> {
+    rank_with_favorite_matches(
+        targets,
+        query,
+        kind,
+        favorites,
+        recent,
+        include_unmatched,
+        &HashSet::new(),
+    )
+}
+
+fn rank_with_favorite_matches(
+    targets: &[Target],
+    query: &str,
+    kind: Option<TargetType>,
+    favorites: &[TargetKey],
+    recent: &[TargetKey],
+    include_unmatched: bool,
+    matching_favorites: &HashSet<TargetKey>,
+) -> Vec<Target> {
     let needle = normalize(query);
     let pinned: HashSet<_> = favorites.iter().copied().collect();
     let recent: HashSet<_> = recent.iter().copied().collect();
@@ -149,6 +169,11 @@ pub fn rank_targets(
         .filter(|t| kind.is_none_or(|k| k == t.kind) && seen.insert(t.key()))
         .filter_map(|target| {
             let base = score(target, &needle);
+            let base = if matching_favorites.contains(&target.key()) {
+                base.max(690)
+            } else {
+                base
+            };
             let result = if base < 0 {
                 if !include_unmatched {
                     return None;
@@ -193,7 +218,9 @@ pub struct ScheduleProfile {
     selected: Option<Target>,
     favorites: Vec<Favorite>,
     recent: Vec<Target>,
-    index: Vec<Target>,
+    #[serde(default, skip_serializing)]
+    // Read the original combined format, but no longer write it.
+    pub(super) index: Vec<Target>,
 }
 
 impl ScheduleProfile {
@@ -254,6 +281,28 @@ impl ScheduleProfile {
             .collect();
     }
 
+    /// The Android favorites lane uses case-insensitive substring matching
+    /// and preserves saved order. Empty queries show all favorites of the chosen type.
+    pub fn matching_favorites(&self, query: &str, kind: Option<TargetType>) -> Vec<&Favorite> {
+        let needle = query.trim().to_lowercase();
+        self.favorites
+            .iter()
+            .filter(|favorite| {
+                let target = &favorite.target;
+                kind.is_none_or(|kind| target.kind == kind)
+                    && (needle.is_empty()
+                        || [
+                            target.name.as_str(),
+                            target.description.as_str(),
+                            target.kind.display_name(),
+                            favorite.name(),
+                        ]
+                        .iter()
+                        .any(|field| field.to_lowercase().contains(&needle)))
+            })
+            .collect()
+    }
+
     pub fn local_search(&self, query: &str, kind: Option<TargetType>) -> Vec<Target> {
         if query.trim().is_empty() {
             return Vec::new();
@@ -277,7 +326,12 @@ impl ScheduleProfile {
     ) -> Vec<Target> {
         let pinned: Vec<_> = self.favorites.iter().map(|f| f.target.key()).collect();
         let recent: Vec<_> = self.recent.iter().map(Target::key).collect();
-        rank_targets(candidates, query, kind, &pinned, &recent, remote)
+        let matching = self
+            .matching_favorites(query, kind)
+            .into_iter()
+            .map(|favorite| favorite.target.key())
+            .collect();
+        rank_with_favorite_matches(candidates, query, kind, &pinned, &recent, remote, &matching)
     }
 
     pub(super) fn sanitize(&mut self) {
