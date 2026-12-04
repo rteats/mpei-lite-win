@@ -57,4 +57,4 @@ Evaluate startup and resource use relative to JVM alternatives, reliable univers
 
 ## Open decisions
 
-Storage and security, remaining API details, WebView2 runtime handling, tray details, dark-mode feasibility, performance measurement, build and update mechanics, and implementation order. See [Schedule](schedule-contract.md), [BARS](bars-contract.md), and [Mail](mail-contract.md) behavior contracts.
+Storage format (Q59) and active session maintenance (Q64) pending revised recommendations; see [storage/session research](storage-session-research.md). Other storage/lifecycle requirements agreed in [contract](storage-lifecycle-contract.md). Remaining API details, dark-mode feasibility, performance measurement, build and update mechanics, and implementation order. See [Schedule](schedule-contract.md), [BARS](bars-contract.md), and [Mail](mail-contract.md) behavior contracts.
