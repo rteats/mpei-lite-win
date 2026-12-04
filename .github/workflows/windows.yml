@@ -1,0 +1,79 @@
+name: Windows
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-2022
+    outputs:
+      release_version: ${{ steps.version.outputs.release_version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Regression tests
+        run: cargo test --workspace --locked
+      - name: Audit locked dependencies
+        run: |
+          cargo install cargo-audit --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo audit --deny yanked
+      - name: Test rolling release interruption and recovery
+        shell: powershell
+        run: ./scripts/Test-RollingRelease.ps1
+      - name: Compute Moscow release version
+        id: version
+        if: github.event_name == 'push'
+        run: |
+          $date = [DateTime]::UtcNow.AddHours(3).ToString('yyyy.MM.dd', [Globalization.CultureInfo]::InvariantCulture)
+          $sequence = [long]$env:GITHUB_RUN_NUMBER * 1000 + [long]$env:GITHUB_RUN_ATTEMPT
+          "MPEI_VERSION=$date.$sequence" >> $env:GITHUB_ENV
+          "release_version=$date.$sequence" >> $env:GITHUB_OUTPUT
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Smoke test native release
+        shell: powershell
+        run: ./scripts/Test-Desktop.ps1
+      - uses: actions/upload-artifact@v6
+        if: github.event_name == 'push'
+        with:
+          name: windows-release
+          path: target/release/mpei-lite-win.exe
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    if: github.event_name == 'push'
+    needs: check
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    concurrency:
+      group: rolling-windows-release
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows-release
+          path: release-artifact
+      - name: Publish standalone executable
+        env:
+          RELEASE_VERSION: ${{ needs.check.outputs.release_version }}
+        run: |
+          ./scripts/Publish-RollingRelease.ps1 -Repository $env:GITHUB_REPOSITORY -Commit $env:GITHUB_SHA -Version $env:RELEASE_VERSION -Executable release-artifact/mpei-lite-win.exe

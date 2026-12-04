@@ -1,0 +1,843 @@
+use crate::work::{COMMIT, Command, Event, VERSION, Worker};
+mod placement;
+
+use mpei_core::{Settings, SettingsStatus, Stage, WindowPlacement, millis};
+use placement::{capture_placement, restore_placement};
+use std::cell::{Cell, OnceCell};
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::time::Instant;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::{core::PCWSTR, w};
+
+const CLASS: PCWSTR = w!("MPEI.Lite.Win.Main");
+const TITLE: PCWSTR = w!("МЭИ Лайт");
+const INSTANCE: PCWSTR = w!("Local\\MPEI.Lite.Win.Instance");
+const READY: PCWSTR = w!("Local\\MPEI.Lite.Win.Ready");
+const WORK_COMPLETE: u32 = WM_APP + 1;
+const ACTIVATE: u32 = WM_APP + 2;
+const STARTUP_TIMER: usize = 1;
+const SETTINGS_WAIT_MS: u32 = 200;
+const OPEN_SETTINGS: usize = 100;
+const EXIT: usize = 101;
+const SIMULATE: usize = 102;
+const EXPORT: usize = 103;
+const EXPORT_STATUS: usize = 104;
+
+const TABS: [PCWSTR; 3] = [w!("Расписание"), w!("БАРС"), w!("Почта")];
+const UNAVAILABLE: [PCWSTR; 3] = [
+    w!("Просмотр расписания пока недоступен."),
+    w!("Подключение к БАРС пока недоступно."),
+    w!("Подключение к университетской почте пока недоступно."),
+];
+const RUN_PROBE: PCWSTR = w!("Проверить отзывчивость");
+const PROBE_RUNNING: PCWSTR = w!("Идёт имитация сети и диска…");
+
+thread_local! {
+    static UI: OnceCell<Ui> = const { OnceCell::new() };
+}
+
+struct KernelHandle(HANDLE);
+
+impl Drop for KernelHandle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Preferences {
+    window: HWND,
+    build: HWND,
+    export: HWND,
+    path: HWND,
+    close: HWND,
+    font: HFONT,
+}
+
+struct Ui {
+    window: HWND,
+    tab: HWND,
+    description: HWND,
+    probe: HWND,
+    status: HWND,
+    font: Cell<HFONT>,
+    prefs: Cell<Option<Preferences>>,
+    worker: Worker,
+    ready: KernelHandle,
+    started: Instant,
+    shown: Cell<bool>,
+    save_placement: Cell<bool>,
+    fallback_placement: Cell<Option<WindowPlacement>>,
+    selected: Cell<usize>,
+    running_probe: Cell<bool>,
+    exporting: Cell<bool>,
+    closing: Cell<bool>,
+}
+
+pub fn run() -> bool {
+    let started = Instant::now();
+    // The UI thread owns every HWND. The worker only posts a message after queuing a result.
+    unsafe {
+        let mutex = CreateMutexW(null(), 0, INSTANCE);
+        let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
+        if mutex.is_null() {
+            return false;
+        }
+        let _instance = KernelHandle(mutex);
+        let ready = KernelHandle(CreateEventW(null(), 1, 0, READY));
+        if ready.0.is_null() {
+            return false;
+        }
+        if already_running {
+            if WaitForSingleObject(ready.0, 5000) == WAIT_OBJECT_0 {
+                let window = FindWindowW(CLASS, null());
+                if !window.is_null() {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(window, &mut pid);
+                    AllowSetForegroundWindow(pid);
+                    PostMessageW(window, ACTIVATE, 0, 0);
+                }
+            }
+            return true;
+        }
+
+        let Some(root) = std::env::var_os("LOCALAPPDATA") else {
+            return false;
+        };
+        let Ok(worker) = Worker::new(PathBuf::from(root).join("MPEI Lite Win")) else {
+            return false;
+        };
+        let common = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_TAB_CLASSES,
+        };
+        if InitCommonControlsEx(&common) == 0 {
+            return false;
+        }
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
+            lpszClassName: CLASS,
+            ..zeroed()
+        };
+        if RegisterClassW(&class) == 0 {
+            return false;
+        }
+        let Some(ui) = Ui::create(instance, ready, worker, started) else {
+            return false;
+        };
+        UI.with(|slot| {
+            let _ = slot.set(ui);
+        });
+        UI.with(|slot| {
+            let ui = slot.get().unwrap();
+            if SetTimer(ui.window, STARTUP_TIMER, SETTINGS_WAIT_MS, None) == 0 {
+                ui.show_initial(None);
+            }
+            ui.submit(Command::LoadSettings);
+        });
+
+        let mut message: MSG = zeroed();
+        loop {
+            if let result @ (-1 | 0) = GetMessageW(&mut message, null_mut(), 0, 0) {
+                // Stop the runtime before Windows runs thread-local destructors.
+                UI.with(|slot| {
+                    let ui = slot.get().unwrap();
+                    ui.worker.shutdown();
+                    DeleteObject(ui.font.get());
+                });
+                return result == 0;
+            }
+            let handled = UI.with(|slot| {
+                let ui = slot.get().unwrap();
+                if let Some(prefs) = ui.prefs.get()
+                    && (message.hwnd == prefs.window || IsChild(prefs.window, message.hwnd) != 0)
+                {
+                    return IsDialogMessageW(prefs.window, &message) != 0;
+                }
+                ui.shortcut(&message) || IsDialogMessageW(ui.window, &message) != 0
+            });
+            if !handled {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+}
+
+impl Ui {
+    unsafe fn create(
+        instance: HINSTANCE,
+        ready: KernelHandle,
+        worker: Worker,
+        started: Instant,
+    ) -> Option<Self> {
+        unsafe {
+            let menu = CreateMenu();
+            let application = CreatePopupMenu();
+            if menu.is_null()
+                || application.is_null()
+                || AppendMenuW(application, MF_STRING, OPEN_SETTINGS, w!("&Настройки…")) == 0
+                || AppendMenuW(application, MF_STRING, EXIT, w!("&Выход")) == 0
+                || AppendMenuW(menu, MF_POPUP, application as usize, w!("&Приложение")) == 0
+            {
+                return None;
+            }
+            let window = CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                CLASS,
+                TITLE,
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                null_mut(),
+                menu,
+                instance,
+                null(),
+            );
+            if window.is_null() {
+                return None;
+            }
+            let tab = control(
+                window,
+                WC_TABCONTROLW,
+                w!("Разделы"),
+                WS_TABSTOP | WS_CLIPSIBLINGS,
+                0,
+            );
+            for (index, label) in TABS.iter().enumerate() {
+                let item = TCITEMW {
+                    mask: TCIF_TEXT,
+                    pszText: label.cast_mut(),
+                    ..zeroed()
+                };
+                if SendMessageW(tab, TCM_INSERTITEMW, index, &item as *const _ as LPARAM) == -1 {
+                    return None;
+                }
+            }
+            let description = control(window, w!("STATIC"), UNAVAILABLE[0], WS_CLIPSIBLINGS, 0);
+            let probe = control(
+                window,
+                w!("BUTTON"),
+                RUN_PROBE,
+                WS_TABSTOP | WS_CLIPSIBLINGS,
+                SIMULATE,
+            );
+            let status = control(window, w!("STATIC"), w!(""), WS_CLIPSIBLINGS, 0);
+            if [tab, description, probe, status]
+                .iter()
+                .any(|handle| handle.is_null())
+            {
+                return None;
+            }
+            for child in [description, probe, status] {
+                SetWindowPos(
+                    child,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            Some(Self {
+                window,
+                tab,
+                description,
+                probe,
+                status,
+                font: Cell::new(null_mut()),
+                prefs: Cell::new(None),
+                worker,
+                ready,
+                started,
+                shown: Cell::new(false),
+                save_placement: Cell::new(false),
+                fallback_placement: Cell::new(None),
+                selected: Cell::new(0),
+                running_probe: Cell::new(false),
+                exporting: Cell::new(false),
+                closing: Cell::new(false),
+            })
+        }
+    }
+
+    fn submit(&self, command: Command) {
+        let window = self.window as usize;
+        self.worker.submit(command, move || unsafe {
+            PostMessageW(window as HWND, WORK_COMPLETE, 0, 0);
+        });
+    }
+
+    unsafe fn show_initial(&self, settings: Option<Settings>) {
+        unsafe {
+            if self.shown.replace(true) {
+                return;
+            }
+            KillTimer(self.window, STARTUP_TIMER);
+            let placement = settings.as_ref().and_then(|settings| settings.window);
+            let show = restore_placement(self.window, placement).unwrap_or_else(|| {
+                let scale = Scale::for_window(self.window);
+                SetWindowPos(
+                    self.window,
+                    null_mut(),
+                    0,
+                    0,
+                    scale.px(720),
+                    scale.px(440),
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                SW_SHOWNORMAL
+            });
+            self.update_font();
+            self.layout();
+            ShowWindow(self.window, show);
+            if settings.is_none() {
+                self.fallback_placement.set(capture_placement(self.window));
+            }
+            SetFocus(self.tab);
+            UpdateWindow(self.window);
+            SetEvent(self.ready.0);
+            self.submit(Command::Record(
+                Stage::Started,
+                millis(self.started.elapsed()),
+            ));
+        }
+    }
+
+    unsafe fn receive(&self) {
+        unsafe {
+            for event in self.worker.events.try_iter() {
+                match event {
+                    Event::Loaded(settings, status) => {
+                        self.save_placement
+                            .set(status != SettingsStatus::Unavailable);
+                        if !self.shown.get() {
+                            self.show_initial(Some(settings));
+                            if matches!(
+                                status,
+                                SettingsStatus::Invalid | SettingsStatus::Unavailable
+                            ) {
+                                SetWindowTextW(
+                                    self.status,
+                                    w!("Настройки недоступны. Применён исходный размер окна."),
+                                );
+                            }
+                        } else {
+                            self.submit(Command::Record(
+                                Stage::SettingsLate,
+                                millis(self.started.elapsed()),
+                            ));
+                        }
+                        let stage = match status {
+                            SettingsStatus::Invalid => Some(Stage::SettingsInvalid),
+                            SettingsStatus::Unavailable => Some(Stage::SettingsUnavailable),
+                            _ => None,
+                        };
+                        if let Some(stage) = stage {
+                            self.submit(Command::Record(stage, millis(self.started.elapsed())));
+                        }
+                    }
+                    Event::ProbeFinished(ok) => {
+                        self.running_probe.set(false);
+                        EnableWindow(self.probe, 1);
+                        SetWindowTextW(self.probe, RUN_PROBE);
+                        if self.selected.get() == 0 {
+                            SetWindowTextW(
+                                self.status,
+                                if ok {
+                                    w!("Проверка завершена. Запись добавлена в журнал.")
+                                } else {
+                                    w!("Проверка завершена. Журнал недоступен.")
+                                },
+                            );
+                        }
+                    }
+                    Event::Exported(path) => {
+                        self.exporting.set(false);
+                        if let Some(prefs) = self.prefs.get() {
+                            EnableWindow(prefs.export, 1);
+                            let label = path
+                                .map(|path| wide(&format!("Архив сохранён:\r\n{}", path.display())))
+                                .unwrap_or_else(|| {
+                                    wide("Не удалось сохранить диагностический архив.")
+                                });
+                            SetWindowTextW(prefs.path, label.as_ptr());
+                        }
+                    }
+                    Event::Saved(ok) => {
+                        if !ok {
+                            self.submit(Command::Record(
+                                Stage::SettingsSaveFailed,
+                                millis(self.started.elapsed()),
+                            ));
+                            MessageBoxW(
+                                self.window,
+                                w!("Не удалось сохранить положение окна."),
+                                TITLE,
+                                MB_OK | MB_ICONWARNING,
+                            );
+                        }
+                        DestroyWindow(self.window);
+                        break;
+                    }
+                    Event::Recorded => {}
+                }
+            }
+        }
+    }
+
+    unsafe fn layout(&self) {
+        unsafe {
+            let scale = Scale::for_window(self.window);
+            let mut rect: RECT = zeroed();
+            GetClientRect(self.window, &mut rect);
+            let gap = scale.px(12);
+            let width = (rect.right - 2 * gap).max(0);
+            let height = (rect.bottom - 2 * gap).max(0);
+            MoveWindow(self.tab, gap, gap, width, height, 1);
+            let mut page = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            SendMessageW(self.tab, TCM_ADJUSTRECT, 0, &mut page as *mut _ as LPARAM);
+            let left = page.left + gap * 2;
+            let top = page.top + gap * 2;
+            let content_width = (page.right - left).max(0);
+            MoveWindow(self.description, left, top, content_width, scale.px(40), 1);
+            MoveWindow(
+                self.probe,
+                left,
+                top + scale.px(54),
+                scale.px(270),
+                scale.px(30),
+                1,
+            );
+            MoveWindow(
+                self.status,
+                left,
+                top + scale.px(96),
+                content_width,
+                scale.px(70),
+                1,
+            );
+        }
+    }
+
+    unsafe fn update_font(&self) {
+        unsafe {
+            let font = message_font(self.window);
+            if font.is_null() {
+                return;
+            }
+            for child in [self.tab, self.description, self.probe, self.status] {
+                SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
+            }
+            DeleteObject(self.font.replace(font));
+        }
+    }
+
+    unsafe fn select(&self, index: usize) {
+        unsafe {
+            if index >= TABS.len() {
+                return;
+            }
+            if self.selected.replace(index) != index {
+                SendMessageW(self.tab, TCM_SETCURSEL, index, 0);
+                SetWindowTextW(self.description, UNAVAILABLE[index]);
+                ShowWindow(self.probe, if index == 0 { SW_SHOW } else { SW_HIDE });
+                SetWindowTextW(self.status, w!(""));
+            }
+        }
+    }
+
+    unsafe fn simulate(&self) {
+        unsafe {
+            if self.selected.get() != 0 || self.running_probe.get() || self.closing.get() {
+                return;
+            }
+            self.running_probe.set(true);
+            if GetFocus() == self.probe {
+                SetFocus(self.tab);
+            }
+            EnableWindow(self.probe, 0);
+            SetWindowTextW(self.probe, PROBE_RUNNING);
+            SetWindowTextW(
+                self.status,
+                w!("Можно менять вкладки и размер окна во время проверки."),
+            );
+            self.submit(Command::SimulateRefresh);
+        }
+    }
+
+    unsafe fn close(&self) {
+        unsafe {
+            if !self.closing.replace(true) {
+                let placement = capture_placement(self.window);
+                let fallback = self.fallback_placement.get();
+                // Preserve previously saved placement if the fallback was left untouched.
+                if self.save_placement.get() && (fallback.is_none() || placement != fallback) {
+                    self.submit(Command::SaveAndExit(Settings::with_window(placement)));
+                } else {
+                    DestroyWindow(self.window);
+                }
+            }
+        }
+    }
+
+    unsafe fn shortcut(&self, message: &MSG) -> bool {
+        unsafe {
+            if message.message != WM_KEYDOWN || GetKeyState(VK_CONTROL as i32) >= 0 {
+                return false;
+            }
+            match message.wParam {
+                0x31..=0x33 => {
+                    self.select(message.wParam - 0x31);
+                    SetFocus(self.tab);
+                }
+                key if key == VK_TAB as usize => {
+                    let offset = if GetKeyState(VK_SHIFT as i32) < 0 {
+                        TABS.len() - 1
+                    } else {
+                        1
+                    };
+                    self.select((self.selected.get() + offset) % TABS.len());
+                    SetFocus(self.tab);
+                }
+                0x46 => {
+                    SetWindowTextW(self.status, w!("Поиск в этом разделе пока недоступен."));
+                }
+                0x52 => {
+                    if self.selected.get() == 0 {
+                        self.simulate();
+                    } else {
+                        SetWindowTextW(
+                            self.status,
+                            w!("Обновление в этом разделе пока недоступно."),
+                        );
+                    }
+                }
+                _ => return false,
+            }
+            true
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if message == WM_DESTROY {
+            PostQuitMessage(0);
+            return 0;
+        }
+        if message == WM_CTLCOLORSTATIC {
+            let dc = wparam as HDC;
+            SetBkColor(dc, GetSysColor(COLOR_WINDOW));
+            SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+            return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
+        }
+        let handled = UI.with(|slot| {
+            let Some(ui) = slot.get() else { return false };
+            match message {
+                WM_SIZE => ui.layout(),
+                WM_TIMER if wparam == STARTUP_TIMER => ui.show_initial(None),
+                WM_DPICHANGED => {
+                    let rect = &*(lparam as *const RECT);
+                    ui.update_font();
+                    SetWindowPos(
+                        window,
+                        null_mut(),
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                WM_GETMINMAXINFO => {
+                    let info = &mut *(lparam as *mut MINMAXINFO);
+                    let scale = Scale::for_window(window);
+                    info.ptMinTrackSize = POINT {
+                        x: scale.px(410),
+                        y: scale.px(290),
+                    };
+                }
+                WM_NOTIFY => {
+                    let header = &*(lparam as *const NMHDR);
+                    if header.hwndFrom == ui.tab && header.code == TCN_SELCHANGE {
+                        ui.select(SendMessageW(ui.tab, TCM_GETCURSEL, 0, 0) as usize);
+                    }
+                }
+                WM_COMMAND => match wparam & 0xffff {
+                    OPEN_SETTINGS if !ui.closing.get() => ui.open_preferences(),
+                    EXIT => ui.close(),
+                    SIMULATE => ui.simulate(),
+                    _ => return false,
+                },
+                WM_CLOSE => ui.close(),
+                WORK_COMPLETE => ui.receive(),
+                ACTIVATE => {
+                    if IsIconic(window) != 0 {
+                        ShowWindow(window, SW_RESTORE);
+                    }
+                    SetForegroundWindow(window);
+                }
+                _ => return false,
+            }
+            true
+        });
+        if handled {
+            0
+        } else {
+            DefWindowProcW(window, message, wparam, lparam)
+        }
+    }
+}
+
+// An empty standard dialog template followed by its three zero-terminated fields.
+#[repr(C, align(4))]
+struct PreferencesTemplate {
+    header: DLGTEMPLATE,
+    menu: u16,
+    class: u16,
+    title: u16,
+}
+
+impl Ui {
+    unsafe fn open_preferences(&self) {
+        unsafe {
+            if let Some(prefs) = self.prefs.get() {
+                SetActiveWindow(prefs.window);
+                return;
+            }
+            let template = PreferencesTemplate {
+                header: DLGTEMPLATE {
+                    style: WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER as u32,
+                    dwExtendedStyle: 0,
+                    cdit: 0,
+                    x: 0,
+                    y: 0,
+                    cx: 300,
+                    cy: 138,
+                },
+                menu: 0,
+                class: 0,
+                title: 0,
+            };
+            let dialog = CreateDialogIndirectParamW(
+                GetModuleHandleW(null()),
+                &template.header,
+                self.window,
+                Some(preferences_proc),
+                0,
+            );
+            if dialog.is_null() {
+                SetWindowTextW(self.status, w!("Не удалось открыть настройки."));
+                return;
+            }
+            SetWindowTextW(dialog, w!("Настройки"));
+            let build_text = wide(&format!("Версия {}\r\nКоммит {}", VERSION, COMMIT));
+            let build = control(dialog, w!("STATIC"), build_text.as_ptr(), 0, 0);
+            let export = control(
+                dialog,
+                w!("BUTTON"),
+                w!("Сохранить диагностический архив"),
+                WS_TABSTOP,
+                EXPORT,
+            );
+            let path = control(dialog, w!("STATIC"), w!(""), 0, EXPORT_STATUS);
+            let close = control(
+                dialog,
+                w!("BUTTON"),
+                w!("Закрыть"),
+                WS_TABSTOP,
+                IDCANCEL as usize,
+            );
+            let prefs = Preferences {
+                window: dialog,
+                build,
+                export,
+                path,
+                close,
+                font: message_font(dialog),
+            };
+            if !prefs.font.is_null() {
+                for child in [build, export, path, close] {
+                    SendMessageW(child, WM_SETFONT, prefs.font as WPARAM, 1);
+                }
+            }
+            self.prefs.set(Some(prefs));
+            layout_preferences(prefs);
+            EnableWindow(export, !self.exporting.get() as i32);
+            ShowWindow(dialog, SW_SHOW);
+            SetFocus(if self.exporting.get() { close } else { export });
+        }
+    }
+}
+
+unsafe extern "system" fn preferences_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    _lparam: LPARAM,
+) -> isize {
+    unsafe {
+        UI.with(|slot| {
+            let Some(ui) = slot.get() else { return 0 };
+            let Some(prefs) = ui.prefs.get() else {
+                return 0;
+            };
+            match message {
+                WM_COMMAND if wparam & 0xffff == EXPORT => {
+                    if !ui.exporting.replace(true) {
+                        SetFocus(prefs.close);
+                        EnableWindow(prefs.export, 0);
+                        SetWindowTextW(prefs.path, w!("Сохранение архива…"));
+                        ui.submit(Command::ExportDiagnostics);
+                    }
+                }
+                WM_COMMAND if wparam & 0xffff == IDCANCEL as usize => {
+                    DestroyWindow(window);
+                }
+                WM_CLOSE => {
+                    DestroyWindow(window);
+                }
+                WM_NCDESTROY => {
+                    ui.prefs.set(None);
+                    DeleteObject(prefs.font);
+                    return 0;
+                }
+                WM_SIZE => layout_preferences(prefs),
+                _ => return 0,
+            }
+            1
+        })
+    }
+}
+
+unsafe fn layout_preferences(prefs: Preferences) {
+    unsafe {
+        let scale = Scale::for_window(prefs.window);
+        let mut client: RECT = zeroed();
+        GetClientRect(prefs.window, &mut client);
+        let gap = scale.px(12);
+        let width = (client.right - 2 * gap).max(0);
+        MoveWindow(prefs.build, gap, gap, width, scale.px(44), 1);
+        MoveWindow(
+            prefs.export,
+            gap,
+            scale.px(61),
+            scale.px(265),
+            scale.px(28),
+            1,
+        );
+        MoveWindow(prefs.path, gap, scale.px(98), width, scale.px(69), 1);
+        MoveWindow(
+            prefs.close,
+            client.right - scale.px(110),
+            client.bottom - scale.px(40),
+            scale.px(98),
+            scale.px(28),
+            1,
+        );
+    }
+}
+
+struct Scale(i32);
+
+impl Scale {
+    unsafe fn for_window(window: HWND) -> Self {
+        let dpi = unsafe { GetDpiForWindow(window) };
+        Self(if dpi == 0 { 96 } else { dpi as i32 })
+    }
+
+    fn px(&self, logical: i32) -> i32 {
+        (logical * self.0 + 48) / 96
+    }
+}
+
+unsafe fn message_font(window: HWND) -> HFONT {
+    unsafe {
+        let mut metrics: NONCLIENTMETRICSW = zeroed();
+        metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
+        if SystemParametersInfoForDpi(
+            SPI_GETNONCLIENTMETRICS,
+            metrics.cbSize,
+            (&mut metrics as *mut NONCLIENTMETRICSW).cast(),
+            0,
+            Scale::for_window(window).0 as u32,
+        ) == 0
+        {
+            return null_mut();
+        }
+        CreateFontIndirectW(&metrics.lfMessageFont)
+    }
+}
+
+unsafe fn control(parent: HWND, class: PCWSTR, text: PCWSTR, style: u32, id: usize) -> HWND {
+    unsafe {
+        let child = CreateWindowExW(
+            0,
+            class,
+            text,
+            WS_CHILD | WS_VISIBLE | style,
+            0,
+            0,
+            0,
+            0,
+            parent,
+            id as HMENU,
+            GetModuleHandleW(null()),
+            null(),
+        );
+        SendMessageW(
+            child,
+            WM_SETFONT,
+            GetStockObject(DEFAULT_GUI_FONT) as WPARAM,
+            0,
+        );
+        child
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(text)
+        .encode_wide()
+        .chain([0])
+        .collect()
+}
+
+pub fn show_startup_error() {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            w!("Не удалось запустить приложение."),
+            TITLE,
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
