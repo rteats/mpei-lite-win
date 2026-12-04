@@ -491,6 +491,12 @@ unsafe extern "system" fn window_proc(
             PostQuitMessage(0);
             return 0;
         }
+        if message == WM_CTLCOLORSTATIC {
+            let dc = wparam as HDC;
+            SetBkColor(dc, GetSysColor(COLOR_WINDOW));
+            SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+            return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
+        }
         let handled = UI.with(|slot| {
             let Some(ui) = slot.get() else { return false };
             match message {
