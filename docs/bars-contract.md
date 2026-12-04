@@ -13,6 +13,6 @@ Reference: Android revision [70d3683](https://github.com/rteats/mpei-lite/tree/7
 - Native Windows notifications for newly detected grades, independently toggleable from Mail, click opens relevant discipline. No additional background process.
 - Diagnostics contain safe classified stages/errors and numeric HTTP statuses, never passwords, verification codes, cookies, student IDs or private records.
 
-## Open
+## Background synchronization
 
-Q45 background sync cadence: research Windows energy-efficient scheduling; exact intervals not accepted. See [background synchronization research](background-sync-research.md).
+The adaptive approach is accepted in [ADR 0005](adr/0005-power-aware-background-sync.md). Exact intervals remain subject to energy profiling. See [research](background-sync-research.md).
