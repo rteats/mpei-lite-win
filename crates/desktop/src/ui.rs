@@ -1,5 +1,8 @@
 use crate::work::{COMMIT, Command, Event, VERSION, Worker};
-use mpei_core::{Settings, SettingsStatus, WindowPlacement, millis};
+mod placement;
+
+use mpei_core::{Settings, SettingsStatus, Stage, WindowPlacement, millis};
+use placement::{capture_placement, restore_placement};
 use std::cell::{Cell, OnceCell};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
@@ -22,6 +25,8 @@ const INSTANCE: PCWSTR = w!("Local\\MPEI.Lite.Win.Instance");
 const READY: PCWSTR = w!("Local\\MPEI.Lite.Win.Ready");
 const WORK_COMPLETE: u32 = WM_APP + 1;
 const ACTIVATE: u32 = WM_APP + 2;
+const STARTUP_TIMER: usize = 1;
+const SETTINGS_WAIT_MS: u32 = 200;
 const OPEN_SETTINGS: usize = 100;
 const EXIT: usize = 101;
 const SIMULATE: usize = 102;
@@ -69,6 +74,8 @@ struct Ui {
     worker: Worker,
     ready: KernelHandle,
     started: Instant,
+    shown: Cell<bool>,
+    save_placement: Cell<bool>,
     selected: Cell<usize>,
     running_probe: Cell<bool>,
     exporting: Cell<bool>,
@@ -134,7 +141,13 @@ pub fn run() -> bool {
         UI.with(|slot| {
             let _ = slot.set(ui);
         });
-        UI.with(|slot| slot.get().unwrap().submit(Command::LoadSettings));
+        UI.with(|slot| {
+            let ui = slot.get().unwrap();
+            if SetTimer(ui.window, STARTUP_TIMER, SETTINGS_WAIT_MS, None) == 0 {
+                ui.show_initial(None);
+            }
+            ui.submit(Command::LoadSettings);
+        });
 
         let mut message: MSG = zeroed();
         loop {
@@ -253,6 +266,8 @@ impl Ui {
                 worker,
                 ready,
                 started,
+                shown: Cell::new(false),
+                save_placement: Cell::new(false),
                 selected: Cell::new(0),
                 running_probe: Cell::new(false),
                 exporting: Cell::new(false),
@@ -268,37 +283,65 @@ impl Ui {
         });
     }
 
+    unsafe fn show_initial(&self, placement: Option<WindowPlacement>) {
+        unsafe {
+            if self.shown.replace(true) {
+                return;
+            }
+            KillTimer(self.window, STARTUP_TIMER);
+            let show = restore_placement(self.window, placement).unwrap_or_else(|| {
+                let scale = Scale::for_window(self.window);
+                SetWindowPos(
+                    self.window,
+                    null_mut(),
+                    0,
+                    0,
+                    scale.px(720),
+                    scale.px(440),
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                SW_SHOWNORMAL
+            });
+            self.update_font();
+            self.layout();
+            ShowWindow(self.window, show);
+            SetFocus(self.tab);
+            UpdateWindow(self.window);
+            SetEvent(self.ready.0);
+            self.submit(Command::Record(
+                Stage::Started,
+                millis(self.started.elapsed()),
+            ));
+        }
+    }
+
     unsafe fn receive(&self) {
         unsafe {
             for event in self.worker.events.try_iter() {
                 match event {
                     Event::Loaded(settings, status) => {
-                        let scale = Scale::for_window(self.window);
-                        SetWindowPos(
-                            self.window,
-                            null_mut(),
-                            0,
-                            0,
-                            scale.px(720),
-                            scale.px(440),
-                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                        let show = restore_placement(self.window, settings.window);
-                        self.update_font();
-                        self.layout();
-                        ShowWindow(self.window, show);
-                        SetFocus(self.tab);
-                        UpdateWindow(self.window);
-                        SetEvent(self.ready.0);
-                        self.submit(Command::Visible(millis(self.started.elapsed())));
-                        if matches!(
-                            status,
-                            SettingsStatus::Invalid | SettingsStatus::Unavailable
-                        ) {
-                            SetWindowTextW(
-                                self.status,
-                                w!("Настройки недоступны. Применён исходный размер окна."),
-                            );
+                        // Late geometry does not move a visible window or replace the saved placement.
+                        if !self.shown.get() {
+                            self.save_placement
+                                .set(status != SettingsStatus::Unavailable);
+                            self.show_initial(settings.window);
+                            if matches!(
+                                status,
+                                SettingsStatus::Invalid | SettingsStatus::Unavailable
+                            ) {
+                                SetWindowTextW(
+                                    self.status,
+                                    w!("Настройки недоступны. Применён исходный размер окна."),
+                                );
+                            }
+                        }
+                        let stage = match status {
+                            SettingsStatus::Invalid => Some(Stage::SettingsInvalid),
+                            SettingsStatus::Unavailable => Some(Stage::SettingsUnavailable),
+                            _ => None,
+                        };
+                        if let Some(stage) = stage {
+                            self.submit(Command::Record(stage, millis(self.started.elapsed())));
                         }
                     }
                     Event::ProbeFinished(ok) => {
@@ -330,6 +373,10 @@ impl Ui {
                     }
                     Event::Saved(ok) => {
                         if !ok {
+                            self.submit(Command::Record(
+                                Stage::SettingsSaveFailed,
+                                millis(self.started.elapsed()),
+                            ));
                             MessageBoxW(
                                 self.window,
                                 w!("Не удалось сохранить положение окна."),
@@ -434,9 +481,13 @@ impl Ui {
     unsafe fn close(&self) {
         unsafe {
             if !self.closing.replace(true) {
-                self.submit(Command::SaveAndExit(Settings::with_window(
-                    capture_placement(self.window),
-                )));
+                if self.save_placement.get() {
+                    self.submit(Command::SaveAndExit(Settings::with_window(
+                        capture_placement(self.window),
+                    )));
+                } else {
+                    DestroyWindow(self.window);
+                }
             }
         }
     }
@@ -501,6 +552,7 @@ unsafe extern "system" fn window_proc(
             let Some(ui) = slot.get() else { return false };
             match message {
                 WM_SIZE => ui.layout(),
+                WM_TIMER if wparam == STARTUP_TIMER => ui.show_initial(None),
                 WM_DPICHANGED => {
                     let rect = &*(lparam as *const RECT);
                     ui.update_font();
@@ -757,65 +809,6 @@ unsafe fn control(parent: HWND, class: PCWSTR, text: PCWSTR, style: u32, id: usi
             0,
         );
         child
-    }
-}
-
-unsafe fn capture_placement(window: HWND) -> Option<WindowPlacement> {
-    unsafe {
-        let mut placement = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            ..zeroed()
-        };
-        if GetWindowPlacement(window, &mut placement) == 0 {
-            return None;
-        }
-        let RECT {
-            left,
-            top,
-            right,
-            bottom,
-        } = placement.rcNormalPosition;
-        Some(WindowPlacement {
-            left,
-            top,
-            right,
-            bottom,
-            maximized: placement.showCmd == SW_SHOWMAXIMIZED as u32
-                || placement.flags & WPF_RESTORETOMAXIMIZED != 0,
-        })
-    }
-}
-
-unsafe fn restore_placement(window: HWND, saved: Option<WindowPlacement>) -> i32 {
-    unsafe {
-        let Some(saved) = saved else {
-            return SW_SHOWNORMAL;
-        };
-        let rect = RECT {
-            left: saved.left,
-            top: saved.top,
-            right: saved.right,
-            bottom: saved.bottom,
-        };
-        let valid_size = (200..=16384).contains(&(i64::from(rect.right) - i64::from(rect.left)))
-            && (150..=16384).contains(&(i64::from(rect.bottom) - i64::from(rect.top)));
-        if !valid_size || MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_null() {
-            return SW_SHOWNORMAL;
-        }
-        let mut placement = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            ..zeroed()
-        };
-        if GetWindowPlacement(window, &mut placement) == 0 {
-            return SW_SHOWNORMAL;
-        }
-        placement.rcNormalPosition = rect;
-        placement.showCmd = SW_HIDE as u32;
-        if SetWindowPlacement(window, &placement) != 0 && saved.maximized {
-            SW_SHOWMAXIMIZED
-        } else {
-            SW_SHOWNORMAL
-        }
     }
 }
 

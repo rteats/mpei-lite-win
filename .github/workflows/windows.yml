@@ -10,6 +10,8 @@ permissions:
 jobs:
   check:
     runs-on: windows-2022
+    outputs:
+      release_version: ${{ steps.version.outputs.release_version }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -26,13 +28,18 @@ jobs:
         run: |
           cargo install cargo-audit --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo audit
+          cargo audit --deny yanked
+      - name: Test rolling release interruption and recovery
+        shell: powershell
+        run: ./scripts/Test-RollingRelease.ps1
       - name: Compute Moscow release version
+        id: version
         if: github.event_name == 'push'
         run: |
           $date = [DateTime]::UtcNow.AddHours(3).ToString('yyyy.MM.dd', [Globalization.CultureInfo]::InvariantCulture)
           $sequence = [long]$env:GITHUB_RUN_NUMBER * 1000 + [long]$env:GITHUB_RUN_ATTEMPT
           "MPEI_VERSION=$date.$sequence" >> $env:GITHUB_ENV
+          "release_version=$date.$sequence" >> $env:GITHUB_OUTPUT
       - name: Build release
         run: cargo build --release --locked
       - name: Smoke test native release
@@ -57,62 +64,15 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v7
         with:
           name: windows-release
           path: release-artifact
       - name: Publish standalone executable
+        env:
+          RELEASE_VERSION: ${{ needs.check.outputs.release_version }}
         run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          function Invoke-Gh {
-            $output = & gh @args
-            if ($LASTEXITCODE -ne 0) { throw "GitHub CLI failed with exit code $LASTEXITCODE" }
-            $output
-          }
-          function Rename-Asset($asset, $name) {
-            Invoke-Gh api --method PATCH "$releaseApi/assets/$($asset.id)" -f "name=$name" | Out-Null
-          }
-          function Remove-Asset($asset) {
-            Invoke-Gh api --method DELETE "$releaseApi/assets/$($asset.id)" | Out-Null
-          }
-
-          $releaseApi = "repos/$env:GITHUB_REPOSITORY/releases"
-          $name = 'MPEI-Lite-Win.exe'
-          $backupName = 'MPEI-Lite-Win-previous.exe'
-          $stagedName = 'MPEI-Lite-Win-pending.exe'
-          $head = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($head -ne $env:GITHUB_SHA) { Write-Output 'A newer revision is on main.'; exit 0 }
-
-          $existing = Invoke-Gh api --paginate "${releaseApi}?per_page=100" --jq '.[] | select(.tag_name == "latest") | .id'
-          if (!$existing) {
-            Move-Item -LiteralPath 'release-artifact/mpei-lite-win.exe' -Destination $name
-            Invoke-Gh release create latest $name --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --latest --title 'MPEI Lite Win' --notes 'Standalone Windows x64 build for manual installation.'
-            exit 0
-          }
-
-          $assets = Invoke-Gh api "$releaseApi/$existing/assets" | ConvertFrom-Json
-          $previous = $assets | Where-Object name -eq $name
-          $backup = $assets | Where-Object name -eq $backupName
-          $staged = $assets | Where-Object name -eq $stagedName
-          if ($backup -and !$previous) {
-            Rename-Asset $backup $name
-            $previous = $backup
-          } elseif ($backup) {
-            Remove-Asset $backup
-          }
-          if ($staged) { Remove-Asset $staged }
-
-          Move-Item -LiteralPath 'release-artifact/mpei-lite-win.exe' -Destination $stagedName
-          Invoke-Gh release upload latest $stagedName --repo $env:GITHUB_REPOSITORY
-          $assets = Invoke-Gh api "$releaseApi/$existing/assets" | ConvertFrom-Json
-          $staged = $assets | Where-Object name -eq $stagedName
-          if (!$staged -or $staged.state -ne 'uploaded') { throw 'Staged asset is unavailable' }
-          if ($previous) { Rename-Asset $previous $backupName }
-          try {
-            Rename-Asset $staged $name
-          } catch {
-            if ($previous) { Rename-Asset $previous $name }
-            throw
-          }
-          if ($previous) { Remove-Asset $previous }
+          ./scripts/Publish-RollingRelease.ps1 -Repository $env:GITHUB_REPOSITORY -Commit $env:GITHUB_SHA -Version $env:RELEASE_VERSION -Executable release-artifact/mpei-lite-win.exe

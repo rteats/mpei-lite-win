@@ -28,6 +28,50 @@ public static class DesktopSmoke
     public static extern bool ShowWindow(IntPtr hwnd, int show);
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+        uint code, IntPtr input, int inputSize, IntPtr output, int outputSize,
+        IntPtr bytesReturned, IntPtr overlapped);
+    [StructLayout(LayoutKind.Sequential)]
+    struct Overlapped
+    {
+        public IntPtr Internal, InternalHigh;
+        public long Offset;
+        public IntPtr Event;
+    }
+    // A conflicting open on NTFS waits until this exclusive oplock is released.
+    public sealed class SettingsOplock : IDisposable
+    {
+        readonly System.IO.FileStream file;
+        readonly System.Threading.ManualResetEvent ready = new System.Threading.ManualResetEvent(false);
+        readonly IntPtr overlapped = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Overlapped)));
+        readonly bool pending;
+        public SettingsOplock(string path)
+        {
+            try {
+                file = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.ReadWrite,
+                    System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete, 4096, true);
+                var request = new Overlapped { Event = ready.SafeWaitHandle.DangerousGetHandle() };
+                Marshal.StructureToPtr(request, overlapped, false);
+                if (DeviceIoControl(file.SafeFileHandle, 0x90000, IntPtr.Zero, 0, IntPtr.Zero, 0,
+                    IntPtr.Zero, overlapped) || Marshal.GetLastWin32Error() != 997)
+                    throw new Exception("Could not request the NTFS exclusive settings oplock");
+                pending = true;
+            } catch {
+                Dispose();
+                throw;
+            }
+        }
+        public bool BreakRequested { get { return ready.WaitOne(0); } }
+        public void Dispose()
+        {
+            if (file != null) file.Dispose();
+            if (pending && !ready.WaitOne(1000))
+                throw new Exception("The NTFS oplock did not complete when its file was closed");
+            ready.Dispose();
+            Marshal.FreeHGlobal(overlapped);
+        }
+    }
     [DllImport("user32.dll")]
     public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")]
@@ -113,6 +157,7 @@ function Find-Main {
 }
 
 function Start-Desktop {
+    param([int]$TimeoutMs = 5000)
     $script:launchTimer = [Diagnostics.Stopwatch]::StartNew()
     $startInfo = New-Object Diagnostics.ProcessStartInfo $executablePath
     $startInfo.UseShellExecute = $false
@@ -124,13 +169,34 @@ function Start-Desktop {
             [void][DesktopSmoke]::GetWindowThreadProcessId($candidate, [ref]$ownerPid)
             if ($ownerPid -eq $app.Id) { $candidate }
         }
-    } 'Release did not show a window owned by the launched process'
+    } 'Release did not show a window owned by the launched process' $TimeoutMs
     $launchTimer.Stop()
 }
 
 function Stop-Desktop {
     [void][DesktopSmoke]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
     Assert ($app.WaitForExit(5000) -and $app.ExitCode -eq 0) 'Application did not close normally'
+}
+
+function Read-UiaTabs($Tab, $Window) {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $itemType = [Windows.Automation.ControlType]::TabItem
+    $item = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, $itemType)
+    $tabElement = [Windows.Automation.AutomationElement]::FromHandle($Tab)
+    $windowElement = [Windows.Automation.AutomationElement]::FromHandle($Window)
+    $direct = $tabElement.FindAll([Windows.Automation.TreeScope]::Children, $item)
+    $descendants = $windowElement.FindAll([Windows.Automation.TreeScope]::Descendants, $item)
+    $walker = [Windows.Automation.TreeWalker]::RawViewWalker
+    $raw = @()
+    for ($child = $walker.GetFirstChild($tabElement); $child; $child = $walker.GetNextSibling($child)) {
+        $raw += "$($child.Current.ControlType.ProgrammaticName): $($child.Current.Name)"
+    }
+    @{
+        direct = @($direct | ForEach-Object { $_.Current.Name })
+        descendants = @($descendants | ForEach-Object { $_.Current.Name })
+        raw = $raw
+    }
 }
 
 Assert ((Find-Main) -eq [IntPtr]::Zero) 'Close the existing MPEI Lite Win instance before the smoke test'
@@ -150,6 +216,7 @@ try {
     if ($Profile) {
         $accessibleTabs = [DesktopSmoke]::AccessibleTabs($tab)
         Assert ($accessibleTabs -eq 3) "Expected three named MSAA page tabs, found $accessibleTabs"
+        $uia = Read-UiaTabs $tab $window
         $dark = 1
         $darkFrameResult = [DesktopSmoke]::DwmSetWindowAttribute($window, 20, [ref]$dark, 4)
         if ($darkFrameResult -ge 0) {
@@ -200,6 +267,39 @@ try {
     [void](Wait-Until { ![DesktopSmoke]::IsIconic($window) } 'Second launch did not restore the first window')
     Stop-Desktop
 
+    $settingsFile = Join-Path $data 'settings.json'
+    $savedContents = Get-Content -LiteralPath $settingsFile -Raw
+    $oplock = New-Object DesktopSmoke+SettingsOplock $settingsFile
+    try {
+        Start-Desktop -TimeoutMs 1500
+        $slowSettingsMs = $launchTimer.ElapsedMilliseconds
+        [void](Wait-Until { $oplock.BreakRequested } 'The settings read did not block on the oplock')
+        $slowTab = [DesktopSmoke]::FindClass($window, [IntPtr]::Zero, 'SysTabControl32')
+        [void][DesktopSmoke]::Send($slowTab, 0x0100, 0x27)
+        Assert (([DesktopSmoke]::Send($slowTab, 0x130B)) -eq 1) 'The UI stalled during the settings read'
+        Assert ([DesktopSmoke]::MoveWindow($window, 150, 160, 710, 460, $true)) 'Could not move the shown window'
+        $duringRead = New-Object DesktopSmoke+Rect
+        [void][DesktopSmoke]::GetWindowRect($window, [ref]$duringRead)
+    } finally {
+        $oplock.Dispose()
+    }
+    Start-Sleep -Milliseconds 300
+    $afterRead = New-Object DesktopSmoke+Rect
+    [void][DesktopSmoke]::GetWindowRect($window, [ref]$afterRead)
+    Assert ($afterRead.Equals($duringRead)) 'The late read changed the on-screen window geometry'
+    Stop-Desktop
+    Assert ((Get-Content -LiteralPath $settingsFile -Raw) -eq $savedContents) 'The fallback launch replaced saved placement'
+
+    $oplock = New-Object DesktopSmoke+SettingsOplock $settingsFile
+    try {
+        Start-Desktop -TimeoutMs 1500
+        [void](Wait-Until { $oplock.BreakRequested } 'The second settings read did not block on the oplock')
+        Stop-Desktop
+    } finally {
+        $oplock.Dispose()
+    }
+    Assert ((Get-Content -LiteralPath $settingsFile -Raw) -eq $savedContents) 'Closing during startup replaced saved placement'
+
     Start-Desktop
     $actual = New-Object DesktopSmoke+Rect
     [void][DesktopSmoke]::GetWindowRect($window, [ref]$actual)
@@ -224,9 +324,11 @@ try {
         [pscustomobject]@{
             executable_bytes = (Get-Item -LiteralPath $executablePath).Length
             first_launch_ms = $firstMs
+            blocked_settings_launch_ms = $slowSettingsMs
             warm_launch_ms = $warm
             dpi = $dpi
             accessible_tab_items = $accessibleTabs
+            uia_tab_items = $uia
             dwm_dark_frame_hresult = ('0x{0:X8}' -f $darkFrameResult)
             private_working_set_bytes = [DesktopSmoke]::PrivateWorkingSet($app.Handle)
             working_set_bytes = $app.WorkingSet64
@@ -236,6 +338,23 @@ try {
             handles = $app.HandleCount
         } | ConvertTo-Json
     }
+    Stop-Desktop
+
+    $diagnosticsDirectory = Join-Path $data 'diagnostics'
+    Move-Item -LiteralPath $diagnosticsDirectory -Destination (Join-Path $data 'diagnostics-before-failure')
+    Set-Content -LiteralPath $diagnosticsDirectory -Value 'test fixture blocking diagnostics writes'
+    Start-Desktop
+    $probe = [DesktopSmoke]::GetDlgItem($window, 102)
+    [void][DesktopSmoke]::Send($probe, 0x00F5)
+    Assert (![DesktopSmoke]::IsWindowEnabled($probe)) 'The simulation should disable its action'
+    [void][DesktopSmoke]::Send($window, 0x0111, 100)
+    $dialog = [DesktopSmoke]::FindClass([IntPtr]::Zero, [IntPtr]::Zero, '#32770')
+    $export = [DesktopSmoke]::GetDlgItem($dialog, 103)
+    Assert ($export -ne [IntPtr]::Zero) 'Expected the diagnostic export action'
+    [void][DesktopSmoke]::Send($export, 0x00F5)
+    [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($export) } 'Failed export did not re-enable its action')
+    Assert ((Get-Item -LiteralPath $diagnosticsDirectory) -is [IO.FileInfo]) 'The failure fixture was replaced'
+    [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($probe) } 'Failed simulation did not re-enable its action')
     Stop-Desktop
     'Windows desktop smoke passed.'
 } finally {
