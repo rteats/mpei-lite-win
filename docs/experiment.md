@@ -19,17 +19,17 @@ Evaluate a minimal-overhead Rust/Win32 desktop client for MPEI Lite. This is an 
 - Required: Windows 10 22H2 x64 and Windows 11 x64; Windows 10 1809 is desirable, not required.
 - No initial x86, ARM64, Windows 7/8.1 or Linux target.
 - Proper DPI scaling, keyboard navigation, Cyrillic input and accessibility.
-- Standalone executable, no administrator requirement, no JVM/.NET runtime or bundled browser engine. WebView2 is allowed on demand; missing-runtime handling remains to be decided.
+- Standalone executable, no administrator requirement, no JVM/.NET runtime or bundled browser engine. WebView2 is allowed on demand; if missing, offer official installation and retain native functionality.
 - Per-user local application data and Windows-protected credentials.
 - GitHub Releases; eventual self-update. Installer optional later.
 
 ## Initial optimization targets
 
-For a release build showing a cached schedule, without an active browser session: cold startup <= 500 ms, idle private working set <= 30 MB, executable <= 10 MB, idle CPU near zero. These are investigation targets, not release gates or measured results. Benchmark protocol and reference hardware remain undecided.
+For a release build showing a cached schedule, without an active browser session: cold startup <= 500 ms, idle private working set <= 30 MB, executable <= 10 MB, idle CPU near zero. These are investigation targets, not release gates or measured results. Use the existing Windows 10 development computer and [performance protocol](performance/README.md). No weaker-hardware benchmark or Compose comparison prototype required.
 
 ## Architecture
 
-See ADRs 0001–0005. The Rust core is independent of Win32. No Android changes during this experiment; shared behavior and regression contracts first, shared implementation later if justified.
+See ADRs 0001–0006. The Rust core is independent of Win32. No Android changes during this experiment; shared behavior and regression contracts first, shared implementation later if justified.
 
 ## Core implementation constraints
 
@@ -47,14 +47,14 @@ See ADRs 0001–0005. The Rust core is independent of Win32. No Android changes 
 - Information density is determined by human usability testing, not by minimizing whitespace or copying mobile constraints.
 - Prefer OS-provided visual styles, including dark mode wherever supported without a custom renderer; full dark mode is not guaranteed by Win32. Respect high contrast. Investigate documented OS capabilities first; unsupported cases remain open. See [Microsoft guidance](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/ui/apply-windows-themes).
 - Single resizable/maximizable window; restore size and position, preserve service state on tab changes, prevent independent duplicate instances, open Schedule by default, initialize other services on demand.
-- Closing the main window keeps the application running in the background by default; this behavior must be toggleable. Explicit exit terminates the application. Adaptive background policy is agreed; exact cadence and tray details remain open.
+- Closing the main window keeps the application running in the background by default; this behavior must be toggleable. Explicit exit terminates the application. Adaptive background policy is agreed; exact cadence remains open; tray interactions are agreed in the storage/lifecycle contract.
 - Russian UI initially, strings separate from business logic.
 - Keyboard: Ctrl+1/2/3 select services; Ctrl+F contextual search; Ctrl+R refresh; Ctrl+Tab next service; Ctrl+Shift+Tab previous service; Esc closes dialogs; Alt+F4 follows normal window-close behavior.
 
 ## Experiment success
 
-Evaluate startup and resource use relative to JVM alternatives, reliable university-service behavior, human-assessed everyday usability, and implementation/maintenance complexity. No permanent adoption solely on the basis of memory use.
+Evaluate startup and resource use against the experiment's own targets without requiring a JVM comparison prototype, reliable university-service behavior, human-assessed everyday usability, and implementation/maintenance complexity. No permanent adoption solely on the basis of memory use.
 
 ## Open decisions
 
-Storage format (Q59) and active session maintenance (Q64) pending revised recommendations; see [storage/session research](storage-session-research.md). Other storage/lifecycle requirements agreed in [contract](storage-lifecycle-contract.md). Remaining API details, dark-mode feasibility, performance measurement, build and update mechanics, and implementation order. See [Schedule](schedule-contract.md), [BARS](bars-contract.md), and [Mail](mail-contract.md) behavior contracts.
+Storage and lifecycle are agreed in [contract](storage-lifecycle-contract.md); JSON settings, no database initially and active session maintenance accepted. Remaining API details, dark-mode feasibility, measured performance and sync intervals, build and update mechanics, and implementation order. See [Schedule](schedule-contract.md), [BARS](bars-contract.md), and [Mail](mail-contract.md) behavior contracts.
