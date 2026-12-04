@@ -25,3 +25,20 @@ A schedule target saved by the user for quick access, optionally with a custom d
 
 **Subject alias**:
 A user-defined alternative display name for a subject, distinct from its official name.
+
+### BARS
+
+**BARS student**:
+The student whose own academic records are accessible through the authenticated university account; an account may also have group-management permissions.
+
+**Discipline**:
+An academic subject within a student's semester, with assessment activities and scores.
+
+**Assessment activity**:
+A graded or planned academic task within a discipline, possibly with an assigned weight and academic week.
+
+**Grade change**:
+A newly recorded or corrected grade relative to an earlier snapshot of the same student's semester.
+
+**Academic snapshot**:
+A dated record of the student's academic data as last successfully retrieved from BARS.
