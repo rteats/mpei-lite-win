@@ -342,18 +342,15 @@ impl Ui {
                     Event::Schedule(ScheduleEvent::Flushed { preferences_saved })
                         if self.closing.get() =>
                     {
-                        if !preferences_saved {
-                            MessageBoxW(
-                                self.window,
-                                w!(
-                                    "Не удалось сохранить настройки расписания. Последние изменения могут быть потеряны."
-                                ),
-                                TITLE,
-                                MB_OK | MB_ICONWARNING,
-                            );
+                        if self.schedule.confirm_close(preferences_saved) {
+                            self.finish_close();
+                            break;
                         }
-                        self.finish_close();
-                        break;
+                        self.closing.set(false);
+                        self.select(0);
+                        if IsIconic(self.window) != 0 {
+                            ShowWindow(self.window, SW_RESTORE);
+                        }
                     }
                     Event::Schedule(event) if !self.closing.get() => self.schedule.receive(event),
                     Event::Schedule(_) => {}

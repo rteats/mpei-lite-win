@@ -101,6 +101,7 @@ pub struct ScheduleWork {
     search: RequestSlot,
     week: RequestSlot,
     wrote: Cell<bool>,
+    preference_revision: Cell<u64>,
 }
 
 impl ScheduleWork {
@@ -120,7 +121,7 @@ impl ScheduleWork {
             while let Some(command) = queue.recv().await {
                 if matches!(command, Disk::Finish) {
                     publish(ScheduleEvent::Flushed { preferences_saved });
-                    break;
+                    continue;
                 }
                 let fallback = command.failure();
                 let store = store.clone();
@@ -142,6 +143,7 @@ impl ScheduleWork {
             search: RequestSlot::default(),
             week: RequestSlot::default(),
             wrote: Cell::new(false),
+            preference_revision: Cell::new(0),
         }
     }
 
@@ -163,7 +165,13 @@ impl ScheduleWork {
         self.enqueue(Disk::Prune(current));
     }
 
+    pub fn preference_revision(&self) -> u64 {
+        self.preference_revision.get()
+    }
+
     pub fn save_profile(&self, profile: ScheduleProfile) {
+        self.preference_revision
+            .set(self.preference_revision.get().wrapping_add(1));
         self.wrote.set(true);
         self.enqueue(Disk::SavePreferences(profile));
     }

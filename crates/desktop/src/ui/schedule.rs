@@ -57,6 +57,7 @@ pub struct SchedulePanel {
     model: RefCell<Model>,
     visible: Cell<bool>,
     alias_target: Cell<Option<TargetKey>>,
+    warned_revision: Cell<Option<u64>>,
     query_label: HWND,
     category_label: HWND,
     query: HWND,
@@ -92,6 +93,7 @@ impl SchedulePanel {
                 model: RefCell::new(Model::default()),
                 visible: Cell::new(true),
                 alias_target: Cell::new(None),
+                warned_revision: Cell::new(None),
                 query_label: label(w!("Поисковый запрос"), 0),
                 query: make(
                     w!("EDIT"),
@@ -214,6 +216,18 @@ impl SchedulePanel {
     }
     pub fn close(&self) -> bool {
         self.work.close()
+    }
+
+    /// A failed snapshot gets one visible warning before the user can close
+    /// without it. A new edit starts a new revision and must be flushed again.
+    pub fn confirm_close(&self, preferences_saved: bool) -> bool {
+        let revision = self.work.preference_revision();
+        if preferences_saved || self.warned_revision.get() == Some(revision) {
+            return true;
+        }
+        self.warned_revision.set(Some(revision));
+        self.render_search_status(&self.model.borrow());
+        false
     }
 
     pub unsafe fn show(&self, visible: bool) {
@@ -625,6 +639,8 @@ impl SchedulePanel {
         let query = get_text(self.query, 256);
         let label = if !model.ready {
             "Загрузка сохранённых настроек…"
+        } else if self.warned_revision.get() == Some(self.work.preference_revision()) {
+            "Настройки не сохранены. Повторное закрытие отменит изменения."
         } else if !model.preferences_available || model.save_failed {
             "Изменения настроек не сохранены."
         } else if model.state.search_pending() {
