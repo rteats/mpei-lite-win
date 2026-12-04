@@ -42,3 +42,20 @@ A newly recorded or corrected grade relative to an earlier snapshot of the same 
 
 **Academic snapshot**:
 A dated record of the student's academic data as last successfully retrieved from BARS.
+
+### Mail
+
+**University mailbox**:
+The user's active university email account, independent of the BARS account.
+
+**Mail folder**:
+A server mailbox collection such as Inbox, Sent, Drafts or a custom folder.
+
+**Mail draft**:
+An unfinished outgoing message with recipients, subject, body and optional attachments, belonging to one mailbox.
+
+**Uncertain delivery**:
+A send attempt whose server outcome cannot yet be confirmed, distinct from a confirmed failed send.
+
+**Notification checkpoint**:
+An account-specific record of previously observed messages used to identify genuinely new incoming mail.
