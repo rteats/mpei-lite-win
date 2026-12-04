@@ -1,6 +1,6 @@
 # Background synchronization research (Q45)
 
-Status: proposed, pending confirmation and profiling. No Windows battery benchmark has been run.
+Status: adaptive scheduling approach accepted (Q45); exact intervals remain pending profiling. No Windows battery benchmark has been run.
 
 Windows 10 supports coalescable timers and power notifications. Prefer an event-driven shared scheduler, a coalesced timer for genuinely periodic requests, network connectivity events as hints, and power/suspend/resume notifications; do not keep the browser alive for background checks or wake the machine from sleep. No busy waits or high-resolution timers. Batch due service work, bound retries with backoff, suspend when authentication expires, and avoid catch-up bursts after resume. Manual refresh remains available.
 
