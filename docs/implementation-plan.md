@@ -23,3 +23,17 @@ Dark-mode coverage, WebView2 fallback, session lifetime and server push support,
 ## Scope boundary
 
 No Android code changes, map, Linux support, speculative shared FFI, full competing GUI prototype or database unless separately justified and agreed. At completion evaluate Win32 against its own targets, service reliability, UX and maintenance cost; decide separately whether to continue and whether a shared Rust core makes sense.
+
+## Issue backlog
+
+| Milestone | Issues |
+| --- | --- |
+| 1 | [#1](https://github.com/rteats/mpei-lite-win/issues/1) |
+| 2 | [#2](https://github.com/rteats/mpei-lite-win/issues/2), [#3](https://github.com/rteats/mpei-lite-win/issues/3) |
+| 3 | [#4](https://github.com/rteats/mpei-lite-win/issues/4), [#5](https://github.com/rteats/mpei-lite-win/issues/5) |
+| 4 | [#6](https://github.com/rteats/mpei-lite-win/issues/6), [#7](https://github.com/rteats/mpei-lite-win/issues/7) |
+| 5 | [#8](https://github.com/rteats/mpei-lite-win/issues/8), [#9](https://github.com/rteats/mpei-lite-win/issues/9) |
+| 6 | [#10](https://github.com/rteats/mpei-lite-win/issues/10) |
+| 7 | [#11](https://github.com/rteats/mpei-lite-win/issues/11) |
+
+Start with #1. Within each milestone, follow dependencies and keep PRs independently testable. Planning approval is not evidence that implementation or validation has occurred.
