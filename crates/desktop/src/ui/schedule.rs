@@ -9,7 +9,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::HFONT;
+use windows_sys::Win32::Graphics::Gdi::{
+    GetDC, GetTextMetricsW, HFONT, ReleaseDC, SelectObject, TEXTMETRICW,
+};
 use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -56,6 +58,7 @@ pub struct SchedulePanel {
     work: ScheduleWork,
     model: RefCell<Model>,
     visible: Cell<bool>,
+    text_height: Cell<i32>,
     alias_target: Cell<Option<TargetKey>>,
     warned_revision: Cell<Option<u64>>,
     query_label: HWND,
@@ -92,6 +95,7 @@ impl SchedulePanel {
                 work,
                 model: RefCell::new(Model::default()),
                 visible: Cell::new(true),
+                text_height: Cell::new(0),
                 alias_target: Cell::new(None),
                 warned_revision: Cell::new(None),
                 query_label: label(w!("Поисковый запрос"), 0),
@@ -238,124 +242,100 @@ impl SchedulePanel {
             }
         }
     }
-    pub unsafe fn font(&self, font: HFONT) {
-        for control in self.controls() {
-            unsafe {
+    pub unsafe fn font(&self, font: HFONT, scale: &Scale) {
+        unsafe {
+            let dc = GetDC(self.query);
+            let mut metrics = TEXTMETRICW::default();
+            if !dc.is_null() {
+                let previous = SelectObject(dc, font);
+                GetTextMetricsW(dc, &mut metrics);
+                SelectObject(dc, previous);
+                ReleaseDC(self.query, dc);
+            }
+            self.text_height.set(metrics.tmHeight.max(scale.px(16)));
+            for control in self.controls() {
                 SendMessageW(control, WM_SETFONT, font as WPARAM, 1);
             }
+            // Native combo selection and popup items have independent heights.
+            let field = self.text_height.get() + scale.px(4);
+            SendMessageW(self.category, CB_SETITEMHEIGHT, 0, field as LPARAM);
+            SendMessageW(self.category, CB_SETITEMHEIGHT, usize::MAX, field as LPARAM);
         }
     }
 
     pub unsafe fn layout(&self, scale: &Scale, x: i32, y: i32, width: i32, height: i32) {
         let pad = scale.px(10);
-        let left = (width * 46 / 100).max(0);
+        let gap = scale.px(4);
+        let line = self.text_height.get().max(scale.px(16));
+        let label = line + scale.px(2);
+        let row = line + scale.px(10);
+        let left = width * 46 / 100;
         let right = (width - left - pad).max(0);
         let rx = x + left + pad;
-        let bottom = height.max(scale.px(242));
+        let bottom = y + height.max(0);
         let at = |control, x, y, w: i32, h: i32| unsafe {
             MoveWindow(control, x, y, w.max(0), h.max(0), 1);
         };
-        let third = left / 3;
-        let half = (left - pad) / 2;
-        let small = scale.px(25);
-        at(self.query_label, x, y, half, small);
-        at(
-            self.category_label,
-            x + half + pad,
-            y,
-            left - half - pad,
-            small,
-        );
-        at(self.query, x, y + scale.px(20), half, small);
-        at(
-            self.category,
-            x + half + pad,
-            y + scale.px(20),
-            left - half - pad,
-            scale.px(150),
-        );
+
+        let query_width = (left - pad) / 2;
+        let category_x = x + query_width + pad;
+        let category_width = left - query_width - pad;
+        let input_y = y + label + gap;
+        at(self.query_label, x, y, query_width, label);
+        at(self.category_label, category_x, y, category_width, label);
+        at(self.query, x, input_y, query_width, row);
+        at(self.category, category_x, input_y, category_width, 6 * row);
+        // The drop-down's requested height is not its closed window height.
+        let mut combo = RECT::default();
+        unsafe { GetWindowRect(self.category, &mut combo) };
+        let search_y = input_y + row.max(combo.bottom - combo.top) + gap;
+        let action_width = left / 3;
+        let action_x = x + left - action_width;
         at(
             self.results_label,
             x,
-            y + scale.px(52),
-            left - third - pad,
-            small,
+            search_y + (row - label) / 2,
+            left - action_width - pad,
+            label,
         );
-        at(
-            self.search,
-            x + left - third,
-            y + scale.px(48),
-            third,
-            small,
-        );
-        let lower = bottom - scale.px(114);
-        at(
-            self.results,
-            x,
-            y + scale.px(79),
-            left,
-            lower - scale.px(112),
-        );
-        at(
-            self.result_description,
-            x,
-            y + lower - scale.px(30),
-            left,
-            scale.px(28),
-        );
-        at(self.open, x, y + lower, half, small);
+        at(self.search, action_x, search_y, action_width, row);
+
+        let status_height = 2 * line + gap;
+        let status_y = bottom - status_height;
+        let alias_y = status_y - gap - row;
+        let alias_label_y = alias_y - gap - label;
+        let actions_y = alias_label_y - gap - row;
+        let detail_y = actions_y - gap - label;
+        let results_y = search_y + row + gap;
+        at(self.results, x, results_y, left, detail_y - gap - results_y);
+        at(self.result_description, x, detail_y, left, label);
+        let open_width = (left - pad) * 38 / 100;
+        at(self.open, x, actions_y, open_width, row);
         at(
             self.favorite,
-            x + half + pad,
-            y + lower,
-            left - half - pad,
-            small,
+            x + open_width + pad,
+            actions_y,
+            left - open_width - pad,
+            row,
         );
-        at(self.alias_label, x, y + lower + scale.px(30), left, small);
-        at(
-            self.alias,
-            x,
-            y + lower + scale.px(49),
-            left - third - pad,
-            small,
-        );
-        at(
-            self.rename,
-            x + left - third,
-            y + lower + scale.px(49),
-            third,
-            small,
-        );
-        at(
-            self.search_status,
-            x,
-            y + lower + scale.px(79),
-            left,
-            scale.px(35),
-        );
+        at(self.alias_label, x, alias_label_y, left, label);
+        at(self.alias, x, alias_y, left - action_width - pad, row);
+        at(self.rename, action_x, alias_y, action_width, row);
+        at(self.search_status, x, status_y, left, status_height);
 
-        at(self.active, rx, y, right, scale.px(40));
-        let each = (right - 3 * scale.px(4)) / 4;
+        at(self.active, rx, y, right, status_height);
+        let nav_y = y + status_height + gap;
+        let each = (right - 3 * gap) / 4;
         for (i, button) in [self.previous, self.today, self.next, self.refresh]
             .into_iter()
             .enumerate()
         {
-            at(
-                button,
-                rx + (each + scale.px(4)) * i as i32,
-                y + scale.px(42),
-                each,
-                small,
-            );
+            at(button, rx + (each + gap) * i as i32, nav_y, each, row);
         }
-        at(self.week_status, rx, y + scale.px(73), right, scale.px(38));
-        at(
-            self.week_text,
-            rx,
-            y + scale.px(115),
-            right,
-            bottom - scale.px(115),
-        );
+        let week_status_y = nav_y + row + gap;
+        at(self.week_status, rx, week_status_y, right, status_height);
+        let week_y = week_status_y + status_height + gap;
+        at(self.week_text, rx, week_y, right, bottom - week_y);
     }
 
     fn category(&self) -> Option<TargetType> {
@@ -796,9 +776,7 @@ fn get_text(handle: HWND, limit: usize) -> String {
 mod tests {
     use super::*;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Graphics::Gdi::{
-        DeleteObject, GetDC, GetTextMetricsW, ReleaseDC, SelectObject, TEXTMETRICW,
-    };
+    use windows_sys::Win32::Graphics::Gdi::DeleteObject;
 
     #[test]
     fn native_controls_fit_the_schedule_at_96_and_192_dpi_after_resize() {
@@ -830,7 +808,7 @@ mod tests {
                 let scale = Scale(dpi);
                 let font = super::super::message_font(&scale);
                 assert!(!font.is_null());
-                panel.font(font);
+                panel.font(font, &scale);
                 DeleteObject(old_font);
                 old_font = font;
                 let dc = GetDC(window);
@@ -838,11 +816,9 @@ mod tests {
                 let stock = SelectObject(dc, font);
                 let mut metrics = TEXTMETRICW::default();
                 assert_ne!(GetTextMetricsW(dc, &mut metrics), 0);
-                SelectObject(dc, stock);
-                ReleaseDC(window, dc);
                 let line = metrics.tmHeight;
                 let mut prior_list_height = 0;
-                for (width, height) in [(488, 260), (650, 350)] {
+                for (width, height) in [(540, 260), (650, 350)] {
                     let x = scale.px(16);
                     let y = scale.px(38);
                     panel.layout(&scale, x, y, scale.px(width), scale.px(height));
@@ -856,6 +832,31 @@ mod tests {
                             "{dpi} DPI: label overlaps input"
                         );
                         assert!(rect(label).bottom - rect(label).top >= line);
+                    }
+                    for (handle, caption, margin) in [
+                        (panel.query_label, "Поисковый запрос", 0),
+                        (panel.favorite, "Убрать из избранного", 8),
+                        (panel.rename, "Сохранить", 8),
+                        (panel.refresh, "Обновить", 8),
+                        (panel.category, "Преподаватели", 24),
+                    ] {
+                        let caption: Vec<_> = caption.encode_utf16().collect();
+                        let mut size = SIZE::default();
+                        assert_ne!(
+                            windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32W(
+                                dc,
+                                caption.as_ptr(),
+                                caption.len() as i32,
+                                &mut size,
+                            ),
+                            0,
+                        );
+                        assert!(
+                            rect(handle).right - rect(handle).left >= size.cx + scale.px(margin),
+                            "{dpi} DPI: caption width {} (+ {margin} DIP) exceeds control width {}",
+                            size.cx,
+                            rect(handle).right - rect(handle).left,
+                        );
                     }
                     for edit in [panel.query, panel.alias] {
                         let mut client = RECT::default();
@@ -897,6 +898,8 @@ mod tests {
                         );
                     }
                 }
+                SelectObject(dc, stock);
+                ReleaseDC(window, dc);
             }
             DestroyWindow(window);
             DeleteObject(old_font);

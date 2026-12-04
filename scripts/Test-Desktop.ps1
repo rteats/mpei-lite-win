@@ -76,6 +76,8 @@ public static class DesktopSmoke
     [DllImport("user32.dll")]
     public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")]
+    public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")]
     public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hwnd);
     [DllImport("user32.dll")]
     public static extern bool AreDpiAwarenessContextsEqual(IntPtr a, IntPtr b);
@@ -290,6 +292,44 @@ function Assert-WeekText([string]$Expected) {
     [void](Wait-Until { [DesktopSmoke]::ReadText((Schedule-Control 208)).Contains($Expected) } "Schedule did not render $Expected")
 }
 
+function Test-ScheduleResize {
+    # Give cross-process rectangle calls physical pixels regardless of PowerShell's DPI mode.
+    $previousDpiContext = [DesktopSmoke]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    Assert ($previousDpiContext -ne [IntPtr]::Zero) 'Could not set the resize probe DPI context'
+    try {
+        $dpi = [DesktopSmoke]::GetDpiForWindow($window)
+        $original = New-Object DesktopSmoke+Rect
+        Assert ([DesktopSmoke]::GetWindowRect($window, [ref]$original)) 'Could not read the initial window rectangle'
+        $listHeight = 0
+        # The first size is the shell's minimum track size; the second must grow the results list.
+        foreach ($size in @(@{ Width = 620; Height = 450 }, @{ Width = 760; Height = 540 })) {
+            $width = [int][Math]::Round($size.Width * $dpi / 96)
+            $height = [int][Math]::Round($size.Height * $dpi / 96)
+            Assert ([DesktopSmoke]::MoveWindow($window, $original.Left, $original.Top, $width, $height, $true)) 'Could not resize the Schedule window'
+            $frame = New-Object DesktopSmoke+Rect
+            Assert ([DesktopSmoke]::GetWindowRect($window, [ref]$frame)) 'Could not read the resized window rectangle'
+            Assert (($frame.Right - $frame.Left -eq $width) -and ($frame.Bottom - $frame.Top -eq $height)) 'Schedule window did not reach the requested size'
+            foreach ($id in @(200, 201, 202, 203, 206, 207, 208, 215)) {
+                $control = New-Object DesktopSmoke+Rect
+                Assert ([DesktopSmoke]::GetWindowRect((Schedule-Control $id), [ref]$control)) "Could not read Schedule control $id"
+                Assert ($control.Left -ge $frame.Left -and $control.Top -ge $frame.Top -and
+                    $control.Right -le $frame.Right -and $control.Bottom -le $frame.Bottom -and
+                    $control.Right -gt $control.Left -and $control.Bottom -gt $control.Top) "Schedule control $id clips at ${dpi} DPI and ${width}x${height}"
+                if ($id -eq 203) {
+                    $newHeight = $control.Bottom - $control.Top
+                    Assert ($newHeight -gt $listHeight) 'Search results did not grow on resize'
+                    $listHeight = $newHeight
+                }
+            }
+        }
+        Assert ([DesktopSmoke]::MoveWindow($window, $original.Left, $original.Top,
+            ($original.Right - $original.Left), ($original.Bottom - $original.Top), $true)) 'Could not restore the Schedule window size'
+        "Schedule resize smoke passed at ${dpi} DPI."
+    } finally {
+        [void][DesktopSmoke]::SetThreadDpiAwarenessContext($previousDpiContext)
+    }
+}
+
 function Test-NativeSchedule {
     $root = Join-Path $data 'schedule'
     Write-ScheduleFixture $root
@@ -427,6 +467,7 @@ try {
     $tab = [DesktopSmoke]::FindClass($window, [IntPtr]::Zero, 'SysTabControl32')
     Assert (([DesktopSmoke]::Send($tab, 0x1304)) -eq 3) 'Expected three native tabs'
     Assert (([DesktopSmoke]::Send($tab, 0x130B)) -eq 0) 'Schedule should be selected at launch'
+    Test-ScheduleResize
     if ($Profile) {
         $accessibleTabs = [DesktopSmoke]::AccessibleTabs($tab)
         Assert ($accessibleTabs -eq 3) "Expected three named MSAA page tabs, found $accessibleTabs"

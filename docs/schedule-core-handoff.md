@@ -30,6 +30,8 @@ Snapshot filenames encode the target category, target ID and Moscow Monday. An i
 
 The result list includes the target's description when available, as in Android's global search, so two targets of the same type with the same name can be told apart. The selected description is repeated below the list for narrow layouts. A background result redraw keeps the unsaved favorite-name edit for the same target. Normal close waits for the FIFO preference writes and warns if the latest full profile snapshot could not be saved. Closing again without another edit confirms leaving without that snapshot.
 
+The temporary Schedule page uses the DPI-specific system message font to size its edit fields, buttons and category list, keeping labels in separate rows. The minimum outer window is 620 × 450 logical pixels (1240 × 900 physical pixels at 200%). The native layout regression checks control rectangles and font fit at 96 and 192 DPI, including resize; the release smoke test resizes the full shell on the runner’s current display. Functional validation on Windows 10 at 200% preceded this fix; visually recheck the upper fields at that scale after updating.
+
 See the [Windows smoke and cached-startup profile](performance/issue-2-native-schedule.md) for reproduction and the remaining local validation.
 
 ## Review follow-up: persistence and dependency choices

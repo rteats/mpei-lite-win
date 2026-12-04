@@ -313,7 +313,7 @@ impl Ui {
                     0,
                     0,
                     scale.px(720),
-                    scale.px(440),
+                    scale.px(460),
                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 SW_SHOWNORMAL
@@ -492,14 +492,15 @@ impl Ui {
 
     unsafe fn update_font(&self) {
         unsafe {
-            let font = message_font(&Scale::for_window(self.window));
+            let scale = Scale::for_window(self.window);
+            let font = message_font(&scale);
             if font.is_null() {
                 return;
             }
             for child in [self.tab, self.description, self.probe, self.status] {
                 SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
             }
-            self.schedule.font(font);
+            self.schedule.font(font, &scale);
             DeleteObject(self.font.replace(font));
         }
     }
@@ -655,8 +656,8 @@ unsafe extern "system" fn window_proc(
                     let info = &mut *(lparam as *mut MINMAXINFO);
                     let scale = Scale::for_window(window);
                     info.ptMinTrackSize = POINT {
-                        x: scale.px(560),
-                        y: scale.px(415),
+                        x: scale.px(620),
+                        y: scale.px(450),
                     };
                 }
                 WM_NOTIFY => {
