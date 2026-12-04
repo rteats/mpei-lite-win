@@ -55,6 +55,6 @@ See ADRs 0001–0007. The Rust core is independent of Win32. No Android changes 
 
 Evaluate startup and resource use against the experiment's own targets without requiring a JVM comparison prototype, reliable university-service behavior, human-assessed everyday usability, and implementation/maintenance complexity. No permanent adoption solely on the basis of memory use.
 
-## Open decisions
+## Implementation and remaining empirical questions
 
-Storage and lifecycle are agreed in [contract](storage-lifecycle-contract.md); JSON settings, no database initially and active session maintenance accepted. Build/distribution agreed in [development workflow](development-workflow.md). Remaining implementation details, dark-mode feasibility, measured performance and sync intervals, signing key provisioning, and implementation order. See [Schedule](schedule-contract.md), [BARS](bars-contract.md), and [Mail](mail-contract.md) behavior contracts.
+Storage and lifecycle are agreed in [contract](storage-lifecycle-contract.md); JSON settings, no database initially and active session maintenance accepted. Build/distribution agreed in [development workflow](development-workflow.md). Implementation order and acceptance criteria are agreed in the [implementation plan](implementation-plan.md). The design interview is complete. Remaining empirical questions include dark-mode feasibility, measured performance and sync intervals, server session lifetime/push, mail rendering, Windows compatibility, and signing key provisioning. These must be investigated during implementation rather than treated as verified. See [Schedule](schedule-contract.md), [BARS](bars-contract.md), and [Mail](mail-contract.md) behavior contracts.
