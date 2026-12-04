@@ -21,7 +21,7 @@ Evaluate a minimal-overhead Rust/Win32 desktop client for MPEI Lite. This is an 
 - Proper DPI scaling, keyboard navigation, Cyrillic input and accessibility.
 - Standalone executable, no administrator requirement, no JVM/.NET runtime or bundled browser engine. WebView2 is allowed on demand; if missing, offer official installation and retain native functionality.
 - Per-user local application data and Windows-protected credentials.
-- GitHub Releases; eventual self-update. Installer optional later.
+- Single rolling GitHub release, independently versioned YYYY.MM.DD.N (Moscow time); confirmed self-updates with signed manifests. No paid Authenticode certificate or installer initially. See [development workflow](development-workflow.md).
 
 ## Initial optimization targets
 
@@ -29,7 +29,7 @@ For a release build showing a cached schedule, without an active browser session
 
 ## Architecture
 
-See ADRs 0001–0006. The Rust core is independent of Win32. No Android changes during this experiment; shared behavior and regression contracts first, shared implementation later if justified.
+See ADRs 0001–0007. The Rust core is independent of Win32. No Android changes during this experiment; shared behavior and regression contracts first, shared implementation later if justified.
 
 ## Core implementation constraints
 
@@ -57,4 +57,4 @@ Evaluate startup and resource use against the experiment's own targets without r
 
 ## Open decisions
 
-Storage and lifecycle are agreed in [contract](storage-lifecycle-contract.md); JSON settings, no database initially and active session maintenance accepted. Remaining API details, dark-mode feasibility, measured performance and sync intervals, build and update mechanics, and implementation order. See [Schedule](schedule-contract.md), [BARS](bars-contract.md), and [Mail](mail-contract.md) behavior contracts.
+Storage and lifecycle are agreed in [contract](storage-lifecycle-contract.md); JSON settings, no database initially and active session maintenance accepted. Build/distribution agreed in [development workflow](development-workflow.md). Remaining implementation details, dark-mode feasibility, measured performance and sync intervals, signing key provisioning, and implementation order. See [Schedule](schedule-contract.md), [BARS](bars-contract.md), and [Mail](mail-contract.md) behavior contracts.
