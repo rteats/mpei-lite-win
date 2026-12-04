@@ -27,7 +27,7 @@ function Publish-RollingRelease($Repository, $Commit, $Version, $Executable) {
     $releases = "$repo/releases"
     $name = 'MPEI-Lite-Win.exe'
     $backupName = 'MPEI-Lite-Win-previous.exe'
-    $pendingName = 'MPEI-Lite-Win-pending.exe'
+    $pendingName = "MPEI-Lite-Win-pending-$Version.exe"
 
     function Rename-Asset($asset, $assetName) {
         Invoke-ReleaseApi PATCH "$releases/assets/$($asset.id)" @{ name = $assetName; label = $asset.label } | Out-Null
@@ -56,7 +56,6 @@ function Publish-RollingRelease($Repository, $Commit, $Version, $Executable) {
 
         $metadata = @{
             name = 'MPEI Lite Win'
-            target_commitish = $assetCommit
             body = "Standalone Windows x64 build for manual installation.`n`nVersion: $assetVersion`nCommit: $assetCommit`nDigest: $assetDigest"
             draft = $false
             make_latest = 'true'
@@ -87,31 +86,38 @@ function Publish-RollingRelease($Repository, $Commit, $Version, $Executable) {
     $current = $assets | Where-Object name -eq $name
     $backup = $assets | Where-Object name -eq $backupName
     $pending = $assets | Where-Object name -eq $pendingName
+    $olderPending = $assets | Where-Object {
+        $_.name -like 'MPEI-Lite-Win-pending*.exe' -and $_.name -ne $pendingName
+    }
 
-    # Missing canonical name signals that cutover started. The verified pending
-    # asset records the commit/version so a later workflow can finish the cutover.
-    if (!$current -and ($backup -or $release.draft) -and (Test-AssetIdentity $pending)) {
+    if ($current.label -eq $build -and (Test-AssetIdentity $current)) {
+        if ($release.draft) { Complete-Publication $current $false }
+        if ($backup) { Remove-Asset $backup }
+        if ($pending) { Remove-Asset $pending }
+    } else {
+        # Keep older staged and backup assets until the current main build is ready.
+        # A newer workflow may lack permission to move a ref to an older build.
+        if ($pending.label -ne $build -or !(Test-AssetIdentity $pending)) {
+            if ($pending) { Remove-Asset $pending }
+            $label = [Uri]::EscapeDataString($build)
+            $pending = Invoke-ReleaseApi POST "https://uploads.github.com/$releasePath/assets?name=$pendingName&label=$label" -Upload $file
+            if ($pending.label -ne $build -or !(Test-AssetIdentity $pending)) {
+                Remove-Asset $pending
+                throw 'Uploaded asset digest or build identity does not match the binary'
+            }
+        }
+
+        $head = Invoke-ReleaseApi GET "$repo/git/ref/heads/main"
+        if ($head.object.sha -ne $Commit) { Write-Output 'A newer revision is on main.'; return }
+        if ($current) {
+            if ($backup) { Remove-Asset $backup }
+            Rename-Asset $current $backupName
+            $backup = $current
+        }
         Complete-Publication $pending $true
-        $current = $pending
-        $pending = $null
-    } elseif ($current -and $release.draft) {
-        Complete-Publication $current $false
-    } elseif ($backup -and !$current) {
-        throw 'Interrupted release is missing the staged asset. The backup has been retained.'
+        if ($backup) { Remove-Asset $backup }
     }
-    if ($backup) { Remove-Asset $backup }
-    if ($pending) { Remove-Asset $pending }
-    if ($current.label -eq $build -and $current.digest -eq $digest) { return }
-
-    $label = [Uri]::EscapeDataString($build)
-    $pending = Invoke-ReleaseApi POST "https://uploads.github.com/$releasePath/assets?name=$pendingName&label=$label" -Upload $file
-    if ($pending.digest -ne $digest -or $pending.state -ne 'uploaded' -or $pending.label -ne $build) {
-        Remove-Asset $pending
-        throw 'Uploaded asset digest or build identity does not match the binary'
-    }
-    if ($current) { Rename-Asset $current $backupName }
-    Complete-Publication $pending $true
-    if ($current) { Remove-Asset $current }
+    foreach ($asset in $olderPending) { Remove-Asset $asset }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {

@@ -51,6 +51,7 @@ jobs:
           name: windows-release
           path: target/release/mpei-lite-win.exe
           if-no-files-found: error
+          overwrite: true
 
   publish:
     if: github.event_name == 'push'

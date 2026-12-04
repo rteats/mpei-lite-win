@@ -25,7 +25,6 @@ function Assert-PublicAssetConsistent {
     Assert ($public.Count -eq 1) 'More than one canonical executable'
     $commit, $version, $digest = $public[0].label.Split(' ')
     Assert ($fixture.Tag -eq $commit) 'The canonical executable and latest tag disagree'
-    Assert ($fixture.Release.target_commitish -eq $commit) 'The release target disagrees with the executable'
     Assert ($fixture.Release.body.Contains("Commit: $commit")) 'Release notes have the wrong commit'
     Assert ($fixture.Release.body.Contains("Version: $version")) 'Release notes have the wrong version'
     Assert ($fixture.Release.body.Contains($public[0].digest)) 'Release notes have the wrong digest'
@@ -52,6 +51,11 @@ function Invoke-ReleaseApi($Method, $Endpoint, $Fields, $Upload, $Filter) {
 
     $result = switch -Regex ("$Method $Endpoint") {
         '^(POST repos/example/app/git/refs|PATCH repos/example/app/git/refs/tags/latest)$' {
+            # A workflow with contents:write can be denied when pointing a ref
+            # at an older commit with different workflow files.
+            if ($Fields.sha -ne $fixture.Head) {
+                throw 'Simulated GitHub 403: ref target differs in workflow files from main'
+            }
             $fixture.Tag = $Fields.sha
         }
         '^POST repos/example/app/releases$' {
@@ -59,6 +63,7 @@ function Invoke-ReleaseApi($Method, $Endpoint, $Fields, $Upload, $Filter) {
             $fixture.Release.Clone()
         }
         '^PATCH repos/example/app/releases/1$' {
+            Assert (!$Fields.ContainsKey('target_commitish')) 'The tag already supplies the release target'
             foreach ($key in $Fields.Keys) { $fixture.Release[$key] = $Fields[$key] }
             $fixture.Release.Clone()
         }
@@ -151,6 +156,22 @@ try {
     $fixture.CorruptUpload = $false
     Publish-Fixture $old '2026.12.04.1'
     Assert-Finished $old
+
+    Reset-Fixture $old
+    Publish-Fixture $old '2026.12.04.1'
+    $fixture.Head = $new
+    $fixture.Cut = $fixture.Calls + 2
+    try { Publish-Fixture $new '2026.12.04.2'; throw 'Interruption was not reached' }
+    catch { if ($_.Exception.Message -ne 'Simulated interruption') { throw } }
+    $fixture.Head = $next
+    $fixture.CorruptUpload = $true
+    try { Publish-Fixture $next '2026.12.04.3'; throw 'Digest mismatch was accepted' }
+    catch { if ($_.Exception.Message -notlike '*digest*does not match*') { throw } }
+    Assert (@($fixture.Assets.Values | Where-Object name -eq 'MPEI-Lite-Win-previous.exe').Count -eq 1) 'Recovery lost the previous executable'
+    Assert (@($fixture.Assets.Values | Where-Object name -eq 'MPEI-Lite-Win-pending-2026.12.04.2.exe').Count -eq 1) 'Recovery lost the older staged executable'
+    $fixture.CorruptUpload = $false
+    Publish-Fixture $next '2026.12.04.3'
+    Assert-Finished $next
     "Rolling publisher passed $firstPublishCalls first-publish and $replacementCalls replacement interruption cases."
 } finally {
     Remove-Item -LiteralPath $exe -Force

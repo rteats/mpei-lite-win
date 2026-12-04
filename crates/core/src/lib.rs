@@ -60,6 +60,7 @@ pub enum Stage {
     Started,
     SettingsInvalid,
     SettingsUnavailable,
+    SettingsLate,
     SettingsSaveFailed,
     ProbeFinished,
 }

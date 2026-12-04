@@ -39,17 +39,17 @@ The corrected release was measured on the same Windows 10 machine at 192 DPI wit
 | Metric | Baseline | Review retest |
 | --- | ---: | ---: |
 | Executable size | 764,416 bytes | 771,584 bytes |
-| First launch with empty settings | 74 ms | 73 ms |
-| Warm launch median, nine samples | 46 ms | 45 ms |
-| Observed warm launch range | 35–104 ms | 32–50 ms |
-| Idle private working set | 1,556,480 bytes | 1,286,144 bytes |
-| Idle total working set | 12,021,760 bytes | 9,777,152 bytes |
+| First launch with empty settings | 74 ms | 103 ms |
+| Warm launch median, nine samples | 46 ms | 46 ms |
+| Observed warm launch range | 35–104 ms | 41–64 ms |
+| Idle private working set | 1,556,480 bytes | 1,310,720 bytes |
+| Idle total working set | 12,021,760 bytes | 9,732,096 bytes |
 | Process CPU during 15 s idle | 0 ms reported | 0 ms reported |
-| Idle threads and handles | 8 / 193 | 5 / 162 |
+| Idle threads and handles | 8 / 193 | 5 / 160 |
 
-The executable grew by 7 KiB (0.94%). Warm launch samples were 32, 47, 46, 37, 49, 34, 40, 45 and 50 ms. Startup was effectively unchanged in this small sample. An intermediate run during concurrent toolchain compilation had a 325 ms warm median and a 629 ms blocked-settings launch. The 200 ms timer bounds the wait for settings once the UI thread can process the timer. OS scheduling and process startup add to end-to-end time.
+The executable grew by 7 KiB (0.94%). Warm launch samples were 41, 44, 45, 64, 42, 46, 57, 47 and 50 ms. The warm median was unchanged. The single first launch was 29 ms slower. An intermediate run during concurrent toolchain compilation had a 325 ms warm median and a 629 ms blocked-settings launch. The 200 ms timer bounds the wait for settings once the UI thread can process the timer. OS scheduling and process startup add to end-to-end time.
 
-- An NTFS oplock blocked the actual settings read. The previous binary failed to show a window within 1.5 s. The corrected binary showed a responsive window in 248 ms. The smoke moved the visible window before releasing the oplock, checked that the late read did not reposition it or overwrite the saved placement, and closed a second launch while the read was still blocked.
+- An NTFS oplock blocked the actual settings read. The previous binary failed to show a window within 1.5 s. The corrected binary showed a responsive window in 255 ms. The smoke confirmed the late completion through the diagnostics journal, checked that it did not reposition the visible window, and verified that an explicit move was saved. It also checked that closing an untouched fallback window or closing while the read was still blocked preserved previously saved placement.
 - Worker tests injected blocking-task panics and rejected submissions. The Windows smoke forced diagnostics writes to fail and checked that both the simulation and export actions re-enabled.
 - MSAA returned three named tabs. The native `CUIAutomation8` client also returned all three `TabItem` names through the Windows MSAA proxy. The legacy .NET client classified `SysTabControl32` as a pane with zero children. Removing its process-local provider callback in a separate diagnostic run returned a tab with three children. The discrepancy was in the managed client's provider path. The app continues to use the standard Win32 tab. [Microsoft UI Automation control support](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-controlsupport)
 - High contrast was enabled temporarily on Windows 10. The running Schedule and BARS tabs, their labels and the Schedule button rendered with readable system contrast colors, and Ctrl+1/Ctrl+2 worked. The original palette and settings were restored. Narrator started, but the environment did not permit a verified speech or reading-order check. Human validation remains pending.

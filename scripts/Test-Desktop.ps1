@@ -89,6 +89,9 @@ public static class DesktopSmoke
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp,
                                            uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
+    static extern IntPtr ReadTextTimeout(IntPtr hwnd, uint msg, IntPtr wp, System.Text.StringBuilder text,
+                                         uint flags, uint timeout, out IntPtr result);
     [DllImport("psapi.dll", SetLastError = true)]
     static extern bool QueryWorkingSet(IntPtr process, IntPtr buffer, int bytes);
     [DllImport("dwmapi.dll")]
@@ -116,6 +119,14 @@ public static class DesktopSmoke
         if (SendMessageTimeout(hwnd, msg, (IntPtr)wp, IntPtr.Zero, 2, 1000, out result) == IntPtr.Zero)
             throw new Exception("Window did not respond within 1000 ms: " + msg);
         return result.ToInt64();
+    }
+    public static string ReadText(IntPtr hwnd)
+    {
+        var text = new System.Text.StringBuilder(512);
+        IntPtr result;
+        if (ReadTextTimeout(hwnd, 0xD, (IntPtr)text.Capacity, text, 2, 1000, out result) == IntPtr.Zero)
+            throw new Exception("Could not read the status control");
+        return text.ToString();
     }
     public static long PrivateWorkingSet(IntPtr process)
     {
@@ -178,25 +189,21 @@ function Stop-Desktop {
     Assert ($app.WaitForExit(5000) -and $app.ExitCode -eq 0) 'Application did not close normally'
 }
 
-function Read-UiaTabs($Tab, $Window) {
-    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-    $itemType = [Windows.Automation.ControlType]::TabItem
-    $item = [Windows.Automation.PropertyCondition]::new(
-        [Windows.Automation.AutomationElement]::ControlTypeProperty, $itemType)
-    $tabElement = [Windows.Automation.AutomationElement]::FromHandle($Tab)
-    $windowElement = [Windows.Automation.AutomationElement]::FromHandle($Window)
-    $direct = $tabElement.FindAll([Windows.Automation.TreeScope]::Children, $item)
-    $descendants = $windowElement.FindAll([Windows.Automation.TreeScope]::Descendants, $item)
-    $walker = [Windows.Automation.TreeWalker]::RawViewWalker
-    $raw = @()
-    for ($child = $walker.GetFirstChild($tabElement); $child; $child = $walker.GetNextSibling($child)) {
-        $raw += "$($child.Current.ControlType.ProgrammaticName): $($child.Current.Name)"
-    }
-    @{
-        direct = @($direct | ForEach-Object { $_.Current.Name })
-        descendants = @($descendants | ForEach-Object { $_.Current.Name })
-        raw = $raw
-    }
+function Open-Settings {
+    [void][DesktopSmoke]::Send($window, 0x0111, 100)
+    Wait-Until {
+        $candidate = [IntPtr]::Zero
+        do {
+            $candidate = [DesktopSmoke]::FindClass([IntPtr]::Zero, $candidate, '#32770')
+            if ($candidate -ne [IntPtr]::Zero) {
+                $ownerPid = 0
+                [void][DesktopSmoke]::GetWindowThreadProcessId($candidate, [ref]$ownerPid)
+                if ($ownerPid -eq $app.Id -and [DesktopSmoke]::GetDlgItem($candidate, 103) -ne [IntPtr]::Zero) {
+                    return $candidate
+                }
+            }
+        } while ($candidate -ne [IntPtr]::Zero)
+    } 'Native settings dialog did not open'
 }
 
 Assert ((Find-Main) -eq [IntPtr]::Zero) 'Close the existing MPEI Lite Win instance before the smoke test'
@@ -216,7 +223,6 @@ try {
     if ($Profile) {
         $accessibleTabs = [DesktopSmoke]::AccessibleTabs($tab)
         Assert ($accessibleTabs -eq 3) "Expected three named MSAA page tabs, found $accessibleTabs"
-        $uia = Read-UiaTabs $tab $window
         $dark = 1
         $darkFrameResult = [DesktopSmoke]::DwmSetWindowAttribute($window, 20, [ref]$dark, 4)
         if ($darkFrameResult -ge 0) {
@@ -237,15 +243,7 @@ try {
     $geometry = New-Object DesktopSmoke+Rect
     [void][DesktopSmoke]::GetWindowRect($window, [ref]$geometry)
 
-    [void][DesktopSmoke]::Send($window, 0x0111, 100)
-    $settings = Wait-Until {
-        $candidate = [IntPtr]::Zero
-        do {
-            $candidate = [DesktopSmoke]::FindClass([IntPtr]::Zero, $candidate, '#32770')
-            if ($candidate -ne [IntPtr]::Zero -and
-                [DesktopSmoke]::GetDlgItem($candidate, 103) -ne [IntPtr]::Zero) { return $candidate }
-        } while ($candidate -ne [IntPtr]::Zero)
-    } 'Native settings dialog did not open'
+    $settings = Open-Settings
     $export = [DesktopSmoke]::GetDlgItem($settings, 103)
     Assert ([DesktopSmoke]::IsWindowEnabled($export)) 'Export should be independent of the simulation'
     [void][DesktopSmoke]::Send($export, 0x00F5)
@@ -283,12 +281,14 @@ try {
     } finally {
         $oplock.Dispose()
     }
-    Start-Sleep -Milliseconds 300
+    [void](Wait-Until { Select-String -LiteralPath $log -SimpleMatch '"stage":"settings_late"' -Quiet } 'Late settings completion did not reach the UI')
     $afterRead = New-Object DesktopSmoke+Rect
     [void][DesktopSmoke]::GetWindowRect($window, [ref]$afterRead)
     Assert ($afterRead.Equals($duringRead)) 'The late read changed the on-screen window geometry'
     Stop-Desktop
-    Assert ((Get-Content -LiteralPath $settingsFile -Raw) -eq $savedContents) 'The fallback launch replaced saved placement'
+    $movedContents = Get-Content -LiteralPath $settingsFile -Raw
+    Assert ($movedContents -ne $savedContents) 'The user-adjusted fallback geometry was not saved'
+    $geometry = $duringRead
 
     $oplock = New-Object DesktopSmoke+SettingsOplock $settingsFile
     try {
@@ -298,7 +298,20 @@ try {
     } finally {
         $oplock.Dispose()
     }
-    Assert ((Get-Content -LiteralPath $settingsFile -Raw) -eq $savedContents) 'Closing during startup replaced saved placement'
+    Assert ((Get-Content -LiteralPath $settingsFile -Raw) -eq $movedContents) 'Closing during startup replaced saved placement'
+
+    $oplock = New-Object DesktopSmoke+SettingsOplock $settingsFile
+    try {
+        Start-Desktop -TimeoutMs 1500
+        [void](Wait-Until { $oplock.BreakRequested } 'The third settings read did not block on the oplock')
+    } finally {
+        $oplock.Dispose()
+    }
+    [void](Wait-Until {
+        @(Select-String -LiteralPath $log -SimpleMatch '"stage":"settings_late"').Count -eq 2
+    } 'The untouched fallback did not receive the late settings')
+    Stop-Desktop
+    Assert ((Get-Content -LiteralPath $settingsFile -Raw) -eq $movedContents) 'The untouched fallback replaced saved placement'
 
     Start-Desktop
     $actual = New-Object DesktopSmoke+Rect
@@ -328,7 +341,6 @@ try {
             warm_launch_ms = $warm
             dpi = $dpi
             accessible_tab_items = $accessibleTabs
-            uia_tab_items = $uia
             dwm_dark_frame_hresult = ('0x{0:X8}' -f $darkFrameResult)
             private_working_set_bytes = [DesktopSmoke]::PrivateWorkingSet($app.Handle)
             working_set_bytes = $app.WorkingSet64
@@ -347,12 +359,15 @@ try {
     $probe = [DesktopSmoke]::GetDlgItem($window, 102)
     [void][DesktopSmoke]::Send($probe, 0x00F5)
     Assert (![DesktopSmoke]::IsWindowEnabled($probe)) 'The simulation should disable its action'
-    [void][DesktopSmoke]::Send($window, 0x0111, 100)
-    $dialog = [DesktopSmoke]::FindClass([IntPtr]::Zero, [IntPtr]::Zero, '#32770')
+    $dialog = Open-Settings
     $export = [DesktopSmoke]::GetDlgItem($dialog, 103)
-    Assert ($export -ne [IntPtr]::Zero) 'Expected the diagnostic export action'
+    $exportStatus = [DesktopSmoke]::GetDlgItem($dialog, 104)
+    Assert ($export -ne [IntPtr]::Zero -and $exportStatus -ne [IntPtr]::Zero) 'Expected the diagnostic export action and status'
     [void][DesktopSmoke]::Send($export, 0x00F5)
-    [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($export) } 'Failed export did not re-enable its action')
+    [void](Wait-Until {
+        $status = [DesktopSmoke]::ReadText($exportStatus)
+        $status.Length -gt 0 -and !$status.EndsWith([string][char]0x2026) -and [DesktopSmoke]::IsWindowEnabled($export)
+    } 'Failed export did not show an error and re-enable its action')
     Assert ((Get-Item -LiteralPath $diagnosticsDirectory) -is [IO.FileInfo]) 'The failure fixture was replaced'
     [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($probe) } 'Failed simulation did not re-enable its action')
     Stop-Desktop

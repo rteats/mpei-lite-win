@@ -31,6 +31,7 @@ const OPEN_SETTINGS: usize = 100;
 const EXIT: usize = 101;
 const SIMULATE: usize = 102;
 const EXPORT: usize = 103;
+const EXPORT_STATUS: usize = 104;
 
 const TABS: [PCWSTR; 3] = [w!("Расписание"), w!("БАРС"), w!("Почта")];
 const UNAVAILABLE: [PCWSTR; 3] = [
@@ -76,6 +77,7 @@ struct Ui {
     started: Instant,
     shown: Cell<bool>,
     save_placement: Cell<bool>,
+    fallback_placement: Cell<Option<WindowPlacement>>,
     selected: Cell<usize>,
     running_probe: Cell<bool>,
     exporting: Cell<bool>,
@@ -268,6 +270,7 @@ impl Ui {
                 started,
                 shown: Cell::new(false),
                 save_placement: Cell::new(false),
+                fallback_placement: Cell::new(None),
                 selected: Cell::new(0),
                 running_probe: Cell::new(false),
                 exporting: Cell::new(false),
@@ -283,12 +286,13 @@ impl Ui {
         });
     }
 
-    unsafe fn show_initial(&self, placement: Option<WindowPlacement>) {
+    unsafe fn show_initial(&self, settings: Option<Settings>) {
         unsafe {
             if self.shown.replace(true) {
                 return;
             }
             KillTimer(self.window, STARTUP_TIMER);
+            let placement = settings.as_ref().and_then(|settings| settings.window);
             let show = restore_placement(self.window, placement).unwrap_or_else(|| {
                 let scale = Scale::for_window(self.window);
                 SetWindowPos(
@@ -305,6 +309,9 @@ impl Ui {
             self.update_font();
             self.layout();
             ShowWindow(self.window, show);
+            if settings.is_none() {
+                self.fallback_placement.set(capture_placement(self.window));
+            }
             SetFocus(self.tab);
             UpdateWindow(self.window);
             SetEvent(self.ready.0);
@@ -320,11 +327,10 @@ impl Ui {
             for event in self.worker.events.try_iter() {
                 match event {
                     Event::Loaded(settings, status) => {
-                        // Late geometry does not move a visible window or replace the saved placement.
+                        self.save_placement
+                            .set(status != SettingsStatus::Unavailable);
                         if !self.shown.get() {
-                            self.save_placement
-                                .set(status != SettingsStatus::Unavailable);
-                            self.show_initial(settings.window);
+                            self.show_initial(Some(settings));
                             if matches!(
                                 status,
                                 SettingsStatus::Invalid | SettingsStatus::Unavailable
@@ -334,6 +340,11 @@ impl Ui {
                                     w!("Настройки недоступны. Применён исходный размер окна."),
                                 );
                             }
+                        } else {
+                            self.submit(Command::Record(
+                                Stage::SettingsLate,
+                                millis(self.started.elapsed()),
+                            ));
                         }
                         let stage = match status {
                             SettingsStatus::Invalid => Some(Stage::SettingsInvalid),
@@ -481,10 +492,11 @@ impl Ui {
     unsafe fn close(&self) {
         unsafe {
             if !self.closing.replace(true) {
-                if self.save_placement.get() {
-                    self.submit(Command::SaveAndExit(Settings::with_window(
-                        capture_placement(self.window),
-                    )));
+                let placement = capture_placement(self.window);
+                let fallback = self.fallback_placement.get();
+                // Preserve previously saved placement if the fallback was left untouched.
+                if self.save_placement.get() && (fallback.is_none() || placement != fallback) {
+                    self.submit(Command::SaveAndExit(Settings::with_window(placement)));
                 } else {
                     DestroyWindow(self.window);
                 }
@@ -657,7 +669,7 @@ impl Ui {
                 WS_TABSTOP,
                 EXPORT,
             );
-            let path = control(dialog, w!("STATIC"), w!(""), 0, 0);
+            let path = control(dialog, w!("STATIC"), w!(""), 0, EXPORT_STATUS);
             let close = control(
                 dialog,
                 w!("BUTTON"),
