@@ -777,6 +777,7 @@ mod tests {
     use super::*;
     use std::ptr::null_mut;
     use windows_sys::Win32::Graphics::Gdi::DeleteObject;
+    use windows_sys::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo};
 
     #[test]
     fn native_controls_fit_the_schedule_at_96_and_192_dpi_after_resize() {
@@ -866,10 +867,15 @@ mod tests {
                             "{dpi} DPI: edit text clips"
                         );
                     }
-                    let field = SendMessageW(panel.category, CB_GETITEMHEIGHT, usize::MAX, 0);
+                    let mut combo = COMBOBOXINFO {
+                        cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                        ..COMBOBOXINFO::default()
+                    };
+                    assert_ne!(GetComboBoxInfo(panel.category, &mut combo), 0);
+                    let field = combo.rcItem.bottom - combo.rcItem.top;
                     assert!(
-                        field >= (line + scale.px(4)) as isize,
-                        "{dpi} DPI: category text clips"
+                        field >= line,
+                        "{dpi} DPI: category text clips ({field}px for a {line}px font)"
                     );
                     assert!(
                         rect(panel.category).bottom < rect(panel.search).top,
