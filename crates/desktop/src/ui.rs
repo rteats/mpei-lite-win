@@ -492,7 +492,7 @@ impl Ui {
 
     unsafe fn update_font(&self) {
         unsafe {
-            let font = message_font(self.window);
+            let font = message_font(&Scale::for_window(self.window));
             if font.is_null() {
                 return;
             }
@@ -757,7 +757,7 @@ impl Ui {
                 export,
                 path,
                 close,
-                font: message_font(dialog),
+                font: message_font(&Scale::for_window(dialog)),
             };
             if !prefs.font.is_null() {
                 for child in [build, export, path, close] {
@@ -854,7 +854,7 @@ impl Scale {
     }
 }
 
-unsafe fn message_font(window: HWND) -> HFONT {
+unsafe fn message_font(scale: &Scale) -> HFONT {
     unsafe {
         let mut metrics: NONCLIENTMETRICSW = zeroed();
         metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
@@ -863,7 +863,7 @@ unsafe fn message_font(window: HWND) -> HFONT {
             metrics.cbSize,
             (&mut metrics as *mut NONCLIENTMETRICSW).cast(),
             0,
-            Scale::for_window(window).0 as u32,
+            scale.0 as u32,
         ) == 0
         {
             return null_mut();

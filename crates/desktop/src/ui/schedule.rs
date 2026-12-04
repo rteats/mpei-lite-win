@@ -791,3 +791,115 @@ fn get_text(handle: HWND, limit: usize) -> String {
     let len = unsafe { GetWindowTextW(handle, buffer.as_mut_ptr(), buffer.len() as i32) };
     String::from_utf16_lossy(&buffer[..len.max(0) as usize])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Graphics::Gdi::{
+        DeleteObject, GetDC, GetTextMetricsW, ReleaseDC, SelectObject, TEXTMETRICW,
+    };
+
+    #[test]
+    fn native_controls_fit_the_schedule_at_96_and_192_dpi_after_resize() {
+        unsafe {
+            let worker = crate::work::Worker::new(std::env::temp_dir()).unwrap();
+            let window = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1600,
+                1000,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!window.is_null());
+            let panel = SchedulePanel::create(window, worker.schedule(|| {}).unwrap()).unwrap();
+            let rect = |handle| {
+                let mut rect = RECT::default();
+                assert_ne!(GetWindowRect(handle, &mut rect), 0);
+                rect
+            };
+            let mut old_font: HFONT = null_mut();
+            for dpi in [96, 192, 96] {
+                let scale = Scale(dpi);
+                let font = super::super::message_font(&scale);
+                assert!(!font.is_null());
+                panel.font(font);
+                DeleteObject(old_font);
+                old_font = font;
+                let dc = GetDC(window);
+                assert!(!dc.is_null());
+                let stock = SelectObject(dc, font);
+                let mut metrics = TEXTMETRICW::default();
+                assert_ne!(GetTextMetricsW(dc, &mut metrics), 0);
+                SelectObject(dc, stock);
+                ReleaseDC(window, dc);
+                let line = metrics.tmHeight;
+                let mut prior_list_height = 0;
+                for (width, height) in [(488, 260), (650, 350)] {
+                    let x = scale.px(16);
+                    let y = scale.px(38);
+                    panel.layout(&scale, x, y, scale.px(width), scale.px(height));
+                    for (label, input) in [
+                        (panel.query_label, panel.query),
+                        (panel.category_label, panel.category),
+                        (panel.alias_label, panel.alias),
+                    ] {
+                        assert!(
+                            rect(label).bottom < rect(input).top,
+                            "{dpi} DPI: label overlaps input"
+                        );
+                        assert!(rect(label).bottom - rect(label).top >= line);
+                    }
+                    for edit in [panel.query, panel.alias] {
+                        let mut client = RECT::default();
+                        assert_ne!(GetClientRect(edit, &mut client), 0);
+                        assert!(
+                            client.bottom >= line + scale.px(4),
+                            "{dpi} DPI: edit text clips"
+                        );
+                    }
+                    let field = SendMessageW(panel.category, CB_GETITEMHEIGHT, usize::MAX, 0);
+                    assert!(
+                        field >= (line + scale.px(4)) as isize,
+                        "{dpi} DPI: category text clips"
+                    );
+                    assert!(
+                        rect(panel.category).bottom < rect(panel.search).top,
+                        "{dpi} DPI: category touches search"
+                    );
+                    assert!(
+                        rect(panel.search).bottom < rect(panel.results).top,
+                        "{dpi} DPI: search touches results"
+                    );
+                    let mut list = RECT::default();
+                    assert_ne!(GetClientRect(panel.results, &mut list), 0);
+                    let item = SendMessageW(panel.results, LB_GETITEMHEIGHT, 0, 0) as i32;
+                    assert!(
+                        list.bottom >= item && list.bottom > prior_list_height,
+                        "{dpi} DPI: no room for results or list didn't grow"
+                    );
+                    prior_list_height = list.bottom;
+                    for child in panel.controls() {
+                        let child = rect(child);
+                        assert!(
+                            child.left >= x
+                                && child.top >= y
+                                && child.right <= x + scale.px(width)
+                                && child.bottom <= y + scale.px(height),
+                            "{dpi} DPI: control outside {width}x{height} page"
+                        );
+                    }
+                }
+            }
+            DestroyWindow(window);
+            DeleteObject(old_font);
+        }
+    }
+}
