@@ -321,6 +321,9 @@ function Test-NativeSchedule {
 
         [DesktopSmoke]::WriteText((Schedule-Control 200), 'Alias A')
         Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 1) 'Cached favorite-name search did not respond immediately'
+        [DesktopSmoke]::WriteText((Schedule-Control 206), 'Draft alias')
+        [void](Wait-Until { [DesktopSmoke]::ReadText((Schedule-Control 215)).Length -eq 0 } 'The asynchronous search did not complete')
+        Assert (([DesktopSmoke]::ReadText((Schedule-Control 206))) -eq 'Draft alias') 'Search completion overwrote an unsaved favorite name'
         $category = Schedule-Control 201
         [void][DesktopSmoke]::Send($category, 0x014E, 3) # Room filter.
         [void][DesktopSmoke]::Send($window, 0x0111, (201 + 65536)) # CBN_SELCHANGE.
@@ -375,6 +378,30 @@ function Test-NativeSchedule {
             } | ConvertTo-Json -Depth 4 -Compress
             Stop-Desktop
         }
+        Start-Desktop
+        Assert-WeekText 'Cached algebra'
+        $originalProfile = Join-Path $root 'profile.json'
+        $previousProfile = Join-Path $root 'profile-before-failure.json'
+        Move-Item -LiteralPath $originalProfile -Destination $previousProfile
+        [void](New-Item -ItemType Directory -Path $originalProfile)
+        [DesktopSmoke]::WriteText((Schedule-Control 206), 'Unwritten alias')
+        Schedule-Click 207
+        [void][DesktopSmoke]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+        $warning = Wait-Until {
+            $candidate = [IntPtr]::Zero
+            do {
+                $candidate = [DesktopSmoke]::FindClass([IntPtr]::Zero, $candidate, '#32770')
+                if ($candidate -ne [IntPtr]::Zero) {
+                    $ownerPid = 0
+                    [void][DesktopSmoke]::GetWindowThreadProcessId($candidate, [ref]$ownerPid)
+                    if ($ownerPid -eq $app.Id -and [DesktopSmoke]::GetDlgItem($candidate, 1) -ne [IntPtr]::Zero) { return $candidate }
+                }
+            } while ($candidate -ne [IntPtr]::Zero)
+        } 'Failed schedule preference write was not reported during close'
+        Assert (!$app.HasExited) 'Shutdown must wait for acknowledgment of the failure'
+        [void][DesktopSmoke]::Send($warning, 0x0111, 1)
+        Assert ($app.WaitForExit(5000) -and $app.ExitCode -eq 0) 'Application did not close after acknowledging the write failure'
+        Assert ((Get-Content -LiteralPath $previousProfile -Raw).Contains('Alias B')) 'The prior preferences were not preserved'
         'Windows native schedule smoke passed.'
     } finally {
         if ($socket) { $socket.Close() }
