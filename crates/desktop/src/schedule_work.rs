@@ -19,7 +19,7 @@ pub enum ScheduleEvent {
     Search(SearchRequest, Result<Vec<Target>, RemoteError>),
     Week(WeekRequest, Result<ScheduleWeek, RemoteError>),
     PreferencesSaved(bool),
-    Flushed,
+    Flushed { preferences_saved: bool },
 }
 
 enum Disk {
@@ -43,7 +43,9 @@ impl Disk {
                 Err(io::Error::other("schedule worker")),
             )),
             Self::SavePreferences(_) => Some(ScheduleEvent::PreferencesSaved(false)),
-            Self::Finish => Some(ScheduleEvent::Flushed),
+            Self::Finish => Some(ScheduleEvent::Flushed {
+                preferences_saved: false,
+            }),
             _ => None,
         }
     }
@@ -69,7 +71,7 @@ impl Disk {
                 let _ = store.prune_weeks(week);
                 None
             }
-            Self::Finish => Some(ScheduleEvent::Flushed),
+            Self::Finish => None, // The queue answers the barrier, not a blocking job.
         }
     }
 }
@@ -114,11 +116,20 @@ impl ScheduleWork {
         handle.spawn(async move {
             // Await each blocking operation before accepting the next one.
             // FIFO ordering includes the shutdown barrier and all snapshot writes.
+            let mut preferences_saved = true;
             while let Some(command) = queue.recv().await {
+                if matches!(command, Disk::Finish) {
+                    publish(ScheduleEvent::Flushed { preferences_saved });
+                    break;
+                }
                 let fallback = command.failure();
                 let store = store.clone();
                 let result = tokio::task::spawn_blocking(move || command.perform(&store)).await;
                 if let Some(event) = result.unwrap_or(fallback) {
+                    // A later successful write is a complete newer snapshot.
+                    if let ScheduleEvent::PreferencesSaved(ok) = event {
+                        preferences_saved = ok;
+                    }
                     publish(event);
                 }
             }
@@ -252,7 +263,9 @@ mod tests {
         }
         assert!(matches!(
             received.recv_timeout(Duration::from_secs(5)),
-            Ok(ScheduleEvent::Flushed)
+            Ok(ScheduleEvent::Flushed {
+                preferences_saved: true
+            })
         ));
         assert_eq!(
             ScheduleStore::new(path.clone())
@@ -263,6 +276,37 @@ mod tests {
                 .id,
             22
         );
+        drop(work);
+        drop(runtime);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn closing_reports_an_unrecovered_preference_write_failure() {
+        let path =
+            std::env::temp_dir().join(format!("mpei-schedule-failed-close-{}", std::process::id()));
+        let blocked = path.join("profile.json");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (send, received) = events::channel();
+        let work = ScheduleWork::new(runtime.handle().clone(), path.clone(), move |event| {
+            send.send(event).unwrap()
+        });
+        work.save_profile(ScheduleProfile::default());
+        assert!(work.close());
+        assert!(matches!(
+            received.recv_timeout(Duration::from_secs(5)),
+            Ok(ScheduleEvent::PreferencesSaved(false))
+        ));
+        assert!(matches!(
+            received.recv_timeout(Duration::from_secs(5)),
+            Ok(ScheduleEvent::Flushed {
+                preferences_saved: false
+            })
+        ));
         drop(work);
         drop(runtime);
         std::fs::remove_dir_all(path).unwrap();

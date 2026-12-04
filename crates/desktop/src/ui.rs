@@ -339,7 +339,19 @@ impl Ui {
         unsafe {
             for event in self.worker.events.try_iter() {
                 match event {
-                    Event::Schedule(ScheduleEvent::Flushed) if self.closing.get() => {
+                    Event::Schedule(ScheduleEvent::Flushed { preferences_saved })
+                        if self.closing.get() =>
+                    {
+                        if !preferences_saved {
+                            MessageBoxW(
+                                self.window,
+                                w!(
+                                    "Не удалось сохранить настройки расписания. Последние изменения могут быть потеряны."
+                                ),
+                                TITLE,
+                                MB_OK | MB_ICONWARNING,
+                            );
+                        }
                         self.finish_close();
                         break;
                     }

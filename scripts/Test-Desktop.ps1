@@ -267,6 +267,10 @@ function Write-ScheduleFixture([string]$Root) {
         recent = @($group, $room)
     } }
     $profile | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $Root 'profile.json') -Encoding ASCII
+    @{ version = 1; data = @(
+        @{ id = 331; name = 'Duplicate room'; kind = 'room'; description = 'North building' },
+        @{ id = 332; name = 'Duplicate room'; kind = 'room'; description = 'South building' }
+    ) } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $Root 'search-index.json') -Encoding ASCII
     foreach ($offset in @(0,-7)) {
         $start = $monday.AddDays($offset)
         $key = $start.ToString('yyyy-MM-dd', $culture)
@@ -319,6 +323,12 @@ function Test-NativeSchedule {
         [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209)) } 'Offline retry did not become available' 12000)
         Assert-WeekText 'Cached algebra'
 
+        [DesktopSmoke]::WriteText((Schedule-Control 200), 'Duplicate room')
+        Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 2) 'Same-name targets should remain distinct'
+        Assert (([DesktopSmoke]::ReadText((Schedule-Control 216))) -eq 'North building') 'The first result description is missing'
+        [void][DesktopSmoke]::Send((Schedule-Control 203), 0x0186, 1)
+        [void][DesktopSmoke]::Send($window, 0x0111, (203 + 65536)) # LBN_SELCHANGE.
+        Assert (([DesktopSmoke]::ReadText((Schedule-Control 216))) -eq 'South building') 'The second result description is missing'
         [DesktopSmoke]::WriteText((Schedule-Control 200), 'Alias A')
         Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 1) 'Cached favorite-name search did not respond immediately'
         [DesktopSmoke]::WriteText((Schedule-Control 206), 'Draft alias')

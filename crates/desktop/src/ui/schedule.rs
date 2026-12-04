@@ -31,6 +31,7 @@ const NEXT: usize = 212;
 const ACTIVE: usize = 213;
 const WEEK_STATUS: usize = 214;
 const SEARCH_STATUS: usize = 215;
+const RESULT_DESCRIPTION: usize = 216;
 const TYPES: [Option<TargetType>; 5] = [
     None,
     Some(TargetType::Group),
@@ -55,6 +56,7 @@ pub struct SchedulePanel {
     work: ScheduleWork,
     model: RefCell<Model>,
     visible: Cell<bool>,
+    alias_target: Cell<Option<TargetKey>>,
     query_label: HWND,
     category_label: HWND,
     query: HWND,
@@ -62,6 +64,7 @@ pub struct SchedulePanel {
     search: HWND,
     results_label: HWND,
     results: HWND,
+    result_description: HWND,
     open: HWND,
     favorite: HWND,
     alias_label: HWND,
@@ -88,6 +91,7 @@ impl SchedulePanel {
                 work,
                 model: RefCell::new(Model::default()),
                 visible: Cell::new(true),
+                alias_target: Cell::new(None),
                 query_label: label(w!("Поисковый запрос"), 0),
                 query: make(
                     w!("EDIT"),
@@ -110,6 +114,7 @@ impl SchedulePanel {
                     WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY as u32,
                     RESULTS,
                 ),
+                result_description: label(w!(""), RESULT_DESCRIPTION),
                 open: button(w!("Открыть"), OPEN),
                 favorite: button(w!("В избранное"), FAVORITE),
                 alias_label: label(w!("Имя в избранном"), 0),
@@ -178,7 +183,7 @@ impl SchedulePanel {
         }
     }
 
-    fn controls(&self) -> [HWND; 20] {
+    fn controls(&self) -> [HWND; 21] {
         [
             self.query_label,
             self.query,
@@ -187,6 +192,7 @@ impl SchedulePanel {
             self.search,
             self.results_label,
             self.results,
+            self.result_description,
             self.open,
             self.favorite,
             self.alias_label,
@@ -274,7 +280,14 @@ impl SchedulePanel {
             x,
             y + scale.px(79),
             left,
-            lower - scale.px(83),
+            lower - scale.px(112),
+        );
+        at(
+            self.result_description,
+            x,
+            y + lower - scale.px(30),
+            left,
+            scale.px(28),
         );
         at(self.open, x, y + lower, half, small);
         at(
@@ -412,7 +425,7 @@ impl SchedulePanel {
             (CATEGORY, CBN_SELCHANGE) | (SEARCH, 0) => {
                 self.begin_search(&mut model, Duration::ZERO)
             }
-            (RESULTS, LBN_SELCHANGE) => self.render_actions(&model, true),
+            (RESULTS, LBN_SELCHANGE) => self.render_actions(&model, false),
             (OPEN, 0) | (RESULTS, LBN_DBLCLK) if model.ready => {
                 if let Some(target) = self.chosen(&model) {
                     let already = model
@@ -438,6 +451,8 @@ impl SchedulePanel {
                             .rename_favorite(target.key(), &get_text(self.alias, 80));
                     }
                     self.save_profile(&model);
+                    // Explicit save/removal, unlike a result redraw, may reset the editor.
+                    self.render_actions(&model, true);
                     // Recompute local results immediately with the renamed favorite.
                     self.begin_search(&mut model, SearchRequest::TYPING_DEBOUNCE);
                     self.render_week(&model, false);
@@ -579,11 +594,15 @@ impl SchedulePanel {
         unsafe {
             SendMessageW(self.results, LB_RESETCONTENT, 0, 0);
             for target in &model.rows {
-                let label = format!(
+                let mut label = format!(
                     "{} · {}",
                     display_target(&model.profile, target),
                     category_name(target.kind)
                 );
+                if !target.description.trim().is_empty() {
+                    label.push_str(" · ");
+                    label.push_str(&single_line(&target.description));
+                }
                 SendMessageW(
                     self.results,
                     LB_ADDSTRING,
@@ -598,7 +617,7 @@ impl SchedulePanel {
                 SendMessageW(self.results, LB_SETCURSEL, index, 0);
             }
         }
-        self.render_actions(model, true);
+        self.render_actions(model, false);
         self.render_search_status(model);
     }
 
@@ -637,7 +656,11 @@ impl SchedulePanel {
                 "В избранное"
             },
         );
-        if reset_alias {
+        let description = picked.as_ref().map_or("", |t| t.description.trim());
+        set(self.result_description, &single_line(description));
+        let editor_target = favorite.map(|f| f.target.key());
+        let target_changed = self.alias_target.replace(editor_target) != editor_target;
+        if reset_alias || target_changed {
             let value = favorite
                 .filter(|f| f.name() != f.target.name)
                 .map_or("", |f| f.name());

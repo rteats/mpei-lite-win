@@ -28,6 +28,8 @@ Keep `ScheduleState` and `ScheduleProfile` on the owner side. Use the existing T
 
 Snapshot filenames encode the target category, target ID and Moscow Monday. An invalid, oversized, foreign-key or unsupported version is a miss. A successfully downloaded replacement is written through a synced, unique same-directory temporary file and an atomic rename; errors leave the last good file untouched. Retention keeps the current Monday minus 12 weeks through plus 26 weeks, inclusive.
 
+The result list includes the target's description when available, as in Android's global search, so two targets of the same type with the same name can be told apart. The selected description is repeated below the list for narrow layouts. A background result redraw keeps the unsaved favorite-name edit for the same target. Normal close waits for the FIFO preference writes and warns if the latest full profile snapshot could not be saved.
+
 See the [Windows smoke and cached-startup profile](performance/issue-2-native-schedule.md) for reproduction and the remaining local validation.
 
 ## Review follow-up: persistence and dependency choices
