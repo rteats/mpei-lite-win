@@ -620,7 +620,42 @@ mod tests {
     }
 
     #[test]
-    fn a_native_grid_row_can_paint_four_lines_at_both_dpis() {
+    fn refresh_preserves_selected_lesson_and_both_scroll_axes() {
+        unsafe {
+            let (parent, grid) = native_grid();
+            let with_scroll = |grid: &Grid| {
+                let mut info = SCROLLINFO {
+                    cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_POS,
+                    ..SCROLLINFO::default()
+                };
+                GetScrollInfo(grid.window, SB_HORZ, &mut info);
+                (SendMessageW(grid.window, LVM_GETTOPINDEX, 0, 0), info.nPos)
+            };
+            let scale = Scale(96);
+            grid.font(&scale, 16);
+            grid.layout(&scale, 0, 0, 350, 190);
+            let mut week = test_week();
+            let profile = ScheduleProfile::default();
+            grid.render(Some(&week), &profile);
+            grid.select_row(1);
+            let chosen = grid.selected_lesson().unwrap().lesson;
+            SendMessageW(grid.window, LVM_SCROLL, 220, 4 * 72);
+            let old = with_scroll(&grid);
+            assert!(old.0 > 1 && old.1 > 0, "test could not scroll: {old:?}");
+            week.fetched_at_ms += 1;
+            grid.render(Some(&week), &profile);
+            assert_eq!(grid.selected_lesson().unwrap().lesson, chosen);
+            assert_eq!(with_scroll(&grid), old);
+            week.target.id += 1;
+            grid.render(Some(&week), &profile);
+            assert!(grid.selected_lesson().is_none());
+            assert_eq!(with_scroll(&grid), (0, 0));
+            DestroyWindow(parent);
+        }
+    }
+
+    unsafe fn native_grid() -> (HWND, Grid) {
         unsafe {
             let common = INITCOMMONCONTROLSEX {
                 dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -644,6 +679,14 @@ mod tests {
             assert!(!parent.is_null());
             let grid = Grid::create(parent, 208);
             assert!(!grid.window.is_null());
+            (parent, grid)
+        }
+    }
+
+    #[test]
+    fn a_native_grid_row_can_paint_four_lines_at_both_dpis() {
+        unsafe {
+            let (parent, grid) = native_grid();
             grid.render(Some(&test_week()), &ScheduleProfile::default());
             for dpi in [96, 192, 96] {
                 let scale = Scale(dpi);

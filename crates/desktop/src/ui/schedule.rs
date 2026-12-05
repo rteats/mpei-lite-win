@@ -723,10 +723,13 @@ impl SchedulePanel {
             if let Some(initial) = initial
                 && let Some(week) = pick_week(self.window, initial)
                 && let Ok(mut model) = self.model.try_borrow_mut()
-                && (model.week != Some(week)
-                    || (model.state.week_error().is_some() && !model.state.week_pending()))
             {
-                self.begin_week(&mut model, week, week == WeekStart::current_moscow());
+                model.related = None;
+                if model.week != Some(week)
+                    || (model.state.week_error().is_some() && !model.state.week_pending())
+                {
+                    self.begin_week(&mut model, week, week == WeekStart::current_moscow());
+                }
             }
             return true;
         }
@@ -771,6 +774,11 @@ impl SchedulePanel {
                 }
             }
             (PREVIOUS, 0) | (TODAY, 0) | (NEXT, 0) | (REFRESH, 0) => {
+                if id != REFRESH {
+                    // A week navigation supersedes automatic navigation from a lesson.
+                    // Search may still finish and populate the sidebar.
+                    model.related = None;
+                }
                 if let Some(selected) = model.week {
                     let current = WeekStart::current_moscow();
                     let requested = match id {
