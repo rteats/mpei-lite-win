@@ -510,8 +510,7 @@ function Test-NativeBars {
             Assert ($null -ne $entry) 'Exported archive is missing the runtime journal'
             $stream = [IO.StreamReader]::new($entry.Open())
             try { $journal = $stream.ReadToEnd() } finally { $stream.Dispose() }
-            $events = @($journal -split "
-" | Where-Object { $_.Trim().Length -gt 0 } | ForEach-Object { ConvertFrom-Json $_ })
+            $events = @($journal -split '\r?\n' | Where-Object { $_.Trim().Length -gt 0 } | ForEach-Object { ConvertFrom-Json $_ })
             Assert (@($events | Where-Object { $_.stage -eq 'bars' -and $_.bars.stage -eq 'protected_storage' }).Count -gt 0) 'Missing completed BARS storage event'
             Assert (@($events | Where-Object { $_.stage -eq 'bars' -and $_.bars.stage -eq 'login_form' -and $_.bars.network -eq 'connection' }).Count -gt 0) 'Missing classified BARS connection failure'
             foreach ($private in @('synthetic-smoke-user', 'synthetic-smoke-password', 'bars.mpei.ru', 'studentID=')) {
