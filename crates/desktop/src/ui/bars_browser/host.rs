@@ -37,6 +37,7 @@ pub(super) enum Fixture {
     Normal,
     ControllerDelay,
     Watchdog,
+    MissingRuntime,
 }
 
 impl Fixture {
@@ -47,6 +48,7 @@ impl Fixture {
             match std::env::var("MPEI_WEBVIEW_TEST_DELAY").as_deref() {
                 Ok("controller") => Self::ControllerDelay,
                 Ok("watchdog") => Self::Watchdog,
+                Ok("missing") => Self::MissingRuntime,
                 _ => Self::Normal,
             }
         } else {

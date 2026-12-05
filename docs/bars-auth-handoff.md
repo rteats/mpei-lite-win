@@ -10,9 +10,9 @@ Base: the published timetable release, commit `f2f7683`, version `2026.12.05.340
 - The private vault only publishes one verified account at a time. The active pointer is DPAPI-protected; random directory names and protected envelopes are bound to their scope and file purpose. Records and session are committed together; the opt-in password is separate, and reuse requires a user action. Temporary and final files contain only ciphertext. Account changes unpublish the old scope before authentication; expiry removes the session but not the complete cached snapshot. Explicit logout clears the local files, not a server-side session established elsewhere.
 - No BARS credentials, codes, cookies, identities, private HTML, HAR or academic records enter diagnostics. Tests use fictional values; the release smoke holds a loopback proxy connection before any HTTPS exchange with the university.
 
-## WebView2 decision
+## Original WebView2 decision (before authorized transport testing)
 
-At the pinned [Android revision](https://github.com/rteats/mpei-lite/tree/70d3683f5f12125f6272311ecbbef29a86c3e62c), the current BARS screen uses its native authentication ViewModel and does not create a WebView. The portable tests reproduce the reference's form and route behavior, including the intermediate post-MFA landing. There is no demonstrated case here requiring a Windows browser, so this draft does not load or package WebView2.
+At the pinned [Android revision](https://github.com/rteats/mpei-lite/tree/70d3683f5f12125f6272311ecbbef29a86c3e62c), the current BARS screen uses its native authentication ViewModel and does not create a WebView. The portable tests reproduce the reference's form and route behavior, including the intermediate post-MFA landing. There is no demonstrated case here requiring a Windows browser, so the original version did not load or package WebView2. See the later correction below.
 
 Reconsider only if an authorized live flow reproducibly requires browser interaction. If that happens, require explicit opt-in, check the installed runtime only then ([Microsoft runtime detection](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution#detect-if-a-webview2-runtime-is-already-installed)), allow only verified HTTPS navigations, and keep the environment isolated and short-lived. Missing runtime must not block native login or cached records. A denial, expired session, unknown identity or malformed academic page is not a reason to bypass the direct-client checks.
 
@@ -155,14 +155,18 @@ account is still present, first use its normal logout if you want to clear it.
 The app requires an up-to-date Microsoft Edge WebView2 Runtime. It does
 not install the runtime automatically.
 
-1. **First check the page without signing in.** Confirm the official login
-   form is visible, or export the sanitized diagnostic result if it fails.
-   Stop on 403 or 429. Use your normal browser separately if needed.
+1. **First check the page without signing in.** The app opens a separate
+   modeless **БАРС — Вход** window. While it loads, resize or open Settings
+   in the main window to check responsiveness. Confirm the official login
+   form is visible. If startup stalls, leave the main app running for the
+   30-second watchdog, then export diagnostics from Settings. For 403 or
+   429, stop and export diagnostics without retrying. Report only the
+   sanitized BARS stages and outcomes, not credentials or a HAR.
 2. If the expected form loads, manually enter your own authorized account
    and complete MAX through the official page. Do not send a HAR or any
    personal data to this project.
-3. When the site's authenticated page or role menu is shown, use
-   **Загрузить оценки**. WebView2 navigates the official student flow and
+3. When the site's authenticated page or role menu is shown, switch back
+   to the main window and use **Загрузить оценки**. WebView2 navigates the official student flow and
    Summary in the same authenticated context. A deputy student's list must
    resolve to exactly one student and any redirect to Main must match.
    Main and Summary must validate for the same student and semester before
@@ -196,3 +200,52 @@ on Schedule, idle native BARS, WebView process startup, and browser
 process teardown are measured separately. Local live login-page, MAX,
 ordinary/deputy and real-data rendering are not claimed verified until
 tested on Windows.
+
+### Initialization hang at 81f625d
+
+The old WM_COMMAND path ran the WebView2 environment loader inline on
+the main window's STA. The environment callback performed controller
+creation inline; the controller callback called policy setup, sizing and
+initial navigation generically under one error handler. Main window layout
+and browser close also entered synchronous COM calls, and the old
+watchdog was a WM_TIMER on the same thread. Thus a stalled SDK call
+could prevent painting, cancellation, timeout reporting and other main
+messages. The authorized report does not name which COM call stalled on
+that machine. The synthetic regression injects a stall at controller
+creation to reproduce that class of freeze; this is not attribution of
+the original hardware stall to that exact call.
+
+The new STA is created only on explicit WebView2 selection, and owns
+all browser COM pointers, the modeless window and its Win32 message
+pump. No parent/owner links attach the two input queues. Init callbacks
+enqueue completions and return before the next stage; window procedures
+schedule layout/close instead of entering COM reentrantly. Shell commands,
+updates and cancellation cross threads via a wake event and posted
+messages, never synchronous calls into the browser. The independent
+watchdog records the last initialization call or pending callback with
+elapsed time, then releases the native UI even if COM is still blocked.
+Diagnostics use only typed stages/outcomes and numeric HRESULTs. A paused
+or unresponsive STA is not forcibly terminated and may keep its own
+window until it returns; no new browser starts while the old worker owns
+the session. The user can exit the main app without waiting on it.
+There is no automatic browser relaunch.
+
+Unique per-session profile directories under the app's per-user
+`browser-private-v1` directory are durable cleanup intent, not reusable
+profiles. Cleanup waits for browser-process exit off the main thread.
+On restart or retry, browser open takes a file lease and removes known
+leftovers before a fresh profile can open. Locked leftovers block a
+new browser and remain for retry; restarting never restores a browser
+session. The app does not search arbitrary temporary directories for the
+untracked profiles of builds before this repair.
+
+Hosted CI uses synthetic offline HTML only. The WebView smoke tests
+probe the main window during a blocked controller call, cancel before
+controller creation, verify the independent watchdog in the exported
+journal, exit while the browser thread is blocked, reopen after a locked
+profile is released, verify missing-runtime and browser-process failure,
+and check that the actual browser viewport grows with the modeless
+window. The official page and physical Windows DPI/keyboard checks still
+require an authorized local run: try keyboard focus/Tab in the sign-in
+form, moving/resizing the browser, cancel while it loads, and reopening
+after successful local cleanup.

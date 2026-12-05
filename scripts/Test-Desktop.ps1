@@ -764,11 +764,33 @@ function Find-BarsBrowser {
 
 function Open-BarsBrowser {
     $tab = [DesktopSmoke]::FindClass($window, [IntPtr]::Zero, 'SysTabControl32')
-    [void][DesktopSmoke]::Send($tab, 0x0100, 0x27)
+    if ([DesktopSmoke]::Send($tab, 0x130B) -ne 1) {
+        [void][DesktopSmoke]::Send($tab, 0x0100, 0x27)
+    }
     $open = [DesktopSmoke]::GetDlgItem($window, 337)
     [void](Wait-Until { [DesktopSmoke]::IsWindowVisible($open) -and [DesktopSmoke]::IsWindowEnabled($open) } 'The explicit WebView2 option did not become available')
     [void][DesktopSmoke]::Send($open, 0x00F5)
     return [DesktopSmoke]::GetDlgItem($window, 320)
+}
+
+function Read-ExportedBarsJournal {
+    $dialog = Open-Settings
+    try {
+        $export = [DesktopSmoke]::GetDlgItem($dialog, 105)
+        [void][DesktopSmoke]::Send([DesktopSmoke]::GetDlgItem($dialog, 103), 0x00F5)
+        $archive = Wait-Until {
+            $candidate = [DesktopSmoke]::ReadText($export)
+            if ($candidate.EndsWith('.zip') -and (Test-Path -LiteralPath $candidate)) { $candidate }
+        } 'Could not export the BARS diagnostics'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+        try {
+            $reader = [IO.StreamReader]::new($zip.GetEntry('runtime.jsonl').Open())
+            try { $reader.ReadToEnd() } finally { $reader.Dispose() }
+        } finally { $zip.Dispose() }
+    } finally {
+        [void][DesktopSmoke]::Send($dialog, 0x0111, 2)
+    }
 }
 
 function Test-BarsWebViewEarlyLifecycle {
@@ -798,6 +820,8 @@ function Test-BarsWebViewEarlyLifecycle {
         [void](Wait-Until {
             (Find-BarsBrowser) -eq [IntPtr]::Zero
         } 'Late controller startup left the authentication window visible' -TimeoutMs 16000)
+        $journal = Read-ExportedBarsJournal
+        Assert ($journal -match '"stage":"browser_controller_request".*"outcome":"cancelled"') 'Delayed controller did not observe cancellation'
         Stop-Desktop
 
         $env:MPEI_WEBVIEW_TEST_DELAY = 'watchdog'
@@ -811,21 +835,9 @@ function Test-BarsWebViewEarlyLifecycle {
         } 'Independent watchdog did not release the shell controls' -TimeoutMs 5000)
         [void][DesktopSmoke]::Send($window, 0)
         Assert ((Find-BarsBrowser) -ne [IntPtr]::Zero) 'Watchdog test missed the blocked STA'
-        $dialog = Open-Settings
-        [void][DesktopSmoke]::Send([DesktopSmoke]::GetDlgItem($dialog, 103), 0x00F5)
-        $export = [DesktopSmoke]::GetDlgItem($dialog, 105)
-        $archive = Wait-Until {
-            $candidate = [DesktopSmoke]::ReadText($export)
-            if ($candidate.EndsWith('.zip') -and (Test-Path -LiteralPath $candidate)) { $candidate }
-        } 'Could not export watchdog diagnostic while STA was blocked'
-        $zip = [IO.Compression.ZipFile]::OpenRead($archive)
-        try {
-            $reader = [IO.StreamReader]::new($zip.GetEntry('runtime.jsonl').Open())
-            try { $journal = $reader.ReadToEnd() } finally { $reader.Dispose() }
-            Assert ($journal -match '"stage":"browser_controller_request".*"outcome":"timed_out"') 'Watchdog archive did not identify blocking stage'
-            Assert ($journal -notmatch 'mpei-bars-smoke\.invalid|browser-private-v1|session-[0-9a-zA-Z]') 'Watchdog archive leaked profile or request data'
-        } finally { $zip.Dispose() }
-        [void][DesktopSmoke]::PostMessage($dialog, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+        $journal = Read-ExportedBarsJournal
+        Assert ($journal -match '"stage":"browser_controller_request".*"outcome":"timed_out"') 'Watchdog archive did not identify blocking stage'
+        Assert ($journal -notmatch 'mpei-bars-smoke\.invalid|browser-private-v1|session-[0-9a-zA-Z]') 'Watchdog archive leaked profile or request data'
         Stop-Desktop
 
         $base = Join-Path $env:LOCALAPPDATA 'MPEI Lite Win\browser-private-v1'
@@ -848,6 +860,17 @@ function Test-BarsWebViewEarlyLifecycle {
         Assert (!(Test-Path -LiteralPath $dir)) 'Abandoned profile survived successful recovery'
         [void][DesktopSmoke]::PostMessage((Find-BarsBrowser), 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
         [void](Wait-Until { (Find-BarsBrowser) -eq [IntPtr]::Zero } 'Closing browser with its window chrome did not work')
+        Stop-Desktop
+
+        $env:MPEI_WEBVIEW_TEST_DELAY = 'missing'
+        Start-Desktop
+        [void](Open-BarsBrowser)
+        [void](Wait-Until {
+            [DesktopSmoke]::IsWindowVisible([DesktopSmoke]::GetDlgItem($window, 337)) -and
+                (Find-BarsBrowser) -eq [IntPtr]::Zero
+        } 'Missing runtime did not return to native sign-in')
+        $journal = Read-ExportedBarsJournal
+        Assert ($journal -match '"stage":"browser_runtime".*"outcome":"not_present".*"hresult":-2147024894') 'Missing-runtime diagnostics did not include the numeric failure'
         Stop-Desktop
     } finally {
         Remove-Item Env:MPEI_WEBVIEW_TEST_DELAY -ErrorAction SilentlyContinue
@@ -923,6 +946,22 @@ function Test-BarsWebView {
             browser_open = $active
             browser_closed = $closed
         } | ConvertTo-Json -Depth 4 -Compress
+        $base = Join-Path $env:LOCALAPPDATA 'MPEI Lite Win\browser-private-v1'
+        [void](Wait-Until {
+            @(Get-ChildItem -LiteralPath $base -Directory -Filter 'session-*').Count -eq 0
+        } 'WebView2 did not remove the closed profile' -TimeoutMs 10000)
+        # Kill only the browser process whose parent is this synthetic fixture app.
+        $status = Open-BarsBrowser
+        [void](Wait-Until { [DesktopSmoke]::ReadText($status) -eq 'WebView2 synthetic fixture loaded.' } 'Could not open the process-failure fixture' -TimeoutMs 32000)
+        $browserProcess = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id) AND Name = 'msedgewebview2.exe'")
+        Assert ($browserProcess.Count -eq 1) 'The synthetic app did not own exactly one browser process'
+        Stop-Process -Id $browserProcess[0].ProcessId -Force
+        [void](Wait-Until {
+            (Find-BarsBrowser) -eq [IntPtr]::Zero -and
+                [DesktopSmoke]::IsWindowVisible([DesktopSmoke]::GetDlgItem($window, 337))
+        } 'Browser-process failure did not restore native sign-in' -TimeoutMs 10000)
+        $journal = Read-ExportedBarsJournal
+        Assert ($journal -match '"stage":"browser_process".*"outcome":"invalid_state"') 'Missing browser-process failure diagnostic'
         Stop-Desktop
     } finally {
         $env:MPEI_WEBVIEW_SYNTHETIC = $originalFixture

@@ -270,6 +270,11 @@ impl BrowserSession {
         }
         unsafe {
             self.step(BrowserRuntime, || {
+                if self.fixture == Fixture::MissingRuntime {
+                    return Err(Error::from_hresult(windows::core::HRESULT(
+                        0x8007_0002_u32 as i32,
+                    )));
+                }
                 let mut version = PWSTR::null();
                 GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version)?;
                 drop(take_pwstr(version));
@@ -323,12 +328,17 @@ impl BrowserSession {
     }
 
     fn report_call<T>(&self, stage: DiagnosticStage, result: &Result<T>, began: Instant) {
-        self.shared.trace.report_browser_stage(
-            stage,
-            result_outcome(result),
-            began,
-            result.as_ref().err().map(|error| error.code().0),
-        );
+        let hresult = result.as_ref().err().map(|error| error.code().0);
+        let outcome = if stage == DiagnosticStage::BrowserRuntime
+            && hresult == Some(0x8007_0002_u32 as i32)
+        {
+            Outcome::NotPresent
+        } else {
+            result_outcome(result)
+        };
+        self.shared
+            .trace
+            .report_browser_stage(stage, outcome, began, hresult);
     }
 
     fn create_controller(
