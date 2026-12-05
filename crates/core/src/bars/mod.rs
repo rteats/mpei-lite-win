@@ -1,8 +1,8 @@
 //! Direct BARS login and validated academic extraction. Sensitive types deliberately lack Debug.
 mod browser;
 pub use browser::{
-    BROWSER_START, BrowserCapture, BrowserNext, browser_can_capture, browser_navigation_allowed,
-    browser_origin_allowed,
+    BROWSER_START, BrowserCapture, BrowserExtraction, BrowserNext, browser_can_capture,
+    browser_navigation_allowed, browser_origin_allowed,
 };
 mod diagnostics;
 mod html;

@@ -1000,6 +1000,47 @@ function Test-BarsWebView {
     }
 }
 
+function Test-BarsWebViewExtraction {
+    $env:MPEI_WEBVIEW_SYNTHETIC = '1'
+    $env:MPEI_WEBVIEW_TEST_DELAY = 'extraction'
+    try {
+        Start-Desktop
+        [void](Open-BarsBrowser)
+        $import = [DesktopSmoke]::GetDlgItem($window, 339)
+        [void](Wait-Until {
+            [DesktopSmoke]::IsWindowVisible($import) -and [DesktopSmoke]::IsWindowEnabled($import)
+        } 'Synthetic Main navigation did not enable the import' -TimeoutMs 32000)
+        [void][DesktopSmoke]::Send($import, 0x00F5)
+        $records = [DesktopSmoke]::GetDlgItem($window, 336)
+        $rendered = -join (@(0x041C,0x043E,0x0434,0x0435,0x043B,0x0438,0x0440,0x043E,0x0432,0x0430,0x043D,0x0438,0x0435) |
+            ForEach-Object { [char]$_ })
+        try {
+            [void](Wait-Until {
+                [DesktopSmoke]::IsWindowVisible($records) -and [DesktopSmoke]::ReadText($records).Contains($rendered)
+            } 'Rendered Main and Summary did not reach the native academic pane' -TimeoutMs 16000)
+        } catch {
+            Write-WebViewStages (Read-ExportedBarsJournal)
+            throw
+        }
+        $journal = Read-ExportedBarsJournal
+        $events = @($journal -split '\r?\n' | Where-Object { $_.Trim().Length -gt 0 } |
+            ForEach-Object { (ConvertFrom-Json $_).bars } | Where-Object { $_.stage -eq 'browser_extraction' })
+        foreach ($route in @('main', 'summary')) {
+            Assert (@($events | Where-Object { $_.route -eq $route -and $_.extraction.retrying }).Count -gt 0) "Missing delayed DOM observation for $route"
+            Assert (@($events | Where-Object {
+                $_.route -eq $route -and $_.outcome -eq 'verified' -and $_.extraction.structure.semester -eq 'agree'
+            }).Count -eq 1) "Missing verified semester from the live option and label for $route"
+        }
+        Assert ($journal -notmatch 'synth-a|studentID=|<table|bars\.mpei\.ru' -and !$journal.Contains($rendered)) 'WebView archive leaked fixture data'
+        Wait-BarsBrowserClean
+        Stop-Desktop
+        Write-Host 'WebView2 delayed Main and Summary extraction and diagnostic redaction passed.'
+    } finally {
+        Remove-Item Env:MPEI_WEBVIEW_TEST_DELAY -ErrorAction SilentlyContinue
+        Remove-Item Env:MPEI_WEBVIEW_SYNTHETIC -ErrorAction SilentlyContinue
+    }
+}
+
 Assert ((Find-Main) -eq [IntPtr]::Zero) 'Close the existing MPEI Lite Win instance before the smoke test'
 $originalData = $env:LOCALAPPDATA
 $scratch = Join-Path ([IO.Path]::GetTempPath()) "mpei-win-smoke-$([guid]::NewGuid())"
@@ -1169,7 +1210,7 @@ try {
     Remove-Item -LiteralPath $diagnosticsDirectory
     Move-Item -LiteralPath (Join-Path $data 'diagnostics-before-failure') -Destination $diagnosticsDirectory
     Test-NativeBars
-    if ($WebViewProfile) { Test-BarsWebViewEarlyLifecycle; Test-BarsWebView }
+    if ($WebViewProfile) { Test-BarsWebViewEarlyLifecycle; Test-BarsWebView; Test-BarsWebViewExtraction }
     Test-BarsCleanupRecovery
     Test-NativeSchedule
     'Windows desktop smoke passed.'

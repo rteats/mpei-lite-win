@@ -252,3 +252,41 @@ window. The official page and physical Windows DPI/keyboard checks still
 require an authorized local run: try keyboard focus/Tab in the sign-in
 form, moving/resizing the browser, cancel while it loads, and reopening
 after successful local cleanup.
+
+### Academic extraction after successful WebView2 sign-in
+
+Authorized Windows testing at merge preview 5811aa1 confirmed initialization,
+HTTP 200 on the official login page and the student's Main page, and clean
+shutdown. Five Main observations returned `malformed_records`; Summary was
+never requested. Native HTTP still returned 403. No transport, login, MAX,
+certificate, navigation trust, or DPAPI behavior is changed in this follow-up.
+
+The pinned Android `BarsHtmlParser` and `BarsPageScripts` use the rendered
+semester label, recognize a preceding heading for each discipline block, and
+map activity fields by row kind without requiring every row to have four
+columns. The desktop parser now accepts a concrete scoped widget label when
+a selected option is a placeholder, observes the current option rather than
+its original HTML attribute, and rejects conflicting concrete semester
+evidence. It counts only direct row cells, ignores embedded/collapsed detail,
+recognizes legitimate ungraded score rows and retains the native lecturer,
+grade and assessment fields. The Summary checks keep the Android compact
+header filtering while requiring usable report body rows or an explicit
+empty period, a concrete matching semester, and the same verified student.
+
+The WebView adapter receives a tagged JSON value directly from ExecuteScript.
+It creates an inert internal DOM snapshot with scripts and input values removed.
+A bounded 400 ms recheck (up to eight additional observations) allows the
+same document to populate its AJAX tables; it neither reloads nor reauthenticates
+and discards stale completions. No raw HTML, URLs, names, semester values,
+grades or identifiers reach the journal. Under `browser_extraction`,
+`extraction.problem` distinguishes script, size, semester, container, activity
+and report errors; `extraction.structure` records only bounded counts and
+fixed semester outcomes. Counts are saturated at 255, and `activity_widths`
+buckets row sizes 1, 2, 3, 4 and 5+. `retrying` denotes another local DOM
+observation, not a network request.
+
+The original authorized DOM is not needed for this work and was not collected.
+The differences are reproduced with synthetic markup, not proof that one
+particular mismatch caused the live failure. Revalidate on an authorized
+Windows account with **Вход через WebView2** then **Загрузить оценки**; on
+failure share only the sanitized diagnostic archive, not account data or HTML.

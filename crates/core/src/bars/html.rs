@@ -1,3 +1,4 @@
+use super::diagnostics::{ExtractionProblem as Issue, ExtractionShape, SemesterCheck};
 use super::{Failure, Form, Page, now_ms, student_id, trusted};
 use reqwest::Url;
 use scraper::{ElementRef, Html, Selector};
@@ -194,7 +195,7 @@ fn as_value(text: &str) -> Option<String> {
 
 fn semester_key(value: &str) -> Option<String> {
     let value = clean(value).to_lowercase().replace(['–', '—'], "-");
-    (!value.is_empty()
+    let concrete = !value.is_empty()
         && value.len() <= 160
         && value.split(|c: char| !c.is_ascii_digit()).any(|part| {
             part.len() == 4
@@ -204,18 +205,99 @@ fn semester_key(value: &str) -> Option<String> {
         })
         && !["выберите", "загрузка", "не выбран", "все семестры"]
             .iter()
-            .any(|placeholder| value.contains(placeholder)))
-    .then_some(value)
+            .any(|placeholder| value.contains(placeholder));
+    concrete.then(|| {
+        value
+            .replace(" /", "/")
+            .replace("/ ", "/")
+            .replace(" -", "-")
+            .replace("- ", "-")
+    })
 }
 
-fn verified_semester(values: impl IntoIterator<Item = String>) -> Result<String, Failure> {
-    let mut values = values.into_iter();
-    let value = values.next().ok_or(Failure::MalformedRecords)?;
-    let key = semester_key(&value).ok_or(Failure::MalformedRecords)?;
-    if values.any(|other| semester_key(&other).as_ref() != Some(&key)) {
-        return Err(Failure::MalformedRecords);
+fn count(value: usize) -> u8 {
+    u8::try_from(value).unwrap_or(u8::MAX)
+}
+
+fn semester(doc: &Html, summary: bool, shape: &mut ExtractionShape) -> Result<String, Issue> {
+    let selector = if summary {
+        "#div-Summary #ddl_StudyFilterSemester"
+    } else {
+        "#ddl_StudyFilterSemester"
+    };
+    let selectors: Vec<_> = doc.select(&select(selector)).collect();
+    let options: Vec<_> = selectors
+        .iter()
+        .flat_map(|node| {
+            node.select(&select("option[selected]:not([disabled])"))
+                .map(text)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let widgets = if summary {
+        "#div-Summary [data-id='ddl_StudyFilterSemester'] .filter-option-inner-inner"
+    } else {
+        "[data-id='ddl_StudyFilterSemester'] .filter-option-inner-inner"
+    };
+    let label = select(".filter-option-inner-inner");
+    let mut labels: Vec<_> = doc.select(&select(widgets)).map(text).collect();
+    if labels.is_empty()
+        && let [owner] = selectors.as_slice()
+        && let Some(wrapper) = owner
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .find(|el| el.value().classes().any(|c| c == "bootstrap-select"))
+    {
+        labels = wrapper.select(&label).map(text).collect();
     }
-    Ok(value)
+    if labels.is_empty() {
+        let fallback: Vec<_> = doc
+            .select(&select(if summary {
+                "#div-Summary .filter-option-inner-inner"
+            } else {
+                ".filter-option-inner-inner"
+            }))
+            .map(text)
+            .collect();
+        // An unscoped label is only credible if no other widget competes.
+        if summary || fallback.len() == 1 || selectors.is_empty() {
+            labels = fallback;
+        }
+    }
+    shape.semester_selectors = count(selectors.len());
+    shape.selected_options = count(options.len());
+    shape.semester_labels = count(labels.len());
+    let keys: BTreeSet<_> = options
+        .iter()
+        .chain(&labels)
+        .filter_map(|value| semester_key(value))
+        .collect();
+    let observed = match (selectors.len(), options.len(), keys.len()) {
+        (a, b, _) if a > 1 || b > 1 => SemesterCheck::Conflict,
+        (_, _, 0) if labels.is_empty() && options.is_empty() => SemesterCheck::Missing,
+        (_, _, 0) => SemesterCheck::NotConcrete,
+        (_, _, 1) => match (
+            labels.iter().any(|v| semester_key(v).is_some()),
+            options.iter().any(|v| semester_key(v).is_some()),
+        ) {
+            (true, true) => SemesterCheck::Agree,
+            (true, false) => SemesterCheck::Label,
+            (false, true) => SemesterCheck::SelectedOption,
+            _ => unreachable!(),
+        },
+        _ => SemesterCheck::Conflict,
+    };
+    shape.semester = observed;
+    match observed {
+        SemesterCheck::Missing => Err(Issue::SemesterMissing),
+        SemesterCheck::NotConcrete => Err(Issue::SemesterNotConcrete),
+        SemesterCheck::Conflict => Err(Issue::SemesterConflict),
+        _ => Ok(labels
+            .into_iter()
+            .chain(options)
+            .find(|v| semester_key(v).is_some())
+            .unwrap()),
+    }
 }
 
 fn explicit_empty(value: &str) -> bool {
@@ -274,32 +356,12 @@ fn complete_report_rows(rows: &[Vec<SummaryCell>]) -> bool {
     }
 }
 
-fn activity(columns: Vec<String>) -> Result<Activity, Failure> {
-    let [name, rest @ ..] = columns.as_slice() else {
-        return Err(Failure::MalformedRecords);
-    };
+fn activity(columns: Vec<String>, span: bool) -> Option<Activity> {
+    let name = columns.first()?.trim();
     if name.is_empty() {
-        return Err(Failure::MalformedRecords);
+        return None;
     }
-    let (name, weight, week, mark) = match rest {
-        [weight, week, mark] => {
-            let suffix = "(критерии)";
-            let title = if name.to_lowercase().ends_with(suffix) {
-                name[..name.len() - suffix.len()].trim_end()
-            } else {
-                name
-            };
-            (title, as_value(weight), as_value(week), as_value(mark))
-        }
-        [week, mark] if name.starts_with("Контрольная неделя") => {
-            (name.as_str(), None, as_value(week), as_value(mark))
-        }
-        [mark] => (name.as_str(), None, None, as_value(mark)),
-        _ => return Err(Failure::MalformedRecords),
-    };
-    let kind = if weight.is_some() || columns.len() == 4 {
-        ActivityKind::Assessment
-    } else if name.starts_with("Балл текущего") {
+    let semantic = if name.starts_with("Балл текущего") {
         ActivityKind::CurrentScore
     } else if name.starts_with("Контрольная неделя") {
         ActivityKind::ControlWeek
@@ -310,24 +372,174 @@ fn activity(columns: Vec<String>) -> Result<Activity, Failure> {
     } else {
         ActivityKind::Other
     };
-    Ok(Activity {
+    // A one-cell banner or a loading row is not a named activity. A known
+    // score row can legitimately exist before a grade is posted.
+    if semantic == ActivityKind::Other
+        && (columns.len() == 1
+            || heading_label(name)
+            || (span && columns[1..].iter().all(String::is_empty)))
+    {
+        return None;
+    }
+    let col = |i| columns.get(i).and_then(|v: &String| as_value(v));
+    let (kind, title, weight, week, mark) = if semantic == ActivityKind::Other && columns.len() == 4
+    {
+        let suffix = "(критерии)";
+        let title = if name.to_lowercase().ends_with(suffix) {
+            name[..name.len() - suffix.len()].trim_end()
+        } else {
+            name
+        };
+        (ActivityKind::Assessment, title, col(1), col(2), col(3))
+    } else if semantic == ActivityKind::ControlWeek {
+        (semantic, name, None, col(1), col(2))
+    } else {
+        (semantic, name, None, None, col(1))
+    };
+    (!title.is_empty()).then(|| Activity {
         kind,
-        name: name.to_owned(),
+        name: title.to_owned(),
         weight,
         week,
         mark_and_date: mark,
     })
 }
 
-pub(super) fn marks(html: &str, student: String) -> Result<AcademicSnapshot, Failure> {
-    let doc = Html::parse_document(html);
-    let mut containers = doc
-        .select(&select("#div-Student_SemesterSheet__Mark"))
-        .collect::<Vec<_>>();
-    if containers.len() != 1 {
-        return Err(Failure::MalformedRecords);
+fn direct_text(element: ElementRef<'_>) -> String {
+    clean(
+        &element
+            .descendants()
+            .filter_map(|node| {
+                let value = node.value().as_text()?;
+                (!node
+                    .ancestors()
+                    .take_while(|ancestor| ancestor.id() != element.id())
+                    .filter_map(ElementRef::wrap)
+                    .any(|ancestor| {
+                        matches!(
+                            ancestor.value().name(),
+                            "table" | "script" | "style" | "template"
+                        ) || ancestor
+                            .value()
+                            .classes()
+                            .any(|class| class == "collapse" || class == "d-none")
+                    }))
+                .then_some::<&str>(value)
+            })
+            .collect::<String>(),
+    )
+}
+
+fn cells(row: ElementRef<'_>) -> impl Iterator<Item = ElementRef<'_>> {
+    row.child_elements()
+        .filter(|el| matches!(el.value().name(), "td" | "th"))
+}
+
+fn discipline_blocks(container: ElementRef<'_>) -> Vec<ElementRef<'_>> {
+    // The pinned native parser knows s_ss_*; the rendered Android extractor
+    // also accepts direct collapsed blocks (not every nested collapse is a subject).
+    let exact = select("div.collapse[id^=s_ss_]");
+    let table = select("table");
+    let collapse = select(".collapse");
+    container
+        .select(&collapse)
+        .filter(|block| {
+            !block
+                .ancestors()
+                .skip(1)
+                .take_while(|a| a.id() != container.id())
+                .filter_map(ElementRef::wrap)
+                .any(|a| a.value().classes().any(|class| class == "collapse"))
+                && (exact.matches(block)
+                    || (block
+                        .parent()
+                        .is_some_and(|parent| parent.id() == container.id())
+                        && block.select(&table).next().is_some()))
+        })
+        .collect()
+}
+
+fn activities(block: ElementRef<'_>, shape: &mut ExtractionShape) -> Vec<Activity> {
+    let collapse = select(".collapse");
+    let has_table = select("table");
+    let mut found = Vec::new();
+    for row in block.select(&select("tr")) {
+        let raw: Vec<_> = cells(row).collect();
+        let ancestors: Vec<_> = row
+            .ancestors()
+            .take_while(|a| a.id() != block.id())
+            .filter_map(ElementRef::wrap)
+            .collect();
+        if ancestors.iter().any(|a| a.value().name() == "tr") {
+            shape.nested_rows = shape.nested_rows.saturating_add(1);
+        }
+        let non_data = collapse.matches(&row)
+            || ancestors.iter().any(|a| {
+                collapse.matches(a)
+                    || a.value().name() == "thead"
+                    || (a.value().name() == "tr" && {
+                        let mut outer = cells(*a);
+                        outer.next().is_some_and(|first| {
+                            !direct_text(first).is_empty() || outer.next().is_some()
+                        })
+                    })
+            });
+        let data: Vec<_> = raw
+            .iter()
+            .copied()
+            .filter(|c| c.value().name() == "td")
+            .collect();
+        if non_data || data.is_empty() {
+            shape.ignored_rows = shape.ignored_rows.saturating_add(1);
+            continue;
+        }
+        let width = data.len().min(5) - 1;
+        shape.activity_widths[width] = shape.activity_widths[width].saturating_add(1);
+        let span = raw.iter().any(|cell| {
+            cell.attr("colspan")
+                .and_then(|v| v.parse::<u16>().ok())
+                .is_some_and(|v| v > 1)
+        });
+        if span {
+            shape.spanned_rows = shape.spanned_rows.saturating_add(1);
+        }
+        if data.len() == 1
+            && data[0].select(&has_table).next().is_some()
+            && direct_text(data[0]).is_empty()
+        {
+            shape.ignored_rows = shape.ignored_rows.saturating_add(1);
+            continue;
+        }
+        if let Some(activity) = activity(data.into_iter().map(direct_text).collect(), span) {
+            found.push(activity);
+        } else {
+            shape.ignored_rows = shape.ignored_rows.saturating_add(1);
+        }
     }
-    let container = containers.pop().unwrap();
+    found
+}
+
+pub(super) fn marks(html: &str, student: String) -> Result<AcademicSnapshot, Failure> {
+    marks_observed(html, student, &mut ExtractionShape::default())
+        .map_err(|_| Failure::MalformedRecords)
+}
+
+pub(super) fn marks_observed(
+    html: &str,
+    student: String,
+    shape: &mut ExtractionShape,
+) -> Result<AcademicSnapshot, Issue> {
+    let doc = Html::parse_document(html);
+    let containers: Vec<_> = doc
+        .select(&select("#div-Student_SemesterSheet__Mark"))
+        .collect();
+    shape.marks_containers = count(containers.len());
+    let semester = semester(&doc, false, shape);
+    let container = match containers.as_slice() {
+        [] => return Err(Issue::MarksContainerMissing),
+        [yes] => *yes,
+        _ => return Err(Issue::MarksContainerAmbiguous),
+    };
     let title_selection = select("#div-FormHeader .row .col-sm, #div-FormHeader .form-row .col-sm");
     let mut identity = doc
         .select(&title_selection)
@@ -343,30 +555,30 @@ pub(super) fn marks(html: &str, student: String) -> Result<AcademicSnapshot, Fai
             || (first.clone(), identity.next().unwrap_or_default()),
             |(name, group)| (name.trim().to_owned(), group.trim().to_owned()),
         );
-    let selected = select("#ddl_StudyFilterSemester option[selected]");
-    let fallback = select(".filter-option-inner-inner");
-    let explicit = doc.select(&selected).map(text).collect::<Vec<_>>();
-    let semester = if explicit.is_empty() {
-        verified_semester(doc.select(&fallback).map(text))?
-    } else {
-        verified_semester(explicit)?
-    };
     let mut disciplines = Vec::new();
-    let rows = select("tr:not(.collapse)");
-    let cells = select("td");
-    for block in container.select(&select("div.collapse[id^=s_ss_]")) {
+    let blocks = discipline_blocks(container);
+    shape.discipline_blocks = count(blocks.len());
+    let mut issue = None;
+    for block in blocks {
         let heading = block
             .prev_siblings()
             .find_map(ElementRef::wrap)
             .map(text)
-            .ok_or(Failure::MalformedRecords)?;
+            .unwrap_or_default();
         let parts: Vec<_> = heading
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
+        let activities = activities(block, shape);
         if parts.is_empty() {
-            return Err(Failure::MalformedRecords);
+            issue.get_or_insert(Issue::DisciplineHeadingMissing);
+            continue;
+        }
+        shape.discipline_headings = shape.discipline_headings.saturating_add(1);
+        if activities.is_empty() {
+            issue.get_or_insert(Issue::ActivitiesMissing);
+            continue;
         }
         let assessment = parts.iter().rposition(|part| {
             let part = part.to_lowercase();
@@ -388,16 +600,6 @@ pub(super) fn marks(html: &str, student: String) -> Result<AcademicSnapshot, Fai
                 parts.get(2).copied().unwrap_or(""),
             ),
         };
-        let mut activities = Vec::new();
-        for row in block.select(&rows) {
-            let columns: Vec<_> = row.select(&cells).map(text).collect();
-            if !columns.is_empty() {
-                activities.push(activity(columns)?);
-            }
-        }
-        if activities.is_empty() {
-            return Err(Failure::MalformedRecords);
-        }
         disciplines.push(Discipline {
             name,
             instructor: instructor.to_owned(),
@@ -405,9 +607,13 @@ pub(super) fn marks(html: &str, student: String) -> Result<AcademicSnapshot, Fai
             activities,
         });
     }
-    if disciplines.is_empty() && !explicit_empty(&text(container)) {
-        return Err(Failure::MalformedRecords);
+    if let Some(issue) = issue {
+        return Err(issue);
     }
+    if disciplines.is_empty() && !explicit_empty(&text(container)) {
+        return Err(Issue::DisciplineBlocksMissing);
+    }
+    let semester = semester?;
     let profile = profile(&doc);
     Ok(AcademicSnapshot {
         student,
@@ -514,22 +720,46 @@ fn summary_cell(element: ElementRef<'_>, highlight: &Selector) -> SummaryCell {
     }
 }
 
-pub(super) fn summary(html: &str, semester: &str) -> Result<Summary, Failure> {
+pub(super) fn summary(html: &str, main_semester: &str) -> Result<Summary, Failure> {
+    summary_observed(html, main_semester, &mut ExtractionShape::default())
+        .map_err(|_| Failure::MalformedRecords)
+}
+
+pub(super) fn summary_observed(
+    html: &str,
+    main_semester: &str,
+    shape: &mut ExtractionShape,
+) -> Result<Summary, Issue> {
     let doc = Html::parse_document(html);
-    let summary_semester = verified_semester(
-        doc.select(&select("#div-Summary .filter-option-inner-inner"))
-            .map(text),
-    )?;
-    if semester_key(&summary_semester) != semester_key(semester) {
-        return Err(Failure::MalformedRecords);
+    let grades: Vec<_> = doc.select(&select("table#tableMarkSummary")).collect();
+    let attendance: Vec<_> = doc.select(&select("table#tableSkipSummary")).collect();
+    let row_sel = select("tr:not(.summary-header-min)");
+    let row_count = |table: ElementRef<'_>| {
+        table
+            .select(&row_sel)
+            .filter(|r| {
+                r.ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .find(|el| el.value().name() == "table")
+                    .is_some_and(|owner| owner.id() == table.id())
+            })
+            .count()
+    };
+    shape.grades_tables = count(grades.len());
+    shape.attendance_tables = count(attendance.len());
+    shape.grades_rows = count(grades.iter().map(|&table| row_count(table)).sum());
+    shape.attendance_rows = count(attendance.iter().map(|&table| row_count(table)).sum());
+    let summary_semester = semester(&doc, true, shape)?;
+    if semester_key(&summary_semester) != semester_key(main_semester) {
+        shape.semester = SemesterCheck::ReportMismatch;
+        return Err(Issue::ReportSemesterMismatch);
     }
-    let read = |id: &str| {
-        let selector = select(id);
-        let mut tables = doc.select(&selector);
-        let table = tables.next().ok_or(Failure::MalformedRecords)?;
-        if tables.next().is_some() {
-            return Err(Failure::MalformedRecords);
-        }
+    let read = |tables: &[ElementRef<'_>], missing, incomplete| {
+        let table = match tables {
+            [] => return Err(missing),
+            [yes] => *yes,
+            _ => return Err(Issue::ReportTableAmbiguous),
+        };
         let highlight = select(".text-danger, .text-success, .badge");
         let mut rows = Vec::new();
         let mut has_data = false;
@@ -564,7 +794,7 @@ pub(super) fn summary(html: &str, semester: &str) -> Result<Summary, Failure> {
                 && native_cells[0].value().name() == "td"
             {
                 if rows.is_empty() || has_empty || has_data || cell.colspan < 2 {
-                    return Err(Failure::MalformedRecords);
+                    return Err(Issue::ReportRowInvalid);
                 }
                 has_empty = true;
             } else if in_header
@@ -575,7 +805,7 @@ pub(super) fn summary(html: &str, semester: &str) -> Result<Summary, Failure> {
                 // Older BARS pages may use td for the first header row.
                 // Headers repeated in the body are not academic records.
                 if has_empty {
-                    return Err(Failure::MalformedRecords);
+                    return Err(Issue::ReportRowInvalid);
                 }
                 for cell in &mut cells {
                     cell.heading = true;
@@ -583,7 +813,7 @@ pub(super) fn summary(html: &str, semester: &str) -> Result<Summary, Failure> {
             } else {
                 if rows.is_empty() || has_empty || total_width < 2 || !plausible_report_row(&cells)
                 {
-                    return Err(Failure::MalformedRecords);
+                    return Err(Issue::ReportRowInvalid);
                 }
                 // A named discipline with empty marks is a legitimate row.
                 has_data = true;
@@ -591,14 +821,14 @@ pub(super) fn summary(html: &str, semester: &str) -> Result<Summary, Failure> {
             rows.push(cells);
         }
         if !has_data && !has_empty {
-            return Err(Failure::MalformedRecords);
+            return Err(incomplete);
         }
         Ok(rows)
     };
     Ok(Summary {
         semester: Some(summary_semester),
-        grades: read("#tableMarkSummary")?,
-        attendance: read("#tableSkipSummary")?,
+        grades: read(&grades, Issue::GradesTableMissing, Issue::GradesTableIncomplete)?,
+        attendance: read(&attendance, Issue::AttendanceTableMissing, Issue::AttendanceTableIncomplete)?,
         notes: doc.select(&select("#div-Student_SemesterSheet__MarkSummary .small, #div-Student_SemesterSheet__MarkSummary small, #div-AttendanceSheet_Student__SkipSummary .small"))
             .map(text).filter(|note| !note.is_empty() && note.len() < 1000).take(100).collect(),
     })

@@ -170,6 +170,96 @@ pub struct HttpContext {
     pub no_proxy_env_present: bool,
 }
 
+/// No document content, identifiers, selector strings or grade values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractionShape {
+    pub semester_selectors: u8,
+    pub selected_options: u8,
+    pub semester_labels: u8,
+    pub semester: SemesterCheck,
+    pub marks_containers: u8,
+    pub discipline_blocks: u8,
+    pub discipline_headings: u8,
+    /// Direct data cells per activity row: one, two, three, four, five-plus.
+    pub activity_widths: [u8; 5],
+    pub spanned_rows: u8,
+    pub nested_rows: u8,
+    pub ignored_rows: u8,
+    pub grades_tables: u8,
+    pub attendance_tables: u8,
+    pub grades_rows: u8,
+    pub attendance_rows: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemesterCheck {
+    #[default]
+    Missing,
+    NotConcrete,
+    Label,
+    SelectedOption,
+    Agree,
+    Conflict,
+    ReportMismatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractionProblem {
+    ScriptFailed,
+    UnexpectedScriptResult,
+    DocumentLoading,
+    DocumentTooLarge,
+    AuthenticationDocument,
+    SemesterMissing,
+    SemesterNotConcrete,
+    SemesterConflict,
+    ReportSemesterMismatch,
+    MarksContainerMissing,
+    MarksContainerAmbiguous,
+    DisciplineBlocksMissing,
+    DisciplineHeadingMissing,
+    ActivitiesMissing,
+    GradesTableMissing,
+    AttendanceTableMissing,
+    ReportTableAmbiguous,
+    GradesTableIncomplete,
+    AttendanceTableIncomplete,
+    ReportRowInvalid,
+    SnapshotInvalid,
+}
+
+impl ExtractionProblem {
+    pub(super) fn may_be_loading(self) -> bool {
+        matches!(
+            self,
+            Self::DocumentLoading
+                | Self::SemesterMissing
+                | Self::SemesterNotConcrete
+                | Self::MarksContainerMissing
+                | Self::DisciplineBlocksMissing
+                | Self::DisciplineHeadingMissing
+                | Self::ActivitiesMissing
+                | Self::GradesTableMissing
+                | Self::AttendanceTableMissing
+                | Self::GradesTableIncomplete
+                | Self::AttendanceTableIncomplete
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractionDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<ExtractionProblem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<ExtractionShape>,
+    pub retrying: bool,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiagnosticEvent {
@@ -186,6 +276,8 @@ pub struct DiagnosticEvent {
     pub transport: Option<HttpContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hresult: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction: Option<ExtractionDetail>,
     pub elapsed_ms: u64,
 }
 
@@ -218,6 +310,7 @@ impl Trace {
                 network: None,
                 transport: None,
                 hresult,
+                extraction: None,
                 elapsed_ms: crate::millis(started.elapsed()),
             });
         }
@@ -276,6 +369,21 @@ impl Measurement {
         network: Option<NetworkFailure>,
         transport: Option<HttpContext>,
     ) {
+        self.emit(outcome, http_status, network, transport, None);
+    }
+
+    pub(super) fn extraction(self, outcome: Outcome, detail: ExtractionDetail) {
+        self.emit(outcome, None, None, None, Some(detail));
+    }
+
+    fn emit(
+        self,
+        outcome: Outcome,
+        http_status: Option<u16>,
+        network: Option<NetworkFailure>,
+        transport: Option<HttpContext>,
+        extraction: Option<ExtractionDetail>,
+    ) {
         if let Some(report) = self.trace.0 {
             report(DiagnosticEvent {
                 stage: self.stage,
@@ -286,6 +394,7 @@ impl Measurement {
                 network,
                 transport,
                 hresult: None,
+                extraction,
                 elapsed_ms: crate::millis(self.started.elapsed()),
             });
         }

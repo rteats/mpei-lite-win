@@ -38,6 +38,7 @@ pub(super) enum Fixture {
     ControllerDelay,
     Watchdog,
     MissingRuntime,
+    Extraction,
 }
 
 impl Fixture {
@@ -49,6 +50,7 @@ impl Fixture {
                 Ok("controller") => Self::ControllerDelay,
                 Ok("watchdog") => Self::Watchdog,
                 Ok("missing") => Self::MissingRuntime,
+                Ok("extraction") => Self::Extraction,
                 _ => Self::Normal,
             }
         } else {

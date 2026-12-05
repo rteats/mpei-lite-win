@@ -5,8 +5,9 @@ pub(super) use host::BarsBrowser;
 use super::{BARS_BROWSER_CHANGED, wide};
 use host::{CLEANUP, CLOSED, Fixture, INITIALIZING, Profile, Shared};
 use mpei_core::bars::{
-    BROWSER_START, BrowserCapture, BrowserNext, DiagnosticKind, DiagnosticStage, Failure, Outcome,
-    browser_can_capture, browser_navigation_allowed, browser_origin_allowed, browser_route,
+    BROWSER_START, BrowserCapture, BrowserExtraction, BrowserNext, DiagnosticKind, DiagnosticStage,
+    Failure, Outcome, browser_can_capture, browser_navigation_allowed, browser_origin_allowed,
+    browser_route,
 };
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
@@ -47,12 +48,16 @@ addEventListener('resize', () => {
     if (innerWidth > w + 35 && innerHeight > h + 35) document.title = 'BARS synthetic resized';
 });
 </script>"#;
-const SNAPSHOT_JS: &str = r#"(() => {
-  if (!document.documentElement ||
-      document.querySelector('input[type="password"],input[name="AF2_Code"]')) return null;
-  const html = document.documentElement.outerHTML;
-  return html.length <= 1000000 ? html : null;
-})()"#;
+const FIXTURE_MAIN: &str = "https://bars.mpei.ru/bars_web/ST_Study/Main/Main?studentID=synth-a";
+const FIXTURE_SUMMARY: &str =
+    "https://bars.mpei.ru/bars_web/ST_Study/Main/Summary?studentID=synth-a";
+const FIXTURE_MAIN_HTML: &str =
+    include_str!("../../../core/tests/fixtures/bars/rendered-main.html");
+const FIXTURE_SUMMARY_HTML: &str =
+    include_str!("../../../core/tests/fixtures/bars/rendered-summary.html");
+const SNAPSHOT_JS: &str = include_str!("bars_browser/snapshot.js");
+const DOM_RETRIES: u8 = 8;
+const DOM_RECHECK: Duration = Duration::from_millis(400);
 
 struct Apartment;
 impl Drop for Apartment {
@@ -69,11 +74,13 @@ thread_local! {
     static SESSION: RefCell<Weak<BrowserSession>> = const { RefCell::new(Weak::new()) };
 }
 
-type Parse = (
-    u64,
-    BrowserCapture,
-    std::result::Result<BrowserNext, Failure>,
-);
+struct DomRead {
+    generation: u64,
+    uri: String,
+    remaining: u8,
+}
+
+type Parse = (DomRead, BrowserCapture, BrowserExtraction);
 
 enum Completion {
     Environment(Result<ICoreWebView2Environment>),
@@ -96,7 +103,8 @@ struct BrowserSession {
     capture: RefCell<Option<BrowserCapture>>,
     parser: RefCell<Option<Receiver<Parse>>>,
     requested: RefCell<Option<String>>,
-    read_next: RefCell<Option<(u64, String)>>,
+    read_next: RefCell<Option<DomRead>>,
+    read_retry: RefCell<Option<(Instant, DomRead)>>,
     deadline: Cell<Option<Instant>>,
     fixture: Fixture,
     defer_cleanup: Cell<bool>,
@@ -258,6 +266,7 @@ impl BrowserSession {
                 parser: RefCell::new(None),
                 requested: RefCell::new(None),
                 read_next: RefCell::new(None),
+                read_retry: RefCell::new(None),
                 deadline: Cell::new(None),
                 defer_cleanup: Cell::new(false),
                 process_exit_subscription: RefCell::new(None),
@@ -443,10 +452,10 @@ impl BrowserSession {
                                 let wv = unsafe { ctrl.CoreWebView2()? };
                                 self.deadline
                                     .set(Some(Instant::now() + Duration::from_secs(25)));
-                                let url = if self.synthetic() {
-                                    FIXTURE_URL
-                                } else {
-                                    BROWSER_START
+                                let url = match self.fixture {
+                                    Fixture::Off => BROWSER_START,
+                                    Fixture::Extraction => FIXTURE_MAIN,
+                                    _ => FIXTURE_URL,
                                 };
                                 unsafe { wv.Navigate(PCWSTR(wide(url).as_ptr())) }
                             })?;
@@ -485,23 +494,38 @@ impl BrowserSession {
                 if self.shared.take_capture() {
                     self.capture();
                 }
-                let next = self.read_next.borrow_mut().take();
-                if let Some((generation, uri)) = next
-                    && self.generation.get() == generation
-                    && !self.webview().is_some_and(|wv| {
-                        source(&wv).as_deref() == Ok(uri.as_str()) && self.read(&wv, uri).is_ok()
-                    })
+                let next = self.read_next.borrow_mut().take().or_else(|| {
+                    let mut retry = self.read_retry.borrow_mut();
+                    if retry.as_ref().is_some_and(|(at, _)| Instant::now() >= *at) {
+                        retry.take().map(|(_, read)| read)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(read) = next
+                    && self.generation.get() == read.generation
                 {
-                    self.halt(PARSE_FAILED);
+                    if let Some(wv) = self.webview()
+                        && source(&wv).as_deref() == Ok(read.uri.as_str())
+                    {
+                        self.read(&wv, read);
+                    } else {
+                        self.restore_after_read(PARSE_FAILED);
+                    }
                 }
                 self.poll();
             }
             let timeout = if self.shared.stopping() {
                 u32::MAX
             } else {
-                self.deadline.get().map_or(u32::MAX, |at| {
-                    (at.saturating_duration_since(Instant::now()).as_millis() as u32).max(1)
-                })
+                self.deadline
+                    .get()
+                    .into_iter()
+                    .chain(self.read_retry.borrow().as_ref().map(|(at, _)| *at))
+                    .min()
+                    .map_or(u32::MAX, |at| {
+                        (at.saturating_duration_since(Instant::now()).as_millis() as u32).max(1)
+                    })
             };
             let wake = self.shared.wake_handle();
             unsafe {
@@ -525,6 +549,46 @@ impl BrowserSession {
 
     fn synthetic(&self) -> bool {
         self.fixture != Fixture::Off
+    }
+
+    fn synthetic_shell(&self) -> bool {
+        self.synthetic() && self.fixture != Fixture::Extraction
+    }
+
+    fn fixture_target(&self, uri: &str) -> bool {
+        match self.fixture {
+            Fixture::Off => false,
+            Fixture::Extraction => matches!(uri, FIXTURE_MAIN | FIXTURE_SUMMARY),
+            _ => uri == FIXTURE_URL,
+        }
+    }
+
+    fn fixture_response(&self, uri: &str) -> Option<Vec<u8>> {
+        if self.shared.stopping() || !self.fixture_target(uri) {
+            return None;
+        }
+        let source = match uri {
+            FIXTURE_MAIN => FIXTURE_MAIN_HTML,
+            FIXTURE_SUMMARY => FIXTURE_SUMMARY_HTML,
+            _ => return Some(FIXTURE_HTML.to_vec()),
+        };
+        // Exercise real WebView2 JSON decoding and a DOM AJAX-like update
+        // without contacting BARS. Changing selectedIndex does not rewrite
+        // the original selected attribute in the source markup.
+        Some(
+            format!(
+                r#"<!doctype html><body><template>{source}</template><script>
+            setTimeout(() => {{
+                const contents = document.querySelector('template').content.cloneNode(true);
+                if (contents.querySelector('#div-Student_SemesterSheet__Mark')) {{
+                    contents.querySelector('#ddl_StudyFilterSemester').selectedIndex = 1;
+                }}
+                document.body.replaceChildren(contents);
+            }}, 1400);
+        </script>"#
+            )
+            .into_bytes(),
+        )
     }
 
     fn resize_controller(&self) -> Result<()> {
@@ -638,12 +702,10 @@ impl BrowserSession {
                     let args = args.ok_or_else(Error::empty)?;
                     let uri = request_uri(&args.Request()?)?;
                     let view = policy.upgrade();
-                    if view.as_ref().is_some_and(|view| view.synthetic() && !view.shared.stopping())
-                        && uri == FIXTURE_URL
-                    {
+                    if let Some(html) = view.as_ref().and_then(|view| view.fixture_response(&uri)) {
                         let stream = windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal(
                             windows::Win32::Foundation::HGLOBAL::default(), true)?;
-                        stream.Write(FIXTURE_HTML.as_ptr().cast(), FIXTURE_HTML.len() as u32, None).ok()?;
+                        stream.Write(html.as_ptr().cast(), html.len() as u32, None).ok()?;
                         stream.Seek(0, windows::Win32::System::Com::STREAM_SEEK_SET, None)?;
                         let response = env.CreateWebResourceResponse(
                             &stream, 200, PCWSTR(wide("OK").as_ptr()),
@@ -674,9 +736,9 @@ impl BrowserSession {
                         return args.SetCancel(true);
                     };
                     let uri = event_uri(&args)?;
-                    let fixture = view.synthetic() && uri == FIXTURE_URL;
                     if view.shared.stopping()
-                        || (!fixture && (view.synthetic() || !browser_navigation_allowed(&uri)))
+                        || (view.synthetic() && !view.fixture_target(&uri))
+                        || (!view.synthetic_shell() && !browser_navigation_allowed(&uri))
                     {
                         return args.SetCancel(true);
                     }
@@ -688,7 +750,7 @@ impl BrowserSession {
                         {
                             capture.allows_navigation(requested, &uri)
                         } else {
-                            fixture
+                            view.synthetic_shell()
                                 || (capture.is_none()
                                     && view.parser.borrow().is_none()
                                     && BrowserCapture::is_passive_navigation(&uri))
@@ -765,7 +827,7 @@ impl BrowserSession {
                 ShowWindow(self.label, SW_HIDE);
             }
             ctrl.SetIsVisible(true)?;
-            if self.synthetic() {
+            if self.synthetic_shell() {
                 let view = Rc::downgrade(self);
                 wv.add_DocumentTitleChanged(
                     &DocumentTitleChangedEventHandler::create(Box::new(move |sender, _| {
@@ -829,7 +891,7 @@ impl BrowserSession {
             if self.shared.stopping() || id != self.nav_id.get() {
                 return Ok(());
             }
-            if self.synthetic() {
+            if self.synthetic_shell() {
                 return Ok(());
             }
             self.deadline.set(None);
@@ -876,8 +938,7 @@ impl BrowserSession {
                 BrowserCapture::is_entry_document(&uri)
             });
             if continuing && self.ready.get() {
-                self.read_next.replace(Some((self.generation.get(), uri)));
-                self.shared.wake();
+                self.queue_read(uri);
             } else {
                 if continuing {
                     self.capture.borrow_mut().take();
@@ -910,52 +971,72 @@ impl BrowserSession {
             return;
         }
         self.capture.replace(Some(BrowserCapture::default()));
-        if self.read(&wv, uri).is_err() {
-            self.halt(PARSE_FAILED);
-        }
+        self.queue_read(uri);
     }
 
-    fn read(self: &Rc<Self>, wv: &ICoreWebView2, uri: String) -> Result<()> {
+    fn queue_read(&self, uri: String) {
+        self.read_next.replace(Some(DomRead {
+            generation: self.generation.get(),
+            uri,
+            remaining: DOM_RETRIES,
+        }));
+        self.shared.wake();
+    }
+
+    fn read(self: &Rc<Self>, wv: &ICoreWebView2, read: DomRead) {
         self.set_status("Проверяем данные БАРС…");
         let weak = Rc::downgrade(self);
-        let generation = self.generation.get();
+        let generation = read.generation;
+        let uri = read.uri.clone();
         let done = ExecuteScriptCompletedHandler::create(Box::new(move |hr, body| {
             let Some(view) = weak.upgrade() else {
                 return Ok(());
             };
-            if view.shared.stopping()
-                || view.generation.get() != generation
-                || view.webview().and_then(|wv| source(&wv).ok()).as_ref() != Some(&uri)
-            {
+            if view.shared.stopping() || view.generation.get() != read.generation {
                 return Ok(());
             }
-            let capture = view.capture.borrow_mut().take();
-            if let Some(mut capture) = capture
-                && hr.is_ok()
-                && body.len() <= 6_000_000
-            {
+            if view.webview().and_then(|wv| source(&wv).ok()).as_ref() != Some(&read.uri) {
+                view.restore_after_read(PARSE_FAILED);
+                return Ok(());
+            }
+            if let Some(mut capture) = view.capture.borrow_mut().take() {
                 let (send, receive) = mpsc::channel();
                 let wake = view.shared.clone();
-                let observation = view.shared.trace.measure(
-                    DiagnosticStage::BrowserExtraction,
-                    DiagnosticKind::Verification,
-                    Some(browser_route(&uri)),
-                );
                 view.parser.replace(Some(receive));
                 std::thread::spawn(move || {
-                    let result = serde_json::from_str::<String>(&body)
-                        .map_err(|_| Failure::MalformedRecords)
-                        .and_then(|body| capture.accept(&uri, body));
-                    observation.result(&result, Outcome::Verified);
-                    let _ = send.send((generation, capture, result));
+                    let result = capture.accept_script(
+                        &read.uri,
+                        hr.is_ok().then_some(body.as_str()),
+                        read.remaining > 0,
+                        &wake.trace,
+                    );
+                    let _ = send.send((read, capture, result));
                     wake.wake();
                 });
-            } else {
-                view.set_status(PARSE_FAILED);
             }
             Ok(())
         }));
-        unsafe { wv.ExecuteScript(PCWSTR(wide(SNAPSHOT_JS).as_ptr()), &done) }
+        if unsafe { wv.ExecuteScript(PCWSTR(wide(SNAPSHOT_JS).as_ptr()), &done) }.is_err()
+            && self.generation.get() == generation
+        {
+            if let Some(mut capture) = self.capture.borrow_mut().take() {
+                let _ = capture.accept_script(&uri, None, false, &self.shared.trace);
+            }
+            self.restore_after_read(PARSE_FAILED);
+        }
+    }
+
+    fn restore_after_read(&self, status: &'static str) {
+        self.capture.borrow_mut().take();
+        self.requested.borrow_mut().take();
+        self.read_retry.borrow_mut().take();
+        self.read_next.borrow_mut().take();
+        self.ready.set(
+            self.webview()
+                .and_then(|wv| source(&wv).ok())
+                .is_some_and(|uri| BrowserCapture::is_entry_document(&uri)),
+        );
+        self.set_status(status);
     }
 
     pub(super) fn poll(&self) {
@@ -971,16 +1052,23 @@ impl BrowserSession {
             .borrow()
             .as_ref()
             .and_then(|r| r.try_recv().ok());
-        if let Some((generation, capture, result)) = parsed {
+        if let Some((mut read, capture, result)) = parsed {
             self.parser.borrow_mut().take();
-            if self.shared.stopping() || generation != self.generation.get() {
+            if self.shared.stopping() || read.generation != self.generation.get() {
                 return;
             }
             match result {
-                Ok(BrowserNext::Complete(records)) => {
+                BrowserExtraction::Pending => {
+                    read.remaining -= 1;
+                    self.capture.replace(Some(capture));
+                    self.read_retry
+                        .replace(Some((Instant::now() + DOM_RECHECK, read)));
+                    self.set_status("Ждём таблицу БАРС…");
+                }
+                BrowserExtraction::Finished(Ok(BrowserNext::Complete(records))) => {
                     self.shared.publish(self.status.get(), false, Some(records));
                 }
-                Ok(BrowserNext::Navigate(url)) => {
+                BrowserExtraction::Finished(Ok(BrowserNext::Navigate(url))) => {
                     self.capture.replace(Some(capture));
                     self.requested.replace(Some(url.clone()));
                     self.ready.set(false);
@@ -990,8 +1078,10 @@ impl BrowserSession {
                         self.halt(BAD_PAGE);
                     }
                 }
-                Err(Failure::SessionExpired) => self.set_status(EXPIRED),
-                Err(_) => self.set_status(PARSE_FAILED),
+                BrowserExtraction::Finished(Err(Failure::SessionExpired)) => {
+                    self.restore_after_read(EXPIRED)
+                }
+                BrowserExtraction::Finished(Err(_)) => self.restore_after_read(PARSE_FAILED),
             }
         }
     }
