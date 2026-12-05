@@ -44,7 +44,7 @@ jobs:
         run: cargo build --release --locked
       - name: Smoke test native release
         shell: powershell
-        run: ./scripts/Test-Desktop.ps1
+        run: ./scripts/Test-Desktop.ps1 -ScheduleProfile
       - uses: actions/upload-artifact@v6
         if: github.event_name == 'push'
         with:

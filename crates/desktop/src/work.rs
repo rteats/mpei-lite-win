@@ -1,3 +1,4 @@
+use crate::schedule_work::{ScheduleEvent, ScheduleWork};
 use mpei_core::{Settings, SettingsStatus, Stage, Storage, millis};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -17,6 +18,7 @@ pub enum Command {
 }
 
 pub enum Event {
+    Schedule(ScheduleEvent),
     Loaded(Settings, SettingsStatus),
     ProbeFinished(bool),
     Exported(Option<PathBuf>),
@@ -39,6 +41,7 @@ impl Command {
 pub struct Worker {
     runtime: RefCell<Option<Runtime>>,
     storage: Arc<Storage>,
+    schedule_root: PathBuf,
     diagnostics: Arc<Mutex<()>>,
     send: mpsc::Sender<Event>,
     pub events: mpsc::Receiver<Event>,
@@ -51,14 +54,30 @@ impl Worker {
             runtime: RefCell::new(Some(
                 tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(1)
+                    .enable_io()
                     .enable_time()
                     .build()?,
             )),
+            schedule_root: path.join("schedule"),
             storage: Arc::new(Storage::new(path)),
             diagnostics: Arc::new(Mutex::new(())),
             send,
             events,
         })
+    }
+
+    pub fn schedule(&self, notify: impl Fn() + Send + Sync + 'static) -> Option<ScheduleWork> {
+        let handle = self.runtime.borrow().as_ref()?.handle().clone();
+        let send = self.send.clone();
+        Some(ScheduleWork::new(
+            handle,
+            self.schedule_root.clone(),
+            move |event| {
+                if send.send(Event::Schedule(event)).is_ok() {
+                    notify();
+                }
+            },
+        ))
     }
 
     pub fn submit(&self, command: Command, notify: impl FnOnce() + Send + 'static) {
@@ -150,6 +169,20 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_runtime_drives_schedule_network_io() {
+        let worker = Worker::new(std::env::temp_dir()).unwrap();
+        let (send, received) = mpsc::channel();
+        worker.runtime.borrow().as_ref().unwrap().spawn(async move {
+            let ready = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .is_ok();
+            send.send(ready).unwrap();
+        });
+        assert_eq!(received.recv_timeout(Duration::from_secs(2)), Ok(true));
+        worker.shutdown();
+    }
 
     #[test]
     fn rejected_work_still_notifies_the_ui() {

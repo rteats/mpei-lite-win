@@ -1,0 +1,7 @@
+[
+  {"id":101,"label":" А-17-24 ","description":"Учебная группа","type":"group"},
+  {"id":102,"label":"А-17-23","description":null,"type":"group"},
+  {"id":101,"label":"В-206","description":"Корпус В","type":"auditorium"},
+  {"id":201,"label":"Семёнов Алексей","description":"Преподаватель","type":"lecturer"},
+  {"id":301,"label":"Семёнов Алексей","description":null,"type":"person"}
+]
