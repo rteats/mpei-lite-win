@@ -759,7 +759,7 @@ function Test-NativeSchedule {
 }
 
 function Test-BarsWebView {
-    # Diagnostic build only. about:blank holds an in-app synthetic fixture;
+    # Diagnostic build only. The reserved .invalid hostname has a synthetic response;
     # neither WebView2 nor the native client accesses BARS in this test.
     $originalFixture = $env:MPEI_WEBVIEW_SYNTHETIC
     $env:MPEI_WEBVIEW_SYNTHETIC = '1'

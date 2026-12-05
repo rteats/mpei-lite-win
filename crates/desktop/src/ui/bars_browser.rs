@@ -30,6 +30,9 @@ const LIMITED: &str = "БАРС ограничил запросы (HTTP 429). П
 const BAD_PAGE: &str = "Не удалось открыть страницу БАРС. Автоматического повтора не будет.";
 const PARSE_FAILED: &str = "Не удалось подтвердить оценки. Сохранённые данные не изменены.";
 const EXPIRED: &str = "Сессия не подтверждена. Завершите вход на сайте.";
+const FIXTURE_URL: &str = "https://mpei-bars-smoke.invalid/";
+const FIXTURE_HTML: &[u8] =
+    b"<!doctype html><title>BARS synthetic offline fixture</title><p>BARS synthetic offline fixture</p>";
 const SNAPSHOT_JS: &str = r#"(() => {
   if (!document.documentElement ||
       document.querySelector('input[type="password"],input[name="AF2_Code"]')) return null;
@@ -293,11 +296,22 @@ impl BarsBrowser {
                 &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                     let args = args.ok_or_else(Error::empty)?;
                     let uri = request_uri(&args.Request()?)?;
-                    let allowed = policy.upgrade().is_some_and(|view| {
-                        !view.terminal.get()
-                            && (browser_origin_allowed(&uri)
-                                || (view.fixture && uri == "about:blank"))
-                    });
+                    let view = policy.upgrade();
+                    if view.as_ref().is_some_and(|view| view.fixture && !view.terminal.get())
+                        && uri == FIXTURE_URL
+                    {
+                        let stream = windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal(
+                            windows::Win32::Foundation::HGLOBAL::default(), true)?;
+                        stream.Write(FIXTURE_HTML.as_ptr().cast(), FIXTURE_HTML.len() as u32, None).ok()?;
+                        stream.Seek(0, windows::Win32::System::Com::STREAM_SEEK_SET, None)?;
+                        let response = env.CreateWebResourceResponse(
+                            &stream, 200, PCWSTR(wide("OK").as_ptr()),
+                            PCWSTR(wide("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store").as_ptr()))?;
+                        args.SetResponse(&response)?;
+                        return Ok(());
+                    }
+                    let allowed = view.is_some_and(|view| !view.terminal.get()
+                        && !view.fixture && browser_origin_allowed(&uri));
                     if !allowed {
                         let response = env.CreateWebResourceResponse(
                             None,
@@ -319,8 +333,10 @@ impl BarsBrowser {
                         return args.SetCancel(true);
                     };
                     let uri = event_uri(&args)?;
-                    let fixture = view.fixture && uri == "about:blank";
-                    if view.terminal.get() || (!fixture && !browser_navigation_allowed(&uri)) {
+                    let fixture = view.fixture && uri == FIXTURE_URL;
+                    if view.terminal.get()
+                        || (!fixture && (view.fixture || !browser_navigation_allowed(&uri)))
+                    {
                         return args.SetCancel(true);
                     }
                     let capture = view.capture.borrow();
@@ -420,7 +436,7 @@ impl BarsBrowser {
                     })),
                     &mut token,
                 )?;
-                wv.NavigateToString(PCWSTR(wide("<!doctype html><title>BARS synthetic offline fixture</title><p>BARS synthetic offline fixture</p>").as_ptr()))
+                wv.Navigate(PCWSTR(wide(FIXTURE_URL).as_ptr()))
             } else {
                 wv.Navigate(PCWSTR(wide(BROWSER_START).as_ptr()))
             }
