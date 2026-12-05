@@ -762,6 +762,7 @@ mod tests {
             let old = with_scroll(&grid);
             assert!(old.0 > 1 && old.1 > 0, "test could not scroll: {old:?}");
             week.fetched_at_ms += 1;
+            week.days[6].lessons[0].room = "Updated room".into();
             grid.render(Some(&week), &profile);
             assert_eq!(grid.selected_lesson().unwrap().lesson, chosen);
             assert_eq!(with_scroll(&grid), old);

@@ -582,7 +582,9 @@ fn current_day_and_progress_follow_moscow_instead_of_the_supplied_offset() {
     assert_eq!(at(15).lesson_progress(week, 1, &lesson), None);
     let midnight = sunday.with_hms(21, 15, 0).unwrap().assume_utc();
     let across_date_line = midnight.to_offset(time::UtcOffset::from_hms(-8, 0, 0).unwrap());
-    assert_eq!(MoscowScheduleTime::from_instant(across_date_line), at(15));
+    let moscow = MoscowScheduleTime::from_instant(across_date_line);
+    assert_eq!(moscow.day_in(week), Some(0));
+    assert_eq!(moscow.lesson_progress(week, 0, &lesson), Some(0.5));
     let mut invalid = lesson;
     invalid.end = invalid.start.clone();
     assert_eq!(at(15).lesson_progress(week, 0, &invalid), None);

@@ -1169,6 +1169,7 @@ mod tests {
             let initial = target(1, TargetType::Group, "Fixture group");
             let room = target(2, TargetType::Room, "Fixture room");
             let alternate = target(3, TargetType::Group, "Other group");
+            let lecturer = target(4, TargetType::Lecturer, "Fixture Instructor");
             let week = WeekStart::current_moscow();
             let request = {
                 let mut model = panel.model.borrow_mut();
@@ -1193,13 +1194,13 @@ mod tests {
             let request = {
                 let mut model = panel.model.borrow_mut();
                 model.related = Some(RelatedSchedule {
-                    name: room.name.clone(),
-                    kind: room.kind,
+                    name: lecturer.name.clone(),
+                    kind: lecturer.kind,
                     week,
                 });
                 let Model { state, profile, .. } = &mut *model;
                 state
-                    .begin_search(&room.name, Some(room.kind), profile)
+                    .begin_search(&lecturer.name, Some(lecturer.kind), profile)
                     .unwrap()
             };
             {
@@ -1210,7 +1211,7 @@ mod tests {
                 SendMessageW(panel.results, LB_SETCURSEL, 0, 0);
             }
             panel.command(OPEN, 0);
-            panel.receive(ScheduleEvent::Search(request, Ok(vec![room])));
+            panel.receive(ScheduleEvent::Search(request, Ok(vec![lecturer])));
             assert_eq!(panel.model.borrow().profile.selected(), Some(&alternate));
             DestroyWindow(window);
         }
