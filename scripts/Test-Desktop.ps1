@@ -256,7 +256,7 @@ function Schedule-Click([int]$Id) {
     [void][DesktopSmoke]::Send((Schedule-Control $Id), 0x00F5)
 }
 
-function Write-ScheduleFixture([string]$Root) {
+function Write-ScheduleFixture([string]$Root, [string]$NorthDescription) {
     $culture = [Globalization.CultureInfo]::InvariantCulture
     $moscow = [DateTime]::UtcNow.AddHours(3).Date
     $monday = $moscow.AddDays(-(([int]$moscow.DayOfWeek + 6) % 7))
@@ -270,7 +270,7 @@ function Write-ScheduleFixture([string]$Root) {
     } }
     $profile | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $Root 'profile.json') -Encoding ASCII
     @{ version = 1; data = @(
-        @{ id = 331; name = 'Duplicate room'; kind = 'room'; description = 'North building' },
+        @{ id = 331; name = 'Duplicate room'; kind = 'room'; description = $NorthDescription },
         @{ id = 332; name = 'Duplicate room'; kind = 'room'; description = 'South building' }
     ) } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $Root 'search-index.json') -Encoding ASCII
     foreach ($offset in @(0,-7)) {
@@ -332,7 +332,8 @@ function Test-ScheduleResize {
 
 function Test-NativeSchedule {
     $root = Join-Path $data 'schedule'
-    Write-ScheduleFixture $root
+    $northDescription = 'North building, laboratory for electrical machines and industrial power systems. Use the entrance near the central stairs and follow the signs to the second floor.'
+    Write-ScheduleFixture $root $northDescription
     $originalProxy = $env:HTTPS_PROXY
     $originalNoProxy = $env:NO_PROXY
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -365,10 +366,11 @@ function Test-NativeSchedule {
 
         [DesktopSmoke]::WriteText((Schedule-Control 200), 'Duplicate room')
         Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 2) 'Same-name targets should remain distinct'
-        Assert (([DesktopSmoke]::ReadText((Schedule-Control 216))) -eq 'North building') 'The first result description is missing'
+        $separator = [char]0x00B7
+        Assert (([DesktopSmoke]::ReadText((Schedule-Control 216))) -eq "Duplicate room $separator $northDescription") 'The long result summary was truncated'
         [void][DesktopSmoke]::Send((Schedule-Control 203), 0x0186, 1)
         [void][DesktopSmoke]::Send($window, 0x0111, (203 + 65536)) # LBN_SELCHANGE.
-        Assert (([DesktopSmoke]::ReadText((Schedule-Control 216))) -eq 'South building') 'The second result description is missing'
+        Assert (([DesktopSmoke]::ReadText((Schedule-Control 216))) -eq "Duplicate room $separator South building") 'The second result summary is missing'
         [DesktopSmoke]::WriteText((Schedule-Control 200), 'Alias A')
         Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 1) 'Cached favorite-name search did not respond immediately'
         [DesktopSmoke]::WriteText((Schedule-Control 206), 'Draft alias')

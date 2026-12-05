@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{
     GetDC, GetTextMetricsW, HFONT, InvalidateRect, ReleaseDC, SelectObject, TEXTMETRICW,
 };
-use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL};
+use windows_sys::Win32::UI::Controls::{EM_GETLINECOUNT, EM_SETLIMITTEXT, EM_SETSEL};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
@@ -54,11 +54,22 @@ struct Model {
     pending: Option<WeekRequest>,
 }
 
+#[derive(Clone, Copy)]
+struct ResultArea {
+    x: i32,
+    width: i32,
+    top: i32,
+    bottom: i32,
+    line: i32,
+    gap: i32,
+}
+
 pub struct SchedulePanel {
     work: ScheduleWork,
     model: RefCell<Model>,
     visible: Cell<bool>,
     text_height: Cell<i32>,
+    result_area: Cell<Option<ResultArea>>,
     alias_target: Cell<Option<TargetKey>>,
     warned_revision: Cell<Option<u64>>,
     query_label: HWND,
@@ -96,6 +107,7 @@ impl SchedulePanel {
                 model: RefCell::new(Model::default()),
                 visible: Cell::new(true),
                 text_height: Cell::new(0),
+                result_area: Cell::new(None),
                 alias_target: Cell::new(None),
                 warned_revision: Cell::new(None),
                 query_label: label(w!("Поисковый запрос"), 0),
@@ -120,7 +132,12 @@ impl SchedulePanel {
                     WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY as u32,
                     RESULTS,
                 ),
-                result_description: label(w!(""), RESULT_DESCRIPTION),
+                result_description: make(
+                    w!("EDIT"),
+                    w!(""),
+                    WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+                    RESULT_DESCRIPTION,
+                ),
                 open: button(w!("Открыть"), OPEN),
                 favorite: button(w!("В избранное"), FAVORITE),
                 alias_label: label(w!("Имя в избранном"), 0),
@@ -305,10 +322,15 @@ impl SchedulePanel {
         let alias_y = status_y - gap - row;
         let alias_label_y = alias_y - gap - label;
         let actions_y = alias_label_y - gap - row;
-        let detail_y = actions_y - gap - label;
-        let results_y = search_y + row + gap;
-        at(self.results, x, results_y, left, detail_y - gap - results_y);
-        at(self.result_description, x, detail_y, left, label);
+        self.result_area.set(Some(ResultArea {
+            x,
+            width: left,
+            top: search_y + row + gap,
+            bottom: actions_y - gap,
+            line,
+            gap,
+        }));
+        self.layout_results();
         let open_width = (left - pad) * 38 / 100;
         at(self.open, x, actions_y, open_width, row);
         at(
@@ -338,6 +360,41 @@ impl SchedulePanel {
         unsafe { InvalidateRect(self.week_status, std::ptr::null(), 1) };
         let week_y = week_status_y + status_height + gap;
         at(self.week_text, rx, week_y, right, bottom - week_y);
+    }
+
+    fn layout_results(&self) {
+        let Some(ResultArea {
+            x,
+            width,
+            top,
+            bottom,
+            line,
+            gap,
+        }) = self.result_area.get()
+        else {
+            return;
+        };
+        unsafe {
+            // Leave room for one native result row, its border, and the gap above the summary.
+            let item = SendMessageW(self.results, LB_GETITEMHEIGHT, 0, 0) as i32;
+            let available = (bottom - top - item.max(line) - 2 * gap).max(0);
+            let summary = self.result_description;
+            // The edit control counts wrapped lines at the current width and font.
+            MoveWindow(summary, x, bottom - available, width, available, 0);
+            let lines = (SendMessageW(summary, EM_GETLINECOUNT, 0, 0) as i32).max(1);
+            let height = (lines.saturating_mul(line) + gap / 2).min(available);
+            let summary_top = bottom - height;
+            MoveWindow(
+                self.results,
+                x,
+                top,
+                width,
+                (summary_top - gap - top).max(0),
+                1,
+            );
+            MoveWindow(summary, x, summary_top, width, height, 1);
+            InvalidateRect(summary, std::ptr::null(), 1);
+        }
     }
 
     fn category(&self) -> Option<TargetType> {
@@ -654,8 +711,19 @@ impl SchedulePanel {
                 "В избранное"
             },
         );
-        let description = picked.as_ref().map_or("", |t| t.description.trim());
-        set(self.result_description, &single_line(description));
+        let summary = picked.as_ref().map_or_else(String::new, |target| {
+            let name = favorite.map_or(target.name.as_str(), |f| f.name());
+            let description = target.description.trim();
+            if description.is_empty() || description == name {
+                name.to_owned()
+            } else {
+                format!("{name} · {description}")
+            }
+        });
+        if get_text(self.result_description, summary.len() + 1) != summary {
+            set(self.result_description, &summary);
+            self.layout_results();
+        }
         let editor_target = favorite.map(|f| f.target.key());
         let target_changed = self.alias_target.replace(editor_target) != editor_target;
         if reset_alias || target_changed {
@@ -778,7 +846,7 @@ fn get_text(handle: HWND, limit: usize) -> String {
 mod tests {
     use super::*;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Graphics::Gdi::DeleteObject;
+    use windows_sys::Win32::Graphics::Gdi::{DT_CALCRECT, DT_WORDBREAK, DeleteObject, DrawTextW};
     use windows_sys::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo};
 
     #[test]
@@ -801,6 +869,8 @@ mod tests {
             );
             assert!(!window.is_null());
             let panel = SchedulePanel::create(window, worker.schedule(|| {}).unwrap()).unwrap();
+            let summary = wide("Длинное имя преподавателя · Лаборатория электрических машин");
+            SetWindowTextW(panel.result_description, summary.as_ptr());
             let rect = |handle| {
                 let mut rect = RECT::default();
                 assert_ne!(GetWindowRect(handle, &mut rect), 0);
@@ -825,6 +895,26 @@ mod tests {
                     let x = scale.px(16);
                     let y = scale.px(38);
                     panel.layout(&scale, x, y, scale.px(width), scale.px(height));
+                    let description = rect(panel.result_description);
+                    let mut text_bounds = RECT {
+                        right: description.right - description.left,
+                        ..RECT::default()
+                    };
+                    let text_height = DrawTextW(
+                        dc,
+                        summary.as_ptr(),
+                        -1,
+                        &mut text_bounds,
+                        DT_CALCRECT | DT_WORDBREAK,
+                    );
+                    assert!(text_height > line);
+                    assert!(
+                        description.bottom - description.top >= text_height,
+                        "{dpi} DPI: selected summary clips ({text_height}px of text)"
+                    );
+                    assert!(rect(panel.results).bottom < description.top);
+                    assert!(description.bottom < rect(panel.open).top);
+                    assert!(description.bottom < rect(panel.favorite).top);
                     for (label, input) in [
                         (panel.query_label, panel.query),
                         (panel.category_label, panel.category),
