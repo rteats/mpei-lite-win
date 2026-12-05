@@ -444,7 +444,8 @@ pub(crate) mod tests {
             "student": marker, "fetched_at_ms": now, "name": marker, "group": "fixture",
             "semester": "Осенний 2026", "profile": [], "disciplines": [{"name": "fixture", "assessment": "",
                 "instructor": "", "activities": [{"name": "fixture"}]}],
-            "summary": {"grades": [[cell("fixture")], [cell("5")]], "attendance": [[cell("fixture")], [cell("0")]], "notes": []}
+            "summary": {"grades": [[cell("Дисциплина"), cell("Балл")], [cell("Fixture course"), cell("5")]],
+                       "attendance": [[cell("Дисциплина"), cell("Пропуски")], [cell("Fixture course"), cell("0")]], "notes": []}
         }))
         .unwrap();
         Record {

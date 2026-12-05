@@ -52,8 +52,8 @@ impl AcademicSnapshot {
                 .disciplines
                 .iter()
                 .all(|d| !d.name.is_empty() && !d.activities.is_empty())
-            && self.summary.grades.len() >= 2
-            && self.summary.attendance.len() >= 2
+            && complete_report_rows(&self.summary.grades)
+            && complete_report_rows(&self.summary.attendance)
     }
 }
 
@@ -105,6 +105,8 @@ pub struct Summary {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SummaryCell {
     pub text: String,
+    #[serde(default)]
+    pub heading: bool,
     pub colspan: u16,
     pub rowspan: u16,
     pub current_week: bool,
@@ -226,11 +228,50 @@ fn explicit_empty(value: &str) -> bool {
     )
 }
 
+fn empty_report_row(row: &[SummaryCell]) -> bool {
+    matches!(row, [cell] if !cell.heading && cell.colspan >= 2 && explicit_empty(&cell.text))
+}
+
 fn confirmed_empty_rows(rows: &[Vec<SummaryCell>]) -> bool {
-    let Some(last) = rows.last() else {
+    rows.last().is_some_and(|last| empty_report_row(last))
+}
+
+fn heading_label(value: &str) -> bool {
+    matches!(
+        value.to_lowercase().trim_end_matches(':'),
+        "предмет"
+            | "дисциплина"
+            | "название"
+            | "название дисциплины"
+            | "наименование дисциплины"
+            | "наименование"
+            | "№"
+    )
+}
+
+fn plausible_report_row(row: &[SummaryCell]) -> bool {
+    row.len() >= 2
+        && !row[0].text.trim().is_empty()
+        && !heading_label(&row[0].text)
+        && row.iter().any(|cell| !cell.heading)
+}
+
+fn complete_report_rows(rows: &[Vec<SummaryCell>]) -> bool {
+    let Some((header, body)) = rows.split_first() else {
         return false;
     };
-    matches!(last.as_slice(), [cell] if explicit_empty(&cell.text))
+    if header.iter().all(|cell| cell.text.trim().is_empty()) {
+        return false;
+    }
+    match body.last() {
+        Some(last) if empty_report_row(last) => body[..body.len() - 1]
+            .iter()
+            .all(|row| !empty_report_row(row) && !plausible_report_row(row)),
+        _ => {
+            body.iter().any(|row| plausible_report_row(row))
+                && !body.iter().any(|row| empty_report_row(row))
+        }
+    }
 }
 
 fn activity(columns: Vec<String>) -> Result<Activity, Failure> {
@@ -462,6 +503,7 @@ fn summary_cell(element: ElementRef<'_>, highlight: &Selector) -> SummaryCell {
         .collect::<String>();
     SummaryCell {
         text: clean(&cell_text),
+        heading: element.value().name() == "th",
         colspan: span("colspan"),
         rowspan: span("rowspan"),
         current_week: element
@@ -504,7 +546,7 @@ pub(super) fn summary(html: &str, semester: &str) -> Result<Summary, Failure> {
                 .child_elements()
                 .filter(|cell| matches!(cell.value().name(), "th" | "td"))
                 .collect();
-            let cells: Vec<_> = native_cells
+            let mut cells: Vec<_> = native_cells
                 .iter()
                 .map(|&cell| summary_cell(cell, &highlight))
                 .collect();
@@ -515,14 +557,7 @@ pub(super) fn summary(html: &str, semester: &str) -> Result<Summary, Failure> {
                 .take_while(|ancestor| ancestor.id() != table.id())
                 .any(|ancestor| ancestor.value().name() == "thead");
             let total_width: u32 = cells.iter().map(|cell| u32::from(cell.colspan)).sum();
-            let column_label = matches!(
-                cells[0].text.to_lowercase().trim_end_matches(':'),
-                "предмет"
-                    | "дисциплина"
-                    | "наименование дисциплины"
-                    | "наименование"
-                    | "№"
-            );
+            let column_label = heading_label(&cells[0].text);
             if let [cell] = cells.as_slice()
                 && explicit_empty(&cell.text)
                 && !in_header
@@ -542,12 +577,11 @@ pub(super) fn summary(html: &str, semester: &str) -> Result<Summary, Failure> {
                 if has_empty {
                     return Err(Failure::MalformedRecords);
                 }
+                for cell in &mut cells {
+                    cell.heading = true;
+                }
             } else {
-                if rows.is_empty()
-                    || has_empty
-                    || total_width < 2
-                    || cells.len() < 2
-                    || cells[0].text.trim().is_empty()
+                if rows.is_empty() || has_empty || total_width < 2 || !plausible_report_row(&cells)
                 {
                     return Err(Failure::MalformedRecords);
                 }

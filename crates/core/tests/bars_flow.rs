@@ -552,3 +552,25 @@ async fn unusable_local_session_is_not_confirmed_remote_expiry() {
     assert!(!fresh.has_session());
     assert_eq!(fresh.refresh().await.err(), Some(Failure::InvalidState));
 }
+
+#[tokio::test]
+async fn protected_snapshot_validation_does_not_count_repeat_headers_as_records() {
+    let mut bars = flow([
+        (ROOT, ok(LOGIN)),
+        (ROOT, session(redirect(MAIN), "synthetic-session")),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok(REPORT)),
+    ]);
+    bars.open_login().await.unwrap();
+    let Auth::Complete(previous) = bars
+        .credentials("fixture", "synthetic", true)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let mut protected = serde_json::to_value(&previous.academics).unwrap();
+    protected["summary"]["grades"][1] = protected["summary"]["grades"][0].clone();
+    let incomplete: AcademicSnapshot = serde_json::from_value(protected).unwrap();
+    assert!(!incomplete.valid());
+}
