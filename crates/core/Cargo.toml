@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+httpdate = "1"
 cookie_store = { version = "0.22.1", default-features = false, features = ["serde"] }
 scraper = { version = "0.29", default-features = false }
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }

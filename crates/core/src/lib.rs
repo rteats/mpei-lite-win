@@ -1,3 +1,4 @@
+pub mod bars;
 pub mod schedule;
 
 use serde::{Deserialize, Serialize};
@@ -316,5 +317,3 @@ mod tests {
         assert!(info.contains("Commit: test-commit"));
     }
 }
-
-pub mod bars;

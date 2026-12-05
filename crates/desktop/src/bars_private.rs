@@ -339,19 +339,23 @@ fn dpapi(input: &mut [u8], context: &mut [u8], protect: bool) -> io::Result<Vec<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn record(account: &str, marker: &str) -> Record {
+    pub(crate) fn record(account: &str, marker: &str) -> Record {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
+        let cell = |text| {
+            serde_json::json!({"text": text, "colspan": 1, "rowspan": 1,
+            "current_week": false, "highlighted": false})
+        };
         let snapshot = serde_json::from_value(serde_json::json!({
             "student": marker, "fetched_at_ms": now, "name": marker, "group": "fixture",
-            "semester": "fixture", "disciplines": [{"name": "fixture", "assessment": "",
+            "semester": "fixture", "profile": [], "disciplines": [{"name": "fixture", "assessment": "",
                 "instructor": "", "activities": [{"name": "fixture"}]}],
-            "summary": {"grades": [["fixture"], ["5"]], "attendance": [["fixture"], ["0"]]}
+            "summary": {"grades": [[cell("fixture")], [cell("5")]], "attendance": [[cell("fixture")], [cell("0")]], "notes": []}
         }))
         .unwrap();
         Record {

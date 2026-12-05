@@ -107,7 +107,20 @@ async fn password_and_max_are_separate_and_rejected_code_refreshes_the_token() {
         record.academics.disciplines[0].activities[0].name,
         "Лабораторная"
     );
-    assert_eq!(record.academics.summary.attendance[1], ["Алгебра", "0"]);
+    assert_eq!(
+        record.academics.summary.attendance[1]
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect::<Vec<_>>(),
+        ["Алгебра", "0"]
+    );
+    assert_eq!(
+        record.academics.disciplines[0].activities[1].kind,
+        ActivityKind::FinalMark
+    );
+    assert_eq!(record.academics.profile[0].label, "Курс");
+    assert!(record.academics.summary.grades[1][1].current_week);
+    assert_eq!(record.academics.summary.grades[1][1].text, "5");
 }
 
 #[tokio::test]
@@ -350,4 +363,71 @@ async fn malformed_and_cross_student_summary_never_verify_a_session() {
         ));
         assert!(!bars.has_session());
     }
+}
+
+#[tokio::test]
+async fn intermediate_account_landing_after_mfa_probes_the_own_study_route_once() {
+    const LANDING: &str = "/bars_web/Account/Landing";
+    let mut bars = flow([
+        (ROOT, ok(LOGIN)),
+        (ROOT, ok(challenge("synthetic-code"))),
+        (CODE, session(redirect(LANDING), "synthetic")),
+        (
+            LANDING,
+            ok("<main>Синтетическая промежуточная страница</main>"),
+        ),
+        ("/bars_web/ST_Study/Main/Main", redirect(MAIN)),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok(REPORT)),
+    ]);
+    bars.open_login().await.unwrap();
+    assert!(matches!(
+        bars.credentials("fixture", "synthetic", true)
+            .await
+            .unwrap(),
+        Auth::NeedsCode
+    ));
+    assert!(bars.confirm("111111").await.is_ok());
+}
+
+#[tokio::test]
+async fn verified_main_can_renew_session_while_retaining_last_complete_records() {
+    let mut bars = flow([
+        (ROOT, ok(LOGIN)),
+        (ROOT, session(redirect(MAIN), "synthetic-old")),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok(REPORT)),
+        (MAIN, session(ok(MARKS), "synthetic-renewed")),
+        (SUMMARY, ok("<html>Сводка временно недоступна</html>")),
+    ]);
+    bars.open_login().await.unwrap();
+    let Auth::Complete(old) = bars
+        .credentials("fixture", "synthetic", true)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(bars.refresh().await.err(), Some(Failure::MalformedRecords));
+    let renewed = bars.take_renewal().unwrap();
+    assert!(renewed.matches(&old.academics));
+    let serialized = serde_json::to_string(&renewed).unwrap();
+    assert!(serialized.contains("synthetic-renewed") && !serialized.contains("synthetic-old"));
+}
+
+#[tokio::test]
+async fn group_only_role_menu_never_visits_a_group() {
+    let mut bars = flow([
+        (ROOT, ok(LOGIN)),
+        (ROOT, session(redirect("/bars_web/Auth/Menu"), "synthetic")),
+        (
+            "/bars_web/Auth/Menu",
+            ok("<a href='/bars_web/ST/Group/Main'>Группы</a>"),
+        ),
+    ]);
+    bars.open_login().await.unwrap();
+    assert_eq!(
+        bars.credentials("fixture", "synthetic", true).await.err(),
+        Some(Failure::StudentUnavailable)
+    );
 }

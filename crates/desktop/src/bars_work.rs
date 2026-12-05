@@ -282,6 +282,14 @@ impl Model {
             Err(error) => {
                 self.phase = Phase::Offline;
                 self.status = failure_text(error);
+                if let Some(record) = &mut self.record
+                    && let Some(renewed) = self.client.as_mut().and_then(Client::take_renewal)
+                    && renewed.matches(&record.snapshot)
+                    && error != Failure::Cancelled
+                {
+                    record.session = Some(renewed);
+                    self.persist(vault, PasswordChange::Keep).await;
+                }
             }
         }
     }
@@ -492,6 +500,56 @@ mod tests {
             assert!(view.cached.is_none());
         }
         assert!(matches!(next(), BarsEvent::Flushed));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_new_account_cannot_expose_the_previous_students_snapshot() {
+        let scratch = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Vault(scratch.path().join("bars")));
+        let previous = crate::bars_private::tests::record("fixture-a", "synthetic-student-a");
+        vault.write(&previous, &PasswordChange::Forget).unwrap();
+        let (jobs, receiver) = mpsc::unbounded_channel();
+        let (events, mut output) = mpsc::unbounded_channel();
+        let disk = vault.clone();
+        let runtime = tokio::spawn(run(
+            receiver,
+            disk,
+            Arc::new(move |event| {
+                let _ = events.send(event);
+            }),
+        ));
+        let (_, load) = oneshot::channel();
+        jobs.send(Job {
+            generation: 1,
+            action: Action::Load,
+            cancel: load,
+        })
+        .ok()
+        .unwrap();
+        let BarsEvent::View { view, .. } = output.recv().await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(view.cached.unwrap().name, "synthetic-student-a");
+        let (cancel, login) = oneshot::channel();
+        cancel.send(()).unwrap();
+        jobs.send(Job {
+            generation: 2,
+            action: Action::Login {
+                account: "fixture-b".to_owned(),
+                password: Zeroizing::new("synthetic".to_owned()),
+                save: false,
+            },
+            cancel: login,
+        })
+        .ok()
+        .unwrap();
+        let BarsEvent::View { view, .. } = output.recv().await.unwrap() else {
+            panic!()
+        };
+        assert!(view.cached.is_none());
+        assert!(vault.load().record.is_none());
+        drop(jobs);
+        runtime.await.unwrap();
     }
 
     #[tokio::test]

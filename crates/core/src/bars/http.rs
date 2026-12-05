@@ -1,6 +1,9 @@
-use super::{Failure, ROOT};
+use super::{Failure, ROOT, trusted};
 use reqwest::{Url, header};
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    time::{Duration, SystemTime},
+};
 
 pub struct Request {
     pub url: Url,
@@ -41,6 +44,9 @@ impl Https {
 
 impl Transport for Https {
     async fn send(&mut self, request: Request) -> Result<Response, Failure> {
+        if !trusted(&request.url) || request.referer.as_ref().is_some_and(|url| !trusted(url)) {
+            return Err(Failure::UntrustedRoute);
+        }
         let mut send = if request.is_post {
             self.0
                 .post(request.url)
@@ -82,7 +88,18 @@ impl Transport for Https {
             retry_after: headers
                 .get(header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse().ok()),
+                .and_then(|v| {
+                    v.parse().ok().or_else(|| {
+                        let until = httpdate::parse_http_date(v).ok()?;
+                        Some(
+                            until
+                                .duration_since(SystemTime::now())
+                                .unwrap_or_default()
+                                .as_secs()
+                                .saturating_add(1),
+                        )
+                    })
+                }),
             set_cookie: headers
                 .get_all(header::SET_COOKIE)
                 .iter()

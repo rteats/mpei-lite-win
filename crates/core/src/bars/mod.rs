@@ -2,7 +2,9 @@
 mod html;
 mod http;
 
-pub use html::{AcademicSnapshot, Activity, Discipline, Summary};
+pub use html::{
+    AcademicSnapshot, Activity, ActivityKind, Discipline, ProfileDetail, Summary, SummaryCell,
+};
 pub use http::{Https, Request, Response, Transport};
 
 use cookie_store::{Cookie, CookieStore};
@@ -12,6 +14,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ROOT: &str = "https://bars.mpei.ru/bars_web/";
+const ACCOUNT_LANDING: &str = "/bars_web/Account/Landing";
 const MENU: &str = "/bars_web/Auth/Menu";
 const LIST: &str = "/bars_web/ST/Student/ListStudent";
 const STUDENT: &str = "/bars_web/ST/Student/Main";
@@ -80,6 +83,7 @@ pub struct Client<T> {
     challenge: Option<Form>,
     student: Option<String>,
     blocked_until: Option<Instant>,
+    renewal: Option<Session>,
 }
 
 fn root() -> Url {
@@ -121,7 +125,7 @@ fn trusted(url: &Url) -> bool {
         && !path.contains('%')
         && (path == "/bars_web/"
             || path.starts_with("/bars_web/Auth/")
-            || matches!(path, MAIN | SUMMARY | STUDENT | LIST))
+            || matches!(path, MAIN | SUMMARY | STUDENT | LIST | ACCOUNT_LANDING))
 }
 
 fn student_url(path: &str, student: &str) -> Url {
@@ -139,6 +143,7 @@ impl<T: Transport> Client<T> {
             challenge: None,
             student: None,
             blocked_until: None,
+            renewal: None,
         }
     }
 
@@ -147,6 +152,7 @@ impl<T: Transport> Client<T> {
         self.challenge = None;
         self.student = None;
         self.jar.clear();
+        self.renewal = None;
         // Keep the rate-limit deadline across cancel, logout and account switches.
     }
 
@@ -250,14 +256,30 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
+    pub fn take_renewal(&mut self) -> Option<Session> {
+        self.renewal.take()
+    }
+
     pub async fn refresh(&mut self) -> Result<Verified, Failure> {
+        self.renewal = None;
         let student = self.student.clone().ok_or(Failure::InvalidState)?;
         let result = async {
             let main = self
                 .get(student_url(MAIN, &student), None, Some(&student))
                 .await?;
             self.require_study(&main, MAIN, &student)?;
-            self.extract(main, student).await
+            let result = self.extract(main, student).await;
+            if result.is_ok()
+                || matches!(
+                    result,
+                    Err(Failure::StudentMismatch
+                        | Failure::AmbiguousStudent
+                        | Failure::UntrustedRoute)
+                )
+            {
+                self.renewal = None;
+            }
+            result
         }
         .await;
         if matches!(result, Err(Failure::SessionExpired)) {
@@ -293,7 +315,8 @@ impl<T: Transport> Client<T> {
             expected = Some(student);
         } else if after_code
             && page.url.path() != MAIN
-            && page.url.path().starts_with("/bars_web/Auth/")
+            && (page.url.path() == ACCOUNT_LANDING
+                || page.url.path().starts_with("/bars_web/Auth/"))
         {
             page = self
                 .get(root().join(MAIN).unwrap(), Some(root()), None)
@@ -332,6 +355,11 @@ impl<T: Transport> Client<T> {
             return Err(Failure::SessionExpired);
         }
         let mut academics = html::marks(&main.body, student.clone())?;
+        // A verified, previously authenticated Main can renew cookies even
+        // when Summary is temporarily unavailable. Never publish partial grades.
+        if self.student.as_deref() == Some(&student) {
+            self.renewal = Some(self.session(&student));
+        }
         let report = self
             .get(
                 student_url(SUMMARY, &student),
@@ -344,13 +372,17 @@ impl<T: Transport> Client<T> {
         if !self.has_cookie(&student) {
             return Err(Failure::SessionExpired);
         }
-        let session = Session {
-            student: student.clone(),
-            saved_at: now_ms(),
-            cookies: self.jar.iter_unexpired().cloned().collect(),
-        };
+        let session = self.session(&student);
         self.student = Some(student);
         Ok(Verified { academics, session })
+    }
+
+    fn session(&self, student: &str) -> Session {
+        Session {
+            student: student.to_owned(),
+            saved_at: now_ms(),
+            cookies: self.jar.iter_unexpired().cloned().collect(),
+        }
     }
 
     fn has_cookie(&self, student: &str) -> bool {
@@ -419,10 +451,11 @@ impl<T: Transport> Client<T> {
                     return Err(Failure::StudentMismatch);
                 }
             }
-            let cookies = self
-                .jar
-                .get_request_values(&url)
-                .map(|(n, v)| format!("{n}={v}"))
+            let mut matching = self.jar.matches(&url);
+            matching.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.as_ref().len()));
+            let cookies = matching
+                .iter()
+                .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
                 .collect::<Vec<_>>()
                 .join("; ");
             let is_post = fields.is_some();
@@ -464,7 +497,7 @@ impl<T: Transport> Client<T> {
                     self.blocked_until = Some(
                         Instant::now()
                             + Duration::from_secs(
-                                response.retry_after.unwrap_or(60).clamp(1, 86_400),
+                                response.retry_after.unwrap_or(60).clamp(1, 2_592_000),
                             ),
                     );
                     return Err(Failure::RateLimited);

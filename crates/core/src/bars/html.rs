@@ -11,6 +11,7 @@ pub struct AcademicSnapshot {
     pub name: String,
     pub group: String,
     pub semester: String,
+    pub profile: Vec<ProfileDetail>,
     pub disciplines: Vec<Discipline>,
     pub summary: Summary,
 }
@@ -57,7 +58,26 @@ pub struct Discipline {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct ProfileDetail {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActivityKind {
+    #[default]
+    Other,
+    Assessment,
+    CurrentScore,
+    ControlWeek,
+    IntermediateMark,
+    FinalMark,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Activity {
+    #[serde(default)]
+    pub kind: ActivityKind,
     pub name: String,
     pub weight: Option<String>,
     pub week: Option<String>,
@@ -66,8 +86,18 @@ pub struct Activity {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Summary {
-    pub grades: Vec<Vec<String>>,
-    pub attendance: Vec<Vec<String>>,
+    pub grades: Vec<Vec<SummaryCell>>,
+    pub attendance: Vec<Vec<SummaryCell>>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SummaryCell {
+    pub text: String,
+    pub colspan: u16,
+    pub rowspan: u16,
+    pub current_week: bool,
+    pub highlighted: bool,
 }
 
 fn select(css: &str) -> Selector {
@@ -172,7 +202,21 @@ fn activity(columns: Vec<String>) -> Result<Activity, Failure> {
         [mark] => (name.as_str(), None, None, as_value(mark)),
         _ => return Err(Failure::MalformedRecords),
     };
+    let kind = if weight.is_some() || columns.len() == 4 {
+        ActivityKind::Assessment
+    } else if name.starts_with("Балл текущего") {
+        ActivityKind::CurrentScore
+    } else if name.starts_with("Контрольная неделя") {
+        ActivityKind::ControlWeek
+    } else if name.starts_with("Промежуточная") {
+        ActivityKind::IntermediateMark
+    } else if name.starts_with("Итоговая") {
+        ActivityKind::FinalMark
+    } else {
+        ActivityKind::Other
+    };
     Ok(Activity {
+        kind,
         name: name.to_owned(),
         weight,
         week,
@@ -268,15 +312,109 @@ pub(super) fn marks(html: &str, student: String) -> Result<AcademicSnapshot, Fai
     if disciplines.is_empty() {
         return Err(Failure::MalformedRecords);
     }
+    let profile = profile(&doc);
     Ok(AcademicSnapshot {
         student,
         fetched_at_ms: now_ms(),
         name,
         group,
         semester,
+        profile,
         disciplines,
         summary: Summary::default(),
     })
+}
+
+fn profile(doc: &Html) -> Vec<ProfileDetail> {
+    let sections = select(
+        "#div-FormHeader, #div-StudentInfo, #div-Student_Info, .student-info, .student-profile",
+    );
+    let rows = select("tr");
+    let cells = select("th, td");
+    let labels = select("dt, label");
+    let mut details: Vec<ProfileDetail> = Vec::new();
+    let mut add = |label: String, value: String| {
+        let label = label.trim_end_matches(':').trim().to_owned();
+        if [
+            "институт",
+            "факультет",
+            "курс",
+            "форма обучения",
+            "направление",
+            "специальность",
+            "профиль",
+            "кафедра",
+            "статус",
+            "уровень образования",
+            "номер зачетной книжки",
+            "зачетная книжка",
+            "группа",
+            "семестр",
+        ]
+        .contains(&label.to_lowercase().replace('ё', "е").as_str())
+            && !value.is_empty()
+            && value.chars().count() <= 140
+            && details.len() < 18
+            && details.iter().all(|detail| detail.label != label)
+        {
+            details.push(ProfileDetail { label, value });
+        }
+    };
+    for section in doc.select(&sections) {
+        for row in section.select(&rows) {
+            let pair = row.select(&cells).map(text).collect::<Vec<_>>();
+            if let [label, value] = pair.as_slice() {
+                add(label.clone(), value.clone());
+            }
+        }
+        for label in section.select(&labels) {
+            if let Some(value) = label.next_siblings().find_map(ElementRef::wrap)
+                && ((label.value().name() == "dt" && value.value().name() == "dd")
+                    || (label.value().name() == "label"
+                        && !matches!(value.value().name(), "input" | "select" | "textarea")))
+            {
+                add(text(label), text(value));
+            }
+        }
+    }
+    details
+}
+
+fn summary_cell(element: ElementRef<'_>, highlight: &Selector) -> SummaryCell {
+    let span = |kind| {
+        element
+            .attr(kind)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(1)
+            .clamp(1, 200)
+    };
+    let responsive = |el: ElementRef<'_>| {
+        let mut classes = el.value().classes();
+        let hidden = classes.clone().any(|c| c == "d-sm-none");
+        hidden && classes.any(|c| c == "d-inline")
+    };
+    let cell_text = element
+        .descendants()
+        .filter_map(|node| {
+            let text = node.value().as_text()?;
+            (!node
+                .ancestors()
+                .take_while(|ancestor| ancestor.id() != element.id())
+                .filter_map(ElementRef::wrap)
+                .any(responsive))
+            .then_some::<&str>(text)
+        })
+        .collect::<String>();
+    SummaryCell {
+        text: clean(&cell_text),
+        colspan: span("colspan"),
+        rowspan: span("rowspan"),
+        current_week: element
+            .value()
+            .classes()
+            .any(|class| class == "summary-td-current-week"),
+        highlighted: element.select(highlight).next().is_some(),
+    }
 }
 
 pub(super) fn summary(html: &str, semester: &str) -> Result<Summary, Failure> {
@@ -296,10 +434,15 @@ pub(super) fn summary(html: &str, semester: &str) -> Result<Summary, Failure> {
             return Err(Failure::MalformedRecords);
         }
         let cells = select("td, th");
-        let rows: Vec<Vec<String>> = table
+        let highlight = select(".text-danger, .text-success, .badge");
+        let rows: Vec<Vec<SummaryCell>> = table
             .select(&select("tr:not(.summary-header-min)"))
-            .map(|r| r.select(&cells).map(text).collect::<Vec<_>>())
-            .filter(|r| r.iter().any(|s| !s.is_empty()))
+            .map(|r| {
+                r.select(&cells)
+                    .map(|cell| summary_cell(cell, &highlight))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|r| r.iter().any(|s| !s.text.is_empty()))
             .collect();
         if rows.len() < 2 {
             return Err(Failure::MalformedRecords);
@@ -309,5 +452,7 @@ pub(super) fn summary(html: &str, semester: &str) -> Result<Summary, Failure> {
     Ok(Summary {
         grades: read("#tableMarkSummary")?,
         attendance: read("#tableSkipSummary")?,
+        notes: doc.select(&select("#div-Student_SemesterSheet__MarkSummary .small, #div-Student_SemesterSheet__MarkSummary small, #div-AttendanceSheet_Student__SkipSummary .small"))
+            .map(text).filter(|note| !note.is_empty() && note.len() < 1000).take(100).collect(),
     })
 }
