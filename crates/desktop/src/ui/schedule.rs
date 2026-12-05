@@ -580,6 +580,10 @@ impl SchedulePanel {
         }
     }
 
+    pub fn copy_lesson(&self) -> bool {
+        self.grid.copy_focused_lesson()
+    }
+
     pub fn enter(&self) -> bool {
         if self.grid.has_focus() {
             if let Some(lesson) = self.grid.selected_lesson() {

@@ -436,7 +436,7 @@ fn system_date(year: u16, month: u16, day: u16) -> SYSTEMTIME {
     }
 }
 
-fn lesson_text(lesson: &Lesson, date: &str) -> String {
+pub(super) fn lesson_text(lesson: &Lesson, date: &str) -> String {
     let time = format!("{}–{} (МСК)", lesson.start, lesson.end);
     let groups = lesson.groups.join(", ");
     let mut text = format!("{}\r\n\r\n{}\r\nВремя: {time}", lesson.name, date);

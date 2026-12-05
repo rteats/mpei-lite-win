@@ -585,6 +585,9 @@ impl Ui {
                 return false;
             }
             match message.wParam {
+                0x43 if self.selected.get() == 0 && !self.closing.get() => {
+                    return self.schedule.copy_lesson();
+                }
                 0x31..=0x33 => {
                     self.select(message.wParam - 0x31);
                     SetFocus(self.tab);

@@ -1,4 +1,5 @@
 //! The weekly grid uses a native report ListView for scrolling, headers and accessibility.
+use super::timetable_dialogs::lesson_text;
 use super::{Scale, control, wide};
 use mpei_core::schedule::{
     Lesson, MoscowScheduleTime, ScheduleProfile, ScheduleWeek, WeekKey, timetable_rows,
@@ -7,6 +8,11 @@ use std::cell::{Cell, RefCell};
 use std::ptr::null;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
@@ -414,8 +420,30 @@ impl Grid {
         }
     }
 
+    fn selected_row(&self) -> i32 {
+        unsafe {
+            SendMessageW(
+                self.window,
+                LVM_GETNEXTITEM,
+                usize::MAX,
+                (LVNI_FOCUSED | LVNI_SELECTED) as LPARAM,
+            ) as i32
+        }
+    }
+
     pub fn selected_lesson(&self) -> Option<LessonDetails> {
-        self.lesson(self.focused_row(), self.active_day.get())
+        self.lesson(self.selected_row(), self.active_day.get())
+    }
+
+    pub fn copy_focused_lesson(&self) -> bool {
+        if !self.has_focus() {
+            return false;
+        }
+        if let Some(details) = self.selected_lesson() {
+            copy_text(self.window, &lesson_text(&details.lesson, &details.date));
+        }
+        // An empty cell has no clipboard data, and the grid still owns Ctrl+C.
+        true
     }
 
     fn lesson(&self, row: i32, column: i32) -> Option<LessonDetails> {
@@ -476,7 +504,24 @@ impl Grid {
                 &mut rect as *mut _ as LPARAM,
             )
         };
-        (ok != 0).then_some(rect)
+        if ok == 0 {
+            return None;
+        }
+        if column == 0 {
+            // Column zero's bounds cover the whole item; use the header's actual
+            // horizontal bounds, including any scroll offset, for the period gutter.
+            unsafe {
+                let header = SendMessageW(self.window, LVM_GETHEADER, 0, 0) as HWND;
+                let mut gutter = RECT::default();
+                if SendMessageW(header, HDM_GETITEMRECT, 0, &mut gutter as *mut _ as LPARAM) == 0 {
+                    return None;
+                }
+                MapWindowPoints(header, self.window, (&mut gutter as *mut RECT).cast(), 2);
+                rect.left = gutter.left;
+                rect.right = gutter.right;
+            }
+        }
+        Some(rect)
     }
 
     pub unsafe fn notice(&self, lparam: LPARAM) -> Option<GridNotice> {
@@ -491,10 +536,19 @@ impl Grid {
             };
             match header.code {
                 NM_CUSTOMDRAW => notice.result = self.draw(&*(lparam as *const NMLVCUSTOMDRAW)),
+                NM_SETFOCUS | NM_KILLFOCUS => {
+                    InvalidateRect(self.window, null(), 0);
+                }
+                LVN_ITEMCHANGED => {
+                    let item = &*(lparam as *const NMLISTVIEW);
+                    if (item.uOldState ^ item.uNewState) & (LVIS_SELECTED | LVIS_FOCUSED) != 0 {
+                        InvalidateRect(self.window, null(), 0);
+                    }
+                }
                 NM_CLICK | NM_DBLCLK => {
                     let item = &*(lparam as *const NMITEMACTIVATE);
-                    if item.iItem >= 0 && item.iSubItem > 0 {
-                        self.active_day.set(item.iSubItem);
+                    if item.iItem >= 0 {
+                        self.active_day.set(item.iSubItem.max(0));
                         InvalidateRect(self.window, null(), 0);
                         if header.code == NM_DBLCLK {
                             notice.lesson = self.lesson(item.iItem, item.iSubItem);
@@ -514,8 +568,10 @@ impl Grid {
                 self.high_contrast.set(high_contrast());
                 return CDRF_NOTIFYITEMDRAW as LRESULT;
             }
-            CDDS_ITEMPREPAINT => return CDRF_NOTIFYSUBITEMDRAW as LRESULT,
-            stage if stage == CDDS_ITEMPREPAINT | CDDS_SUBITEM && draw.iSubItem > 0 => {}
+            CDDS_ITEMPREPAINT => {
+                return (CDRF_NOTIFYSUBITEMDRAW | CDRF_SKIPPOSTPAINT) as LRESULT;
+            }
+            stage if stage == CDDS_ITEMPREPAINT | CDDS_SUBITEM && draw.iSubItem >= 0 => {}
             _ => return CDRF_DODEFAULT as LRESULT,
         }
         unsafe {
@@ -526,12 +582,15 @@ impl Grid {
             let Some(mut rect) = self.cell_rect(custom.dwItemSpec, draw.iSubItem) else {
                 return CDRF_DODEFAULT as LRESULT;
             };
-            let cell = row
-                .cells
-                .get(draw.iSubItem as usize - 1)
+            let cell = draw
+                .iSubItem
+                .checked_sub(1)
+                .and_then(|day| row.cells.get(day as usize))
                 .and_then(Option::as_ref);
-            let active =
-                draw.iSubItem == self.active_day.get() && custom.uItemState & CDIS_SELECTED != 0;
+            let active = cell.is_some()
+                && draw.iSubItem == self.active_day.get()
+                && self.has_focus()
+                && self.selected_row() == custom.dwItemSpec as i32;
             let dc = custom.hdc;
             let saved = SaveDC(dc);
             if saved == 0 {
@@ -539,27 +598,27 @@ impl Grid {
             }
             rect.right -= 1;
             rect.bottom -= 1;
-            FillRect(
-                dc,
-                &rect,
-                GetSysColorBrush(if active {
-                    COLOR_HIGHLIGHT
-                } else {
-                    COLOR_WINDOW
-                }),
-            );
-            if let Some(cell) = cell {
-                let pad = self.horizontal_padding.get();
-                SetBkMode(dc, TRANSPARENT as i32);
-                SetTextColor(
+            FillRect(dc, &rect, GetSysColorBrush(COLOR_WINDOW));
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+            let pad = self.horizontal_padding.get();
+            if draw.iSubItem == 0 {
+                let mut label = RECT {
+                    left: rect.left + pad,
+                    right: rect.right - pad,
+                    ..rect
+                };
+                let period = wide(&row.period);
+                DrawTextW(
                     dc,
-                    GetSysColor(if active {
-                        COLOR_HIGHLIGHTTEXT
-                    } else {
-                        COLOR_WINDOWTEXT
-                    }),
+                    period.as_ptr(),
+                    -1,
+                    &mut label,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
-                if let Some(color) = cell.accent.filter(|_| !active && !self.high_contrast.get()) {
+            }
+            if let Some(cell) = cell {
+                if let Some(color) = cell.accent.filter(|_| !self.high_contrast.get()) {
                     let brush = CreateSolidBrush(color);
                     let stripe = RECT {
                         right: rect.left + (pad / 2).max(1),
@@ -582,15 +641,7 @@ impl Grid {
                         right: rect.left + width,
                         ..rect
                     };
-                    FillRect(
-                        dc,
-                        &bar,
-                        GetSysColorBrush(if active {
-                            COLOR_HIGHLIGHTTEXT
-                        } else {
-                            COLOR_HOTLIGHT
-                        }),
-                    );
+                    FillRect(dc, &bar, GetSysColorBrush(COLOR_HOTLIGHT));
                 }
                 let mut text = RECT {
                     left: rect.left + pad,
@@ -651,8 +702,11 @@ impl Grid {
                     DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             }
-            if active && self.has_focus() {
-                DrawFocusRect(dc, &rect);
+            if active {
+                let mut border = rect;
+                let inset = (pad / 2).max(1);
+                InflateRect(&mut border, -inset, -inset);
+                FrameRect(dc, &border, GetSysColorBrush(COLOR_HIGHLIGHT));
             }
             RestoreDC(dc, saved);
             CDRF_SKIPDEFAULT as LRESULT
@@ -666,6 +720,32 @@ impl Drop for Grid {
         if images != 0 {
             unsafe { ImageList_Destroy(images) };
         }
+    }
+}
+
+fn copy_text(owner: HWND, value: &str) {
+    let text = wide(value);
+    unsafe {
+        // Prepare the movable Unicode buffer before touching the previous contents.
+        let memory = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(text.as_slice()));
+        if memory.is_null() {
+            return;
+        }
+        let buffer = GlobalLock(memory).cast::<u16>();
+        let mut transferred = false;
+        if !buffer.is_null() {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), buffer, text.len());
+            GlobalUnlock(memory);
+            if OpenClipboard(owner) != 0 {
+                transferred = EmptyClipboard() != 0
+                    && !SetClipboardData(CF_UNICODETEXT as u32, memory).is_null();
+                CloseClipboard();
+            }
+        }
+        if !transferred {
+            GlobalFree(memory);
+        }
+        // After a successful SetClipboardData, Windows owns the buffer.
     }
 }
 
@@ -955,6 +1035,88 @@ mod tests {
             DeleteObject(bitmap);
             DeleteDC(dc);
             ReleaseDC(parent, screen);
+            DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn copy_places_the_full_lesson_on_the_clipboard_and_ignores_empty_cells_at_both_dpis() {
+        use windows_sys::Win32::System::DataExchange::GetClipboardData;
+        use windows_sys::Win32::System::Memory::GlobalSize;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+
+        // The real clipboard is shared with the desktop. Use the isolated runner,
+        // or require an explicit local opt-in rather than replacing developer data.
+        if std::env::var_os("GITHUB_ACTIONS").is_none()
+            && std::env::var_os("MPEI_TEST_CLIPBOARD").is_none()
+        {
+            return;
+        }
+        unsafe {
+            let (parent, grid) = native_grid();
+            let other = control(parent, w!("EDIT"), w!(""), WS_TABSTOP, 209);
+            let mut week = test_week();
+            let lesson = &mut week.days[0].lessons[0];
+            lesson.name = "Теоретические основы электротехники".into();
+            lesson.lecturer = "Иванов Иван Иванович".into();
+            lesson.groups = vec!["Гр-1".into(), "Гр-2".into()];
+            let mut profile = ScheduleProfile::default();
+            profile.set_subject_alias(&lesson.name, "ТОЭ");
+            grid.render(Some(&week), &profile);
+            let clipboard = || {
+                assert_ne!(OpenClipboard(parent), 0);
+                let handle = GetClipboardData(CF_UNICODETEXT as u32);
+                assert!(!handle.is_null());
+                let data = GlobalLock(handle).cast::<u16>();
+                assert!(!data.is_null());
+                let text = std::slice::from_raw_parts(data, GlobalSize(handle) / 2);
+                let end = text.iter().position(|&n| n == 0).unwrap();
+                let text = String::from_utf16(text.get(..end).unwrap()).unwrap();
+                GlobalUnlock(handle);
+                CloseClipboard();
+                text
+            };
+            for dpi in [96, 192] {
+                let scale = Scale(dpi);
+                grid.font(&scale, scale.px(16));
+                grid.layout(&scale, 0, 0, scale.px(400), scale.px(280));
+                SetFocus(grid.window);
+                grid.select_row(0);
+                assert!(grid.copy_focused_lesson());
+                let copied = clipboard();
+                assert_eq!(
+                    copied,
+                    "Теоретические основы электротехники\r\n\r\n2026-11-30\r\nВремя: 09:20–21:55 (МСК)\r\nТип: Лекция\r\nПреподаватель: Иванов Иван Иванович\r\nАудитория: А-100\r\nГруппы: Гр-1, Гр-2",
+                    "{dpi} DPI: wrong lesson or truncated copy",
+                );
+                grid.select_row(2);
+                assert!(grid.copy_focused_lesson()); // Empty cell: consume Ctrl+C, do not overwrite.
+                assert_eq!(clipboard(), copied);
+
+                grid.select_row(1);
+                let mut click = NMITEMACTIVATE {
+                    hdr: NMHDR {
+                        hwndFrom: grid.window,
+                        code: NM_CLICK,
+                        ..NMHDR::default()
+                    },
+                    iItem: 1,
+                    iSubItem: 0,
+                    ..NMITEMACTIVATE::default()
+                };
+                grid.notice(&click as *const _ as LPARAM);
+                assert!(grid.copy_focused_lesson()); // Gutter: never copy its row's lesson.
+                assert_eq!(clipboard(), copied);
+                click.iSubItem = 1;
+                grid.notice(&click as *const _ as LPARAM);
+                assert!(grid.copy_focused_lesson());
+                let parallel = clipboard();
+                assert!(parallel.starts_with("Оптика\r\n"));
+
+                SetFocus(other);
+                assert!(!grid.copy_focused_lesson());
+                assert_eq!(clipboard(), parallel);
+            }
             DestroyWindow(parent);
         }
     }
