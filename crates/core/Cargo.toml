@@ -3,6 +3,9 @@ name = "mpei-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+bars-transport-diagnostics = ["reqwest/native-tls", "reqwest/http2", "reqwest/gzip"]
+
 [dependencies]
 native-tls = "0.2.18"
 httpdate = "1"
@@ -16,3 +19,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 zip = { version = "9", default-features = false }
+
+[dev-dependencies]
+native-tls = { version = "0.2.18", features = ["alpn-accept"] }

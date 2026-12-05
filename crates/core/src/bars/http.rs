@@ -1,4 +1,4 @@
-use super::{Failure, HttpContext, HttpProtocol, NetworkFailure, ROOT, trusted};
+use super::{Failure, HttpContext, HttpProfile, HttpProtocol, NetworkFailure, ROOT, trusted};
 use reqwest::{Url, header};
 use std::{
     future::Future,
@@ -47,13 +47,15 @@ pub struct Https {
 
 impl Https {
     pub fn new() -> Result<Self, Failure> {
-        builder()
+        let profile = selected_profile();
+        builder(profile)
             .build()
             .map(|client| Self {
                 client,
                 status: None,
                 network: None,
                 context: HttpContext {
+                    profile,
                     protocol: None,
                     https_proxy_env_present: env_present(&[
                         "HTTPS_PROXY",
@@ -68,13 +70,81 @@ impl Https {
     }
 }
 
-fn builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+fn selected_profile() -> HttpProfile {
+    #[cfg(feature = "bars-transport-diagnostics")]
+    if let Ok(name) = std::env::var("MPEI_BARS_HTTP_PROFILE") {
+        return match name.as_str() {
+            "accept" => HttpProfile::Accept,
+            "user-agent" => HttpProfile::UserAgent,
+            "gzip" => HttpProfile::Gzip,
+            "http2" => HttpProfile::Http2,
+            "standard" => HttpProfile::Standard,
+            _ => HttpProfile::Baseline,
+        };
+    }
+    HttpProfile::Baseline
+}
+
+fn builder(profile: HttpProfile) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(7))
-        .timeout(Duration::from_secs(25))
+        .timeout(Duration::from_secs(25));
+    let builder = if matches!(profile, HttpProfile::Http2 | HttpProfile::Standard) {
+        builder
+    } else {
+        builder.http1_only()
+    };
+    let builder = if matches!(profile, HttpProfile::Gzip | HttpProfile::Standard) {
+        builder
+    } else {
+        builder.no_gzip()
+    };
+    if matches!(profile, HttpProfile::UserAgent | HttpProfile::Standard) {
+        builder.user_agent(concat!("MPEI-Lite-Win/", env!("CARGO_PKG_VERSION")))
+    } else {
+        builder
+    }
+}
+
+fn prepare(
+    client: &reqwest::Client,
+    profile: HttpProfile,
+    request: Request,
+) -> Result<reqwest::RequestBuilder, Failure> {
+    let mut send = if request.is_post {
+        client
+            .post(request.url)
+            .form(&request.fields)
+            .header(header::ORIGIN, ROOT.trim_end_matches("/bars_web/"))
+    } else {
+        client.get(request.url)
+    };
+    send = send.header(
+        header::ACCEPT,
+        if request.ajax {
+            "application/json, */*; q=0.1"
+        } else if matches!(profile, HttpProfile::Accept | HttpProfile::Standard) {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        } else {
+            "text/html,application/xhtml+xml"
+        },
+    );
+    if request.ajax {
+        send = send.header("X-Requested-With", "XMLHttpRequest");
+    }
+    if let Some(referer) = request.referer {
+        send = send.header(header::REFERER, referer.as_str());
+    }
+    if !request.cookies.is_empty() {
+        let mut value = header::HeaderValue::from_str(&request.cookies)
+            .map_err(|_| Failure::UnexpectedResponse)?;
+        value.set_sensitive(true);
+        send = send.header(header::COOKIE, value);
+    }
+    Ok(send)
 }
 
 impl Transport for Https {
@@ -85,34 +155,25 @@ impl Transport for Https {
         if !trusted(&request.url) || request.referer.as_ref().is_some_and(|url| !trusted(url)) {
             return Err(Failure::UntrustedRoute);
         }
-        let mut send = if request.is_post {
-            self.client
-                .post(request.url)
-                .form(&request.fields)
-                .header(header::ORIGIN, ROOT.trim_end_matches("/bars_web/"))
-        } else {
-            self.client.get(request.url)
-        };
-        send = send.header(
-            header::ACCEPT,
-            if request.ajax {
-                "application/json, */*; q=0.1"
-            } else {
-                "text/html,application/xhtml+xml"
-            },
-        );
-        if request.ajax {
-            send = send.header("X-Requested-With", "XMLHttpRequest");
-        }
-        if let Some(referer) = request.referer {
-            send = send.header(header::REFERER, referer.as_str());
-        }
-        if !request.cookies.is_empty() {
-            let mut value = header::HeaderValue::from_str(&request.cookies)
-                .map_err(|_| Failure::UnexpectedResponse)?;
-            value.set_sensitive(true);
-            send = send.header(header::COOKIE, value);
-        }
+        self.send_trusted(request).await
+    }
+
+    fn last_response_status(&self) -> Option<u16> {
+        self.status
+    }
+
+    fn last_network_failure(&self) -> Option<NetworkFailure> {
+        self.network
+    }
+
+    fn last_http_context(&self) -> Option<HttpContext> {
+        Some(self.context)
+    }
+}
+
+impl Https {
+    async fn send_trusted(&mut self, request: Request) -> Result<Response, Failure> {
+        let send = prepare(&self.client, self.context.profile, request)?;
         let mut response = send
             .send()
             .await
@@ -178,20 +239,6 @@ impl Transport for Https {
         Ok(result)
     }
 
-    fn last_response_status(&self) -> Option<u16> {
-        self.status
-    }
-
-    fn last_network_failure(&self) -> Option<NetworkFailure> {
-        self.network
-    }
-
-    fn last_http_context(&self) -> Option<HttpContext> {
-        Some(self.context)
-    }
-}
-
-impl Https {
     fn network_error(&mut self, error: reqwest::Error) -> Failure {
         use std::error::Error as _;
         self.network = Some(classify(
@@ -243,10 +290,37 @@ fn classify(
     }
 }
 
+#[cfg(all(test, feature = "bars-transport-diagnostics"))]
+mod diagnostic_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io;
+
+    #[test]
+    fn diagnostic_html_accept_matches_the_pinned_android_client() {
+        let profile = HttpProfile::Accept;
+        let request = prepare(&builder(profile).build().unwrap(), profile, login_request())
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            request.headers()[header::ACCEPT],
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        );
+    }
+
+    pub(super) fn login_request() -> Request {
+        Request {
+            url: Url::parse(ROOT).unwrap(),
+            referer: None,
+            fields: Vec::new(),
+            is_post: false,
+            cookies: String::new(),
+            ajax: false,
+        }
+    }
 
     #[tokio::test]
     async fn proxy_connect_403_is_not_reported_as_a_login_page_response() {
@@ -281,13 +355,14 @@ mod tests {
         // The proxy is a synthetic loopback listener that never opens an
         // upstream connection. This test does not change application settings.
         let mut transport = Https {
-            client: builder()
+            client: builder(HttpProfile::Baseline)
                 .proxy(reqwest::Proxy::https(format!("http://{address}")).unwrap())
                 .build()
                 .unwrap(),
             status: None,
             network: None,
             context: HttpContext {
+                profile: HttpProfile::Baseline,
                 protocol: None,
                 https_proxy_env_present: false,
                 no_proxy_env_present: false,

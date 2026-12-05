@@ -14,3 +14,18 @@ These are **hosted Windows Server 2022 results, not laptop measurements or a con
 The warm timing ranges overlap; they do not establish a meaningful startup regression or improvement. The executable grew by 1,582,080 bytes (about 1.51 MiB). The native BARS tab and its protected storage are lazy: the BARS smoke observed zero BARS controls or vault on Schedule startup. Opening an empty BARS vault and reaching the enabled login control took **26 ms** on one hosted launch, without a network request. This is not a real-login benchmark.
 
 See the [local Windows checklist](../bars-auth-handoff.md#user-authorized-live-validation-still-required) for a same-laptop comparison at 100% and 200%. Real sign-in latency and authorized-account compatibility are unmeasured.
+
+## Transport feature comparison
+
+The normal build still uses reqwest's minimal features. The opt-in diagnostic
+adds native TLS ALPN, HTTP/2 and gzip. Cargo unifies reqwest across Schedule
+and BARS, so Schedule explicitly stays on HTTP/1.x with gzip disabled; in the
+diagnostic build its client does still advertise HTTP/1.1 via ALPN. Windows
+proxy discovery stays unchanged. The actual Windows normal dependency
+graph has **135** packages including the executable; the diagnostic graph
+has **146** (+11). No additional TLS backend is active (optional lockfile
+entries are not the compiled graph). BARS remains lazily initialized. The
+Windows CI job profiles both locked release executables on the same runner
+at the same DPI against the same cached Schedule fixture and records the
+standalone sizes. These small warm-launch samples do not substitute for
+local Windows 10 measurements or establish sustained performance.

@@ -125,10 +125,25 @@ pub enum HttpProtocol {
     Other,
 }
 
+/// Opt-in diagnostic configurations. No user-provided strings are exported.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpProfile {
+    #[default]
+    Baseline,
+    Accept,
+    UserAgent,
+    Gzip,
+    Http2,
+    Standard,
+}
+
 /// Configuration presence is not proof that a proxy handled the response.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpContext {
+    #[serde(default)]
+    pub profile: HttpProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<HttpProtocol>,
     pub https_proxy_env_present: bool,

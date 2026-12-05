@@ -62,3 +62,75 @@ Verified build features with `cargo tree --locked -e features -i reqwest --targe
 **Changes:** The app explains that the initial page was denied and no username/password were sent. The journal adds the observed HTTP response version and presence-only HTTPS proxy/environment-exclusion flags, not proxy selection or receipt attribution. These flags never contain endpoints, credentials or exclusion values. No URI, headers, proxy configuration, HTTP version policy, TLS checks, retry or authentication flow changed. No live probes or WebView2 were added.
 
 **Next evidence:** Use the official site in the working browser. If a native client is desired, ask BARS support whether it is permitted and, if so, which access or proxy requirements apply. For comparison, confirm only whether the browser used the same path and network/proxy policy, and optionally its HTTP protocol and login-page status. Do not send headers, proxy URLs, cookies, credentials or a HAR. The university lists BARS support on its official help page and accepts requests from MPEI mailboxes.
+
+## Controlled transport follow-up
+
+An authorized fresh Android login completed through MAX on the same Wi-Fi
+without a VPN; Windows Chromium can load the login form. Still, the Windows
+app's confirmed refusal is before credentials. Successful native Android
+sign-in rules out a blanket browser requirement for that observed flow. It
+does not identify the reason for the Windows 403 or establish that both
+devices had the same effective route.
+
+**Windows proxy decision.** The locked
+[hyper-util 0.1.21 matcher](https://docs.rs/crate/hyper-util/0.1.21/source/src/client/proxy/matcher.rs)
+behind [reqwest's `system-proxy`](https://docs.rs/crate/reqwest/0.13.5/source/Cargo.toml.orig)
+reads the current user's enabled static Windows Internet Settings
+(`ProxyEnable`, `ProxyServer`, `ProxyOverride`) after reading proxy environment
+settings. It is not complete Windows proxy discovery: it does not evaluate
+PAC/WPAD, and copies a static server string into both HTTP and HTTPS slots
+rather than parsing per-scheme settings. Enabling it in the shared reqwest
+dependency would also change Schedule proxy discovery. It is not enabled for
+this experiment. No proxy override, resolver change or direct fallback was
+added. For a meaningful follow-up, first establish whether the Windows
+network actually uses manual proxy, setup script or auto-detection
+([Windows proxy configuration](https://learn.microsoft.com/en-us/windows/client-management/mdm/networkproxy-csp)).
+Report only the type, not addresses or scripts. If managed, use the
+administrator-approved route, and confirm any needed proxy support as a
+separate change rather than trying alternate paths after a denial.
+
+**Windows diagnostic artifact.** In PR #15's Windows Actions run, download
+`bars-transport-diagnostic` and verify the included SHA-256 sums. The
+baseline executable is the normal locked build; the other is an opt-in
+`cargo build --release --locked --features bars-transport-diagnostics` build.
+Neither is published as the rolling release. It is an unsigned development
+build, not an update to install over an existing copy. Close running copies.
+For an authorized fresh-session test, use an empty disposable
+`LOCALAPPDATA` directory in a dedicated PowerShell process. Do not copy
+existing BARS state into it. These commands start the app; they do not
+perform a login or make a BARS request:
+
+```powershell
+$env:LOCALAPPDATA = Join-Path ([IO.Path]::GetTempPath()) ('mpei-bars-local-' + [guid]::NewGuid())
+$env:MPEI_BARS_HTTP_PROFILE = 'http2'
+Start-Process -FilePath '.\MPEI-Lite-Win-diagnostic.exe' -Wait
+```
+
+Open the BARS tab and sign in manually only with an authorized account.
+Pick one profile for a planned comparison; no profile is selected or
+retried in response to a refusal. Stop on a 403, rate-limit response or
+challenge you are not authorized to complete. Export diagnostics via
+Settings and report only the login form entry's profile, numeric status,
+observed protocol, elapsed time, outcome and configuration-presence flags.
+No live tests were run by CI. Do not send a HAR, proxy details, credentials,
+codes, cookies or academic data. If a test reaches successful login, use
+Logout to clear protected test data; the disposable directory is separate
+from normal app data.
+
+| Executable / profile | Difference from diagnostic `baseline` | Synthetic observation | Authorized BARS observation |
+| --- | --- | --- | --- |
+| Normal / `baseline` | No ALPN in the regular build; HTTP/1.x | Existing proxy CONNECT refusal has no HTTP response status/protocol | Previous 403 before credentials; protocol was not captured in `3b16227` |
+| Diagnostic / `baseline` | ALPN advertises only HTTP/1.1 in the feature-enabled executable | HTTP/1.1 403 | Pending |
+| Diagnostic / `accept` | HTML `Accept` matches pinned Android; AJAX value unchanged | HTTP/1.1 403 with only HTML preference changed | Pending |
+| Diagnostic / `user-agent` | Real `MPEI-Lite-Win/<version>` identity, not OkHttp or a browser | HTTP/1.1 403 with only application identity changed | Pending |
+| Diagnostic / `gzip` | Advertise/decode gzip, enforcing the existing decompressed body bound | HTTP/1.1 200, decoded body; oversized synthetic body rejected | Pending |
+| Diagnostic / `http2` | Native TLS ALPN offers HTTP/2 and HTTP/1.1 | HTTP/2 403 over loopback TLS | Pending |
+| Diagnostic / `standard` | All four standard interoperability options, same proxy policy | HTTP/2 403 over loopback TLS | Pending |
+
+`baseline` is the diagnostic build's fallback for unset or unknown profile
+names. Profile names are exported as fixed enum values. The reported HTTP
+version is the **observed** response version, not a feature flag; absence
+of a status/protocol means no HTTP response was observed. Origin, TLS
+certificate/hostname checks, limits and terminal 403 handling are all
+unchanged. A status difference across authorized runs is evidence, not proof
+of a particular access policy or permission to work around one.

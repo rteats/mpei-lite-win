@@ -692,6 +692,7 @@ async fn login_form_403_is_terminal_and_exports_only_safe_transport_metadata() {
         }
         fn last_http_context(&self) -> Option<HttpContext> {
             Some(HttpContext {
+                profile: mpei_core::bars::HttpProfile::Http2,
                 protocol: Some(HttpProtocol::Http11),
                 https_proxy_env_present: true,
                 no_proxy_env_present: false,
@@ -737,6 +738,7 @@ async fn login_form_403_is_terminal_and_exports_only_safe_transport_metadata() {
     assert_eq!(response["http_status"], 403);
     assert_eq!(response["outcome"], "access_denied");
     assert_eq!(response["transport"]["protocol"], "http_1_1");
+    assert_eq!(response["transport"]["profile"], "http2");
     assert_eq!(response["transport"]["https_proxy_env_present"], true);
     for marker in ["synthetic.invalid", "token=", "SYNTHETIC-"] {
         assert!(!log.contains(marker), "private response data leaked");

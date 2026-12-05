@@ -9,8 +9,8 @@ use DiagnosticStage::{
     StudentRoute, SummaryExtraction,
 };
 pub use diagnostics::{
-    DiagnosticEvent, DiagnosticKind, DiagnosticStage, HttpContext, HttpProtocol, NetworkFailure,
-    Outcome, Route, Trace,
+    DiagnosticEvent, DiagnosticKind, DiagnosticStage, HttpContext, HttpProfile, HttpProtocol,
+    NetworkFailure, Outcome, Route, Trace,
 };
 pub use html::{
     AcademicSnapshot, Activity, ActivityKind, Discipline, ProfileDetail, Summary, SummaryCell,

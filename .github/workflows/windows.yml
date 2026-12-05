@@ -45,6 +45,44 @@ jobs:
       - name: Smoke test native release
         shell: powershell
         run: ./scripts/Test-Desktop.ps1 -ScheduleProfile
+      - name: Compare and test the BARS transport diagnostic build
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 15 && github.event.pull_request.head.repo.full_name == github.repository
+        shell: powershell
+        run: |
+          $feature = 'bars-transport-diagnostics'
+          $format = '{p}'
+          $baseline = cargo tree --locked -p mpei-lite-win --edges normal --prefix none --format $format
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $diagnostic = cargo tree --locked -p mpei-lite-win --edges normal --prefix none --format $format --features $feature
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $baseline = @($baseline | ForEach-Object { $_ -replace ' \(\*\)$' } | Sort-Object -Unique)
+          $diagnostic = @($diagnostic | ForEach-Object { $_ -replace ' \(\*\)$' } | Sort-Object -Unique)
+          $added = @($diagnostic | Where-Object { $_ -notin $baseline })
+          "Runtime graph packages (including desktop): baseline=$($baseline.Count), diagnostic=$($diagnostic.Count)"
+          "Added runtime packages: $($added -join ', ')"
+          $tls = @($diagnostic | Where-Object { $_ -match '^(rustls|hyper-rustls|tokio-rustls|aws-lc-rs|ring) v' })
+          if ($tls.Count -ne 0) { throw "Unexpected second TLS backend: $tls" }
+          cargo clippy --workspace --all-targets --locked --features $feature -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --locked --features $feature
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force bars-transport-artifact | Out-Null
+          Copy-Item target/release/mpei-lite-win.exe bars-transport-artifact/MPEI-Lite-Win-baseline.exe
+          cargo build --release --locked --features $feature
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:MPEI_BARS_HTTP_PROFILE = 'standard'
+          ./scripts/Test-Desktop.ps1 -ScheduleProfile
+          Copy-Item target/release/mpei-lite-win.exe bars-transport-artifact/MPEI-Lite-Win-diagnostic.exe
+          Get-ChildItem bars-transport-artifact/*.exe | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Tee-Object -FilePath bars-transport-artifact/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v6
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 15 && github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          name: bars-transport-diagnostic
+          path: bars-transport-artifact/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v6
         if: github.event_name == 'push'
         with:
