@@ -1108,6 +1108,82 @@ mod tests {
     use windows_sys::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo};
 
     #[test]
+    fn old_related_results_do_not_replace_explicit_week_or_target_navigation() {
+        unsafe {
+            let worker = crate::work::Worker::new(std::env::temp_dir()).unwrap();
+            let window = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                800,
+                600,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!window.is_null());
+            let panel = SchedulePanel::create(window, worker.schedule(|| {}).unwrap()).unwrap();
+            let target = |id, kind, name: &str| Target {
+                id,
+                kind,
+                name: name.into(),
+                description: String::new(),
+            };
+            let initial = target(1, TargetType::Group, "Fixture group");
+            let room = target(2, TargetType::Room, "Fixture room");
+            let alternate = target(3, TargetType::Group, "Other group");
+            let week = WeekStart::current_moscow();
+            let request = {
+                let mut model = panel.model.borrow_mut();
+                model.ready = true;
+                model.profile.select(initial.clone());
+                model.week = Some(week);
+                model.related = Some(RelatedSchedule {
+                    name: room.name.clone(),
+                    kind: room.kind,
+                    week,
+                });
+                let Model { state, profile, .. } = &mut *model;
+                state
+                    .begin_search(&room.name, Some(room.kind), profile)
+                    .unwrap()
+            };
+            panel.command(NEXT, 0);
+            panel.receive(ScheduleEvent::Search(request, Ok(vec![room.clone()])));
+            assert_eq!(panel.model.borrow().profile.selected(), Some(&initial));
+            assert_eq!(panel.model.borrow().week, week.offset(1));
+
+            let request = {
+                let mut model = panel.model.borrow_mut();
+                model.related = Some(RelatedSchedule {
+                    name: room.name.clone(),
+                    kind: room.kind,
+                    week,
+                });
+                let Model { state, profile, .. } = &mut *model;
+                state
+                    .begin_search(&room.name, Some(room.kind), profile)
+                    .unwrap()
+            };
+            {
+                let mut model = panel.model.borrow_mut();
+                model.rows = vec![alternate.clone()];
+                let label = wide(&alternate.name);
+                SendMessageW(panel.results, LB_ADDSTRING, 0, label.as_ptr() as LPARAM);
+                SendMessageW(panel.results, LB_SETCURSEL, 0, 0);
+            }
+            panel.command(OPEN, 0);
+            panel.receive(ScheduleEvent::Search(request, Ok(vec![room])));
+            assert_eq!(panel.model.borrow().profile.selected(), Some(&alternate));
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
     fn native_controls_fit_the_schedule_at_96_and_192_dpi_after_resize() {
         unsafe {
             let worker = crate::work::Worker::new(std::env::temp_dir()).unwrap();
