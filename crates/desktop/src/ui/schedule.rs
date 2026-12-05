@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{
-    GetDC, GetTextMetricsW, HFONT, ReleaseDC, SelectObject, TEXTMETRICW,
+    GetDC, GetTextMetricsW, HFONT, InvalidateRect, ReleaseDC, SelectObject, TEXTMETRICW,
 };
 use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
@@ -334,6 +334,8 @@ impl SchedulePanel {
         }
         let week_status_y = nav_y + row + gap;
         at(self.week_status, rx, week_status_y, right, status_height);
+        // A narrower label must wrap from scratch instead of retaining clipped pixels.
+        unsafe { InvalidateRect(self.week_status, std::ptr::null(), 1) };
         let week_y = week_status_y + status_height + gap;
         at(self.week_text, rx, week_y, right, bottom - week_y);
     }
