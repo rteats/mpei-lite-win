@@ -668,3 +668,77 @@ async fn diagnostics_export_sanitized_http_outcomes_and_parser_failures() {
         assert!(!text.contains(banned), "sensitive value leaked");
     }
 }
+
+#[tokio::test]
+async fn login_form_403_is_terminal_and_exports_only_safe_transport_metadata() {
+    use std::sync::{Arc, Mutex};
+    struct Denied {
+        calls: usize,
+    }
+    impl Transport for Denied {
+        async fn send(&mut self, r: Request) -> Result<Response, Failure> {
+            self.calls += 1;
+            assert_eq!(self.calls, 1, "denied navigation was retried");
+            assert_eq!(r.url.path(), ROOT);
+            assert!(r.url.query().is_none() && r.referer.is_none());
+            assert!(!r.is_post && !r.ajax && r.fields.is_empty() && r.cookies.is_empty());
+            Ok(Response {
+                status: 403,
+                location: Some("https://synthetic.invalid/private?token=SYNTHETIC-SECRET".into()),
+                set_cookie: Vec::new(),
+                retry_after: None,
+                body: "SYNTHETIC-denial-body".into(),
+            })
+        }
+        fn last_http_context(&self) -> Option<HttpContext> {
+            Some(HttpContext {
+                protocol: Some(HttpProtocol::Http11),
+                https_proxy_env_present: true,
+                no_proxy_env_present: false,
+            })
+        }
+    }
+
+    let scratch = tempfile::tempdir().unwrap();
+    let storage = Arc::new(Mutex::new(mpei_core::Storage::new(
+        scratch.path().to_path_buf(),
+    )));
+    let journal = storage.clone();
+    let mut client = Client::new(Denied { calls: 0 }).with_diagnostics(move |event| {
+        journal.lock().unwrap().record_bars(event).unwrap();
+    });
+    assert_eq!(client.open_login().await.err(), Some(Failure::AccessDenied));
+    assert_eq!(
+        client
+            .credentials("SYNTHETIC-user", "SYNTHETIC-secret", true)
+            .await
+            .err(),
+        Some(Failure::InvalidState)
+    );
+    let diagnostics = storage
+        .lock()
+        .unwrap()
+        .export_diagnostics("fixture", "fixture")
+        .unwrap();
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(diagnostics).unwrap()).unwrap();
+    let mut log = String::new();
+    std::io::Read::read_to_string(&mut archive.by_name("runtime.jsonl").unwrap(), &mut log)
+        .unwrap();
+    let events: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let network: Vec<_> = events
+        .iter()
+        .filter(|event| event["bars"]["kind"] == "http")
+        .collect();
+    assert_eq!(network.len(), 1);
+    let response = &network[0]["bars"];
+    assert_eq!(response["http_status"], 403);
+    assert_eq!(response["outcome"], "access_denied");
+    assert_eq!(response["transport"]["protocol"], "http_1_1");
+    assert_eq!(response["transport"]["https_proxy_env_present"], true);
+    for marker in ["synthetic.invalid", "token=", "SYNTHETIC-"] {
+        assert!(!log.contains(marker), "private response data leaked");
+    }
+}

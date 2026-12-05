@@ -111,6 +111,30 @@ impl From<Failure> for Outcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub enum HttpProtocol {
+    #[serde(rename = "http_1_0")]
+    Http10,
+    #[serde(rename = "http_1_1")]
+    Http11,
+    #[serde(rename = "http_2")]
+    Http2,
+    #[serde(rename = "http_3")]
+    Http3,
+    #[serde(rename = "other")]
+    Other,
+}
+
+/// Configuration presence is not proof that a proxy handled the response.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<HttpProtocol>,
+    pub https_proxy_env_present: bool,
+    pub no_proxy_env_present: bool,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiagnosticEvent {
@@ -123,6 +147,8 @@ pub struct DiagnosticEvent {
     pub http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<NetworkFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<HttpContext>,
     pub elapsed_ms: u64,
 }
 
@@ -177,6 +203,16 @@ impl Measurement {
         http_status: Option<u16>,
         network: Option<NetworkFailure>,
     ) {
+        self.finish_response(outcome, http_status, network, None);
+    }
+
+    pub(super) fn finish_response(
+        self,
+        outcome: Outcome,
+        http_status: Option<u16>,
+        network: Option<NetworkFailure>,
+        transport: Option<HttpContext>,
+    ) {
         if let Some(report) = self.trace.0 {
             report(DiagnosticEvent {
                 stage: self.stage,
@@ -185,6 +221,7 @@ impl Measurement {
                 route: self.route,
                 http_status: http_status.filter(|code| (100..=599).contains(code)),
                 network,
+                transport,
                 elapsed_ms: crate::millis(self.started.elapsed()),
             });
         }

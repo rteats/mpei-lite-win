@@ -9,7 +9,8 @@ use DiagnosticStage::{
     StudentRoute, SummaryExtraction,
 };
 pub use diagnostics::{
-    DiagnosticEvent, DiagnosticKind, DiagnosticStage, NetworkFailure, Outcome, Route, Trace,
+    DiagnosticEvent, DiagnosticKind, DiagnosticStage, HttpContext, HttpProtocol, NetworkFailure,
+    Outcome, Route, Trace,
 };
 pub use html::{
     AcademicSnapshot, Activity, ActivityKind, Discipline, ProfileDetail, Summary, SummaryCell,
@@ -668,7 +669,12 @@ impl<T: Transport> Client<T> {
             } else {
                 None
             };
-            observation.finish_http(outcome, status, network);
+            observation.finish_response(
+                outcome,
+                status,
+                network,
+                self.transport.last_http_context(),
+            );
             let response = received?;
             if response.set_cookie.len() > 64 {
                 return Err(Failure::Oversize);

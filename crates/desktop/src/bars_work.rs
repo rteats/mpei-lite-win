@@ -255,9 +255,9 @@ impl<T: Transport> Model<T> {
         password: Zeroizing<String>,
         save: bool,
         cancel: &mut oneshot::Receiver<()>,
-    ) -> Result<Auth, Failure> {
+    ) -> Result<Auth, &'static str> {
         if self.phase == Phase::CleanupRequired {
-            return Err(Failure::InvalidState);
+            return Err(failure_text(Failure::InvalidState));
         }
         self.pending = None;
         // Never expose or retain a previous user's snapshot during account
@@ -268,12 +268,15 @@ impl<T: Transport> Model<T> {
             .is_some_and(|record| record.account != account)
             && !self.logout(vault).await
         {
-            return Err(Failure::InvalidState);
+            return Err(failure_text(Failure::InvalidState));
         }
         let trace = self.trace.clone();
+        let mut denied_before_submission = false;
         let result = observed(cancel, &trace, Credentials, async {
             let client = self.client(LoginForm)?;
-            client.open_login().await?;
+            let form = client.open_login().await;
+            denied_before_submission = matches!(form, Err(Failure::AccessDenied));
+            form?;
             // Session and password retention are deliberately independent.
             client.credentials(&account, &password, true).await
         })
@@ -292,7 +295,13 @@ impl<T: Transport> Model<T> {
                 password: change,
             });
         }
-        result
+        result.map_err(|error| {
+            if denied_before_submission {
+                LOGIN_PAGE_DENIED
+            } else {
+                failure_text(error)
+            }
+        })
     }
 
     async fn publish(&mut self, vault: &Arc<Vault>, verified: Verified) {
@@ -519,7 +528,7 @@ async fn run(
                         Ok(Auth::Complete(verified)) => model.publish(&vault, *verified).await,
                         Err(error) if model.phase != Phase::CleanupRequired => {
                             model.phase = Phase::SignIn;
-                            model.status = failure_text(error);
+                            model.status = error;
                         }
                         Err(_) => {}
                     }
@@ -590,6 +599,8 @@ async fn deliver(model: &mut Model, cancel: &mut oneshot::Receiver<()>) {
         Err(error) => failure_text(error),
     };
 }
+
+const LOGIN_PAGE_DENIED: &str = "БАРС отклонил загрузку страницы входа. Логин и пароль не отправлены. Используйте официальный сайт в браузере.";
 
 fn failure_text(error: Failure) -> &'static str {
     match error {
@@ -894,6 +905,40 @@ mod tests {
         model.refresh(&vault, &mut token).await;
         assert!(model.phase == Phase::RestoreUnavailable);
         assert!(vault.load().record.unwrap().session.is_some());
+    }
+
+    #[tokio::test]
+    async fn denied_login_form_says_the_password_was_never_sent() {
+        use mpei_core::bars::{Request, Response};
+        struct Refused;
+        impl Transport for Refused {
+            async fn send(&mut self, r: Request) -> Result<Response, Failure> {
+                assert!(!r.is_post && r.fields.is_empty() && r.cookies.is_empty());
+                Ok(Response {
+                    status: 403,
+                    body: String::new(),
+                    location: None,
+                    set_cookie: Vec::new(),
+                    retry_after: None,
+                })
+            }
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Vault(scratch.path().join("bars")));
+        let mut model = Model::new(|| Ok(Refused));
+        let (_sender, mut token) = oneshot::channel();
+        let result = model
+            .login(
+                &vault,
+                "fixture".into(),
+                Zeroizing::new("synthetic".into()),
+                true,
+                &mut token,
+            )
+            .await;
+        assert_eq!(result.err(), Some(LOGIN_PAGE_DENIED));
+        assert!(model.pending.is_none());
+        assert!(!vault.0.exists());
     }
 
     #[tokio::test]
