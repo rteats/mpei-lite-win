@@ -8,8 +8,8 @@ use mpei_core::bars::{
 };
 use std::cell::{Cell, OnceCell, RefCell};
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
-use std::rc::Rc;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -47,7 +47,8 @@ impl Drop for Apartment {
 thread_local! {
     static STA: OnceCell<Apartment> = const { OnceCell::new() };
     static LIMITED_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
-    static PROFILE_CLEANUP: RefCell<Option<std::thread::JoinHandle<bool>>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Weak<BarsBrowser>> = const { RefCell::new(Weak::new()) };
+    static PROFILE_CLEANUP: RefCell<Option<std::thread::JoinHandle<Option<PathBuf>>>> = const { RefCell::new(None) };
 }
 
 fn ensure_sta() -> bool {
@@ -92,7 +93,7 @@ impl BarsBrowser {
         if LIMITED_UNTIL.with(|until| until.get().is_some_and(|until| until > Instant::now())) {
             return Err(LIMITED);
         }
-        if !profile_is_clean() {
+        if ACTIVE.with(|active| active.borrow().upgrade().is_some()) || !profile_is_clean() {
             return Err("WebView2 завершает очистку изолированного профиля. Повторите позже.");
         }
         if !ensure_sta() {
@@ -139,15 +140,16 @@ impl BarsBrowser {
             fixture: cfg!(feature = "bars-transport-diagnostics")
                 && std::env::var_os("MPEI_WEBVIEW_SYNTHETIC").as_deref() == Some("1".as_ref()),
         });
-        let weak = Rc::downgrade(&view);
+        ACTIVE.with(|slot| slot.replace(Rc::downgrade(&view)));
+        let pending = view.clone();
         let done =
             CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
-                if let Some(view) = weak.upgrade()
+                if !pending.terminal.get()
                     && hr
-                        .and_then(|_| view.create_controller(env.ok_or_else(Error::empty)?))
+                        .and_then(|_| pending.create_controller(env.ok_or_else(Error::empty)?))
                         .is_err()
                 {
-                    view.halt(INIT_FAILED);
+                    pending.halt(INIT_FAILED);
                 }
                 Ok(())
             }));
@@ -183,18 +185,19 @@ impl BarsBrowser {
             let env10 = env.cast::<ICoreWebView2Environment10>()?;
             let options = env10.CreateCoreWebView2ControllerOptions()?;
             options.SetIsInPrivateModeEnabled(true)?;
-            let weak = Rc::downgrade(self);
+            // Keep the disposable directory alive until the asynchronous
+            // callback. Closing the pane marks it terminal; a controller
+            // delivered after cancellation is never attached or navigated.
+            let pending = self.clone();
             let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                 move |hr, controller| {
-                    if let Some(view) = weak.upgrade() {
-                        if hr
-                            .and_then(|_| view.attach(controller.ok_or_else(Error::empty)?, &env))
-                            .is_err()
-                        {
-                            view.halt(INIT_FAILED);
-                        }
-                    } else if let Some(controller) = controller {
-                        let _ = controller.Close();
+                    if pending.terminal.get() {
+                        pending.controller.replace(controller);
+                    } else if hr
+                        .and_then(|_| pending.attach(controller.ok_or_else(Error::empty)?, &env))
+                        .is_err()
+                    {
+                        pending.halt(INIT_FAILED);
                     }
                     Ok(())
                 },
@@ -214,6 +217,14 @@ impl BarsBrowser {
             }
             self.controller.replace(Some(ctrl.clone()));
             let wv = ctrl.CoreWebView2()?;
+            let mut in_private = false.into();
+            wv.cast::<ICoreWebView2_13>()?
+                .Profile()?
+                .IsInPrivateModeEnabled(&mut in_private)?;
+            if !in_private.as_bool() {
+                self.halt(ISOLATION_FAILED);
+                return Ok(());
+            }
             let settings = wv.Settings()?;
             settings.SetIsWebMessageEnabled(false)?;
             settings.SetAreHostObjectsAllowed(false)?;
@@ -558,6 +569,11 @@ impl BarsBrowser {
         }
     }
 
+    pub(super) fn cancel(&self) {
+        self.terminal.set(true);
+        self.deadline.set(None);
+    }
+
     pub(super) fn take_snapshot(&self) -> Option<Box<AcademicSnapshot>> {
         self.result.borrow_mut().take()
     }
@@ -649,7 +665,8 @@ impl Drop for BarsBrowser {
                         );
                         let _ = windows_sys::Win32::Foundation::CloseHandle(handle as _);
                     }
-                    profile.close().is_ok()
+                    let directory = profile.path().to_path_buf();
+                    profile.close().err().map(|_| directory)
                 });
                 PROFILE_CLEANUP.with(|slot| {
                     slot.replace(Some(cleanup));
@@ -665,7 +682,17 @@ fn profile_is_clean() -> bool {
         if job.as_ref().is_some_and(|job| !job.is_finished()) {
             return false;
         }
-        job.take().is_none_or(|job| job.join().unwrap_or(false))
+        if let Some(directory) = job.take().and_then(|job| job.join().ok().flatten()) {
+            job.replace(std::thread::spawn(move || {
+                match std::fs::remove_dir_all(&directory) {
+                    Ok(()) => None,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => Some(directory),
+                }
+            }));
+            return false;
+        }
+        true
     })
 }
 

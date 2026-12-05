@@ -359,7 +359,9 @@ impl BarsPanel {
     }
 
     fn close_browser(&self) {
-        if self.browser.borrow_mut().take().is_some() {
+        let browser = self.browser.borrow_mut().take();
+        if let Some(browser) = browser {
+            browser.cancel();
             unsafe { KillTimer(self.window, BARS_BROWSER_TIMER) };
             self.set(STATUS, "WebView2 закрыт. Для нового сеанса войдите снова.");
             self.position();
