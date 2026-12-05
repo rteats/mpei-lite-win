@@ -184,6 +184,7 @@ impl BarsPanel {
         let row = scale.px(29);
         let label = scale.px(22);
         let status_h = scale.px(46);
+        let freshness_h = scale.px(42);
         let button = scale.px(132);
         let place = |id, left, top, w: i32, h: i32| unsafe {
             MoveWindow(self.hwnd(id), x + left, y + top, w.max(0), h.max(0), 1);
@@ -203,8 +204,8 @@ impl BarsPanel {
             place(IMPORT_BROWSER, scale.px(168), top, scale.px(168), row);
             place(LOGOUT, scale.px(344), top, button, row);
             let records_top = top + row + gap;
-            place(FRESHNESS, 0, records_top, width, label);
-            let records_top = records_top + label + gap;
+            place(FRESHNESS, 0, records_top, width, freshness_h);
+            let records_top = records_top + freshness_h + gap;
             self.dashboard.layout(
                 &scale,
                 x,
@@ -251,9 +252,15 @@ impl BarsPanel {
         }
         next += row + gap;
         let acknowledge = scale.px(188);
-        place(FRESHNESS, 0, next, (width - acknowledge - gap).max(0), row);
+        place(
+            FRESHNESS,
+            0,
+            next,
+            (width - acknowledge - gap).max(0),
+            freshness_h,
+        );
         place(ACKNOWLEDGE, width - acknowledge, next, acknowledge, row);
-        next += row + gap;
+        next += freshness_h + gap;
         self.dashboard
             .layout(&scale, x, y + next, width, (height - next).max(0));
     }
@@ -629,7 +636,13 @@ impl BarsPanel {
             };
             self.set(
                 FRESHNESS,
-                &format!("{fresh}: {}", snapshot.fetched_moscow()),
+                &format!(
+                    "{fresh}: {}\r\n{} · {} · {}",
+                    snapshot.fetched_moscow(),
+                    snapshot.semester,
+                    snapshot.name,
+                    snapshot.group
+                ),
             );
             self.dashboard.update(&snapshot, &view.grade_changes);
             self.grade_changes.replace(view.grade_changes);
