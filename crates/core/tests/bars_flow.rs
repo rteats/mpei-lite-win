@@ -615,6 +615,20 @@ async fn diagnostics_export_sanitized_http_outcomes_and_parser_failures() {
     for event in events.lock().unwrap().drain(..) {
         storage.record_bars(event).unwrap();
     }
+    // A forged nested field or a string in a typed category must not
+    // survive export even if such a line is found in the on-disk input.
+    use std::io::Write;
+    let mut existing = std::fs::OpenOptions::new()
+        .append(true)
+        .open(scratch.path().join("diagnostics/runtime.jsonl"))
+        .unwrap();
+    for line in [
+        r#"{"unix_ms":1,"elapsed_ms":1,"stage":"bars","bars":{"stage":"login_form","kind":"http","outcome":"ok","elapsed_ms":1,"raw":"SECRET-forged-header"}}"#,
+        r#"{"unix_ms":2,"elapsed_ms":1,"stage":"bars","bars":{"stage":"login_form","kind":"http","outcome":"ok","elapsed_ms":1,"route":"SECRET-query-string"}}"#,
+    ] {
+        writeln!(existing, "{line}").unwrap();
+    }
+    drop(existing);
     let path = storage.export_diagnostics("fixture", "fixture").unwrap();
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
     let mut text = String::new();

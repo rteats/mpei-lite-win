@@ -351,11 +351,12 @@ impl<T: Transport> Client<T> {
                     Some(&student),
                 )
                 .await?;
+            let observation =
+                self.trace
+                    .measure(MainExtraction, Verification, Some(route(&main.url)));
             let validation = self.require_study(&main, MAIN, &student);
             if validation.is_err() {
-                self.trace
-                    .measure(MainExtraction, Verification, Some(route(&main.url)))
-                    .result(&validation, Outcome::Verified);
+                observation.result(&validation, Outcome::Verified);
             }
             validation?;
             let result = self.extract(main, student).await;

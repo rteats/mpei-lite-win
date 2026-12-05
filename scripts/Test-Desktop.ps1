@@ -508,7 +508,7 @@ function Test-NativeBars {
         try {
             $entry = $bundle.GetEntry('runtime.jsonl')
             Assert ($null -ne $entry) 'Exported archive is missing the runtime journal'
-            $stream = New-Object IO.StreamReader($entry.Open())
+            $stream = [IO.StreamReader]::new($entry.Open())
             try { $journal = $stream.ReadToEnd() } finally { $stream.Dispose() }
             $events = @($journal -split "
 " | Where-Object { $_.Trim().Length -gt 0 } | ForEach-Object { ConvertFrom-Json $_ })

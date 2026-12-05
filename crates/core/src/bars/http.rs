@@ -165,6 +165,7 @@ impl Https {
         use std::error::Error as _;
         self.network = Some(classify(
             error.is_timeout(),
+            error.is_dns(),
             error.is_connect(),
             error.source(),
         ));
@@ -174,11 +175,15 @@ impl Https {
 
 fn classify(
     timeout: bool,
+    dns: bool,
     connecting: bool,
     mut source: Option<&(dyn std::error::Error + 'static)>,
 ) -> NetworkFailure {
     if timeout {
         return NetworkFailure::Timeout;
+    }
+    if dns {
+        return NetworkFailure::Dns;
     }
     while let Some(cause) = source {
         if cause.is::<native_tls::Error>() {
@@ -192,11 +197,6 @@ fn classify(
                 return NetworkFailure::Dns;
             }
         }
-        // hyper-util's pinned GAI connector wraps resolver errors with this
-        // fixed label. The source text is only compared, never recorded.
-        if connecting && cause.to_string() == "dns error" {
-            return NetworkFailure::Dns;
-        }
         source = cause.source();
     }
     if connecting {
@@ -209,38 +209,28 @@ fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fmt, io};
-
-    #[derive(Debug)]
-    struct ResolverError;
-    impl fmt::Display for ResolverError {
-        fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-            out.write_str("dns error")
-        }
-    }
-    impl std::error::Error for ResolverError {}
+    use std::io;
 
     #[test]
     fn network_categories_use_fixed_metadata_not_raw_error_text() {
         let connection = io::Error::other("sensitive connection fixture");
+        assert_eq!(classify(false, true, true, None), NetworkFailure::Dns);
         assert_eq!(
-            classify(false, true, Some(&ResolverError)),
+            classify(
+                false,
+                false,
+                true,
+                Some(&io::Error::from_raw_os_error(11001))
+            ),
             NetworkFailure::Dns
         );
+        assert_eq!(classify(true, true, true, None), NetworkFailure::Timeout);
         assert_eq!(
-            classify(false, true, Some(&io::Error::from_raw_os_error(11001))),
-            NetworkFailure::Dns
-        );
-        assert_eq!(
-            classify(true, true, Some(&ResolverError)),
-            NetworkFailure::Timeout
-        );
-        assert_eq!(
-            classify(false, true, Some(&connection)),
+            classify(false, false, true, Some(&connection)),
             NetworkFailure::Connection
         );
         assert_eq!(
-            classify(false, false, Some(&connection)),
+            classify(false, false, false, Some(&connection)),
             NetworkFailure::Other
         );
 
@@ -251,6 +241,9 @@ mod tests {
             Err(native_tls::HandshakeError::Failure(failure)) => failure,
             _ => panic!("expected an in-memory TLS handshake failure"),
         };
-        assert_eq!(classify(false, true, Some(&tls)), NetworkFailure::Tls);
+        assert_eq!(
+            classify(false, false, true, Some(&tls)),
+            NetworkFailure::Tls
+        );
     }
 }
