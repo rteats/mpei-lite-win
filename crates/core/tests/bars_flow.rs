@@ -431,3 +431,121 @@ async fn group_only_role_menu_never_visits_a_group() {
         Some(Failure::StudentUnavailable)
     );
 }
+
+#[tokio::test]
+async fn incomplete_or_unverified_reports_do_not_replace_the_last_complete_snapshot() {
+    let absent = REPORT.replace("<div id=\"div-Summary\"><div class=\"filter-option-inner-inner\">Учебный семестр</div></div>", "");
+    let duplicated = REPORT.replace(
+        "Учебный семестр",
+        "Учебный семестр</div><div class=\"filter-option-inner-inner\">Другой семестр",
+    );
+    let headers_only = r#"<div id="div-Summary"><div class="filter-option-inner-inner">Учебный семестр</div></div>
+      <table id="tableMarkSummary"><thead><tr><th>Отчёт</th></tr><tr><th>Дисциплина</th><th>Балл</th></tr></thead></table>
+      <table id="tableSkipSummary"><tr><th>Дисциплина</th><th>Пропуски</th></tr><tr><td>Алгебра</td><td>0</td></tr></table>"#;
+    let loading = REPORT.replace(
+        "<td>Алгебра</td><td>0</td>",
+        "<td colspan='2'>Загрузка…</td>",
+    );
+    let wrong = REPORT.replace("Учебный семестр", "Другой семестр");
+    let repeated_header = REPORT.replace(
+        "<td>Алгебра</td><td>0</td>",
+        "<td>Дисциплина</td><td>Пропуски</td>",
+    );
+    let mut bars = flow([
+        (ROOT, ok(LOGIN)),
+        (ROOT, session(redirect(MAIN), "synthetic-session")),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok(REPORT)),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok(headers_only)),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok(absent)),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok(loading)),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok(duplicated)),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok(wrong)),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok(repeated_header)),
+        (MAIN, ok(MARKS.replace("Учебный семестр", ""))),
+        (SUMMARY, ok(REPORT)),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok(REPORT)),
+    ]);
+    bars.open_login().await.unwrap();
+    let Auth::Complete(previous) = bars
+        .credentials("fixture", "synthetic", true)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    for _ in 0..7 {
+        assert_eq!(bars.refresh().await.err(), Some(Failure::MalformedRecords));
+        assert!(bars.has_session());
+        assert!(previous.academics.valid());
+    }
+    assert!(bars.refresh().await.is_ok());
+}
+
+#[tokio::test]
+async fn confirmed_empty_periods_and_ungraded_disciplines_are_valid() {
+    let empty_marks = r#"<select id="ddl_StudyFilterSemester"><option selected>Учебный семестр</option></select>
+        <div id="div-Student_SemesterSheet__Mark"><p>Нет данных</p></div>"#;
+    let empty_report = r#"<div id="div-Summary"><div class="filter-option-inner-inner">Учебный семестр</div></div>
+        <table id="tableMarkSummary"><thead><tr><th>Предмет</th><th>Балл</th></tr></thead>
+          <tbody><tr><td colspan="2">Нет данных</td></tr></tbody></table>
+        <table id="tableSkipSummary"><tr><th>Предмет</th><th>Пропуски</th></tr>
+          <tr><td colspan="2">Нет данных</td></tr></table>"#;
+    let no_marks = REPORT
+        .replace("<span class=\"badge\">5</span>", "")
+        .replace("<td>0</td>", "<td></td>");
+    let mut bars = flow([
+        (ROOT, ok(LOGIN)),
+        (ROOT, session(redirect(MAIN), "synthetic-session")),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok(no_marks)),
+        (MAIN, ok(empty_marks)),
+        (SUMMARY, ok(empty_report)),
+    ]);
+    bars.open_login().await.unwrap();
+    let Auth::Complete(ungraded) = bars
+        .credentials("fixture", "synthetic", true)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(ungraded.academics.valid());
+    let empty = bars.refresh().await.unwrap();
+    assert!(empty.academics.valid());
+    assert!(empty.academics.disciplines.is_empty());
+}
+
+#[tokio::test]
+async fn unusable_local_session_is_not_confirmed_remote_expiry() {
+    let mut bars = flow([
+        (ROOT, ok(LOGIN)),
+        (ROOT, session(redirect(MAIN), "synthetic-session")),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok(REPORT)),
+    ]);
+    bars.open_login().await.unwrap();
+    let Auth::Complete(old) = bars
+        .credentials("fixture", "synthetic", true)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let mut stale = serde_json::to_value(&old.session).unwrap();
+    stale["saved_at"] = 0.into();
+    let mut fresh = flow([]);
+    assert_eq!(
+        fresh.restore(serde_json::from_value(stale).unwrap()).err(),
+        Some(Failure::InvalidState)
+    );
+    assert!(!fresh.has_session());
+    assert_eq!(fresh.refresh().await.err(), Some(Failure::InvalidState));
+}

@@ -366,6 +366,88 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn failed_cleanup_quarantines_previous_account_across_restarts() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ_WRITE: u32 = 3; // No FILE_SHARE_DELETE.
+        for locked in ["active.bin", "password.bin"] {
+            let scratch = tempfile::tempdir().unwrap();
+            let vault = Vault(scratch.path().join("bars"));
+            let previous = record("fixture-a", "synthetic-student-a");
+            let password = SavedPassword {
+                account: previous.account.clone(),
+                password: "synthetic".into(),
+            };
+            vault
+                .write(&previous, &PasswordChange::Save(password))
+                .unwrap();
+            let file = if locked == "active.bin" {
+                vault.0.join(locked)
+            } else {
+                vault.scope().unwrap().unwrap().join(locked)
+            };
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(SHARE_READ_WRITE)
+                .open(file)
+                .unwrap();
+            assert!(vault.clear().is_err(), "{locked}");
+            let restarted = Vault(vault.0.clone());
+            assert!(
+                restarted.load().damaged,
+                "no unresolved deletion reported for {locked}"
+            );
+            assert!(
+                restarted.load().record.is_none() && restarted.load().password.is_none(),
+                "{locked}"
+            );
+            for _ in 0..2 {
+                assert!(
+                    restarted
+                        .write(
+                            &record("fixture-b", "synthetic-student-b"),
+                            &PasswordChange::Forget
+                        )
+                        .is_err()
+                );
+            }
+            drop(lock);
+            restarted.clear().unwrap();
+            assert!(restarted.load().record.is_none() && !restarted.load().damaged);
+            restarted
+                .write(
+                    &record("fixture-b", "synthetic-student-b"),
+                    &PasswordChange::Forget,
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_opt_out_can_never_reload_the_saved_password() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let vault = Vault(scratch.path().join("bars"));
+        let previous = record("fixture-a", "synthetic-student-a");
+        let password = SavedPassword {
+            account: previous.account.clone(),
+            password: "synthetic".into(),
+        };
+        vault
+            .write(&previous, &PasswordChange::Save(password))
+            .unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(vault.scope().unwrap().unwrap().join("password.bin"))
+            .unwrap();
+        assert!(vault.write(&previous, &PasswordChange::Forget).is_err());
+        let restarted = Vault(vault.0.clone());
+        assert!(restarted.load().damaged && restarted.load().password.is_none());
+        drop(lock);
+        restarted.clear().unwrap();
+    }
+
+    #[test]
     fn protected_vault_isolates_accounts_and_cleans_up_on_logout() {
         let scratch = tempfile::tempdir().unwrap();
         let vault = Vault(scratch.path().join("bars"));
