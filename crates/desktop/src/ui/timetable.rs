@@ -927,9 +927,12 @@ mod tests {
                     let rect = grid.cell_rect(row, column).unwrap();
                     let mut client = RECT::default();
                     GetClientRect(grid.window, &mut client);
-                    // The paint code leaves the trailing gridline pixel outside the cell.
+                    // At the scroll limit Win32 can clip the outer border pixels.
+                    // The entire inset focus frame, not the native outer row edge,
+                    // must be visible.
+                    let inset = (scale.px(5) / 2).max(1);
                     assert!(
-                        rect.left >= 0 && rect.right - 1 <= client.right,
+                        rect.left + inset >= 0 && rect.right - 1 - inset <= client.right,
                         "{dpi} DPI: {expected} [{},{}] outside horizontal viewport [0,{}]; column {:?}, scroll {:?}",
                         rect.left,
                         rect.right,
@@ -939,7 +942,7 @@ mod tests {
                         grid.scroll_position(),
                     );
                     assert!(
-                        rect.top >= 0 && rect.bottom - 1 <= client.bottom,
+                        rect.top + inset >= 0 && rect.bottom - 1 - inset <= client.bottom,
                         "{dpi} DPI: {expected} [{},{}] outside vertical viewport [0,{}]; scroll {:?}",
                         rect.top,
                         rect.bottom,
