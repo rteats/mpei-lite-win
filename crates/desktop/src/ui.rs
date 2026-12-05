@@ -81,8 +81,6 @@ struct Ui {
     status: HWND,
     schedule: SchedulePanel,
     bars: OnceCell<BarsPanel>,
-    bars_closed: Cell<bool>,
-    schedule_closed: Cell<bool>,
     font: Cell<HFONT>,
     prefs: Cell<Option<Preferences>>,
     worker: Worker,
@@ -284,8 +282,6 @@ impl Ui {
                 status,
                 schedule,
                 bars: OnceCell::new(),
-                bars_closed: Cell::new(true),
-                schedule_closed: Cell::new(true),
                 font: Cell::new(null_mut()),
                 prefs: Cell::new(None),
                 worker,
@@ -350,10 +346,14 @@ impl Ui {
         unsafe {
             for event in self.worker.events.try_iter() {
                 match event {
-                    Event::Bars(BarsEvent::Flushed) => {
-                        self.bars_closed.set(true);
-                        self.maybe_finish_close();
+                    Event::Bars(BarsEvent::Flushed { cleanup_required }) if self.closing.get() => {
+                        if cleanup_required {
+                            self.report_bars_close_blocked();
+                        } else {
+                            self.close_schedule();
+                        }
                     }
+                    Event::Bars(BarsEvent::Flushed { .. }) => {}
                     Event::Bars(BarsEvent::View {
                         generation,
                         pending,
@@ -367,9 +367,8 @@ impl Ui {
                         if self.closing.get() =>
                     {
                         if self.schedule.confirm_close(preferences_saved) {
-                            self.schedule_closed.set(true);
-                            self.maybe_finish_close();
-                            continue;
+                            self.finish_close();
+                            break;
                         }
                         self.closing.set(false);
                         self.select(0);
@@ -589,21 +588,46 @@ impl Ui {
     unsafe fn close(&self) {
         unsafe {
             if !self.closing.replace(true) {
-                self.schedule_closed.set(!self.schedule.close());
-                self.bars_closed
-                    .set(self.bars.get().is_none_or(|panel| !panel.flush()));
-                self.maybe_finish_close();
+                if let Some(panel) = self.bars.get() {
+                    if !panel.flush() {
+                        self.report_bars_close_blocked();
+                    }
+                } else {
+                    // After restart, check the durable cleanup intent without
+                    // constructing any BARS controls or HTTPS client.
+                    let window = self.window as usize;
+                    self.worker.check_bars_close(move || {
+                        PostMessageW(window as HWND, WORK_COMPLETE, 0, 0);
+                    });
+                }
             }
         }
     }
 
-    unsafe fn maybe_finish_close(&self) {
-        if self.closing.get() && self.schedule_closed.get() && self.bars_closed.get() {
+    unsafe fn close_schedule(&self) {
+        if !self.schedule.close() {
             unsafe {
                 self.finish_close();
             }
-            // Prevent a late flush from submitting the settings write twice.
-            self.schedule_closed.set(false);
+        }
+    }
+
+    unsafe fn report_bars_close_blocked(&self) {
+        unsafe {
+            // Do not drain/disable Schedule until BARS has accepted close.
+            self.select(1);
+            if IsIconic(self.window) != 0 {
+                ShowWindow(self.window, SW_RESTORE);
+            }
+            MessageBoxW(
+                self.window,
+                w!(
+                    "Не удалось подтвердить завершение работы с данными БАРС. Если удаление не завершилось, повторите его на вкладке БАРС, затем закройте приложение."
+                ),
+                TITLE,
+                MB_OK | MB_ICONWARNING,
+            );
+            self.closing.set(false);
         }
     }
 

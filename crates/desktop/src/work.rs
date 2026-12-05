@@ -96,6 +96,22 @@ impl Worker {
         ))
     }
 
+    pub fn check_bars_close(&self, notify: impl FnOnce() + Send + 'static) {
+        let vault = crate::bars_private::Vault(self.schedule_root.with_file_name("bars"));
+        self.dispatch(
+            Event::Bars(BarsEvent::Flushed {
+                cleanup_required: true,
+            }),
+            Duration::ZERO,
+            move || {
+                Event::Bars(BarsEvent::Flushed {
+                    cleanup_required: vault.cleanup_pending(),
+                })
+            },
+            notify,
+        );
+    }
+
     pub fn submit(&self, command: Command, notify: impl FnOnce() + Send + 'static) {
         let storage = self.storage.clone();
         let diagnostics = self.diagnostics.clone();

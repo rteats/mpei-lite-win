@@ -166,7 +166,7 @@ impl BarsPanel {
         let top = status_h;
         let mut next;
         match self.phase.get() {
-            Phase::SignIn | Phase::Expired => {
+            Phase::SignIn | Phase::Expired | Phase::RestoreUnavailable => {
                 let half = (width - gap) / 2;
                 place(USER_LABEL, 0, top, half, label);
                 place(USER, 0, top + label, half, row);
@@ -185,11 +185,15 @@ impl BarsPanel {
                 place(SEND, scale.px(293), top + label, button, row);
                 next = top + label + row + gap;
             }
-            Phase::Ready | Phase::Offline => next = top,
+            Phase::Ready | Phase::Offline | Phase::CleanupRequired => next = top,
         }
         place(REFRESH, 0, next, button, row);
         place(CANCEL, button + gap, next, button, row);
-        place(LOGOUT, 2 * (button + gap), next, button, row);
+        if self.phase.get() == Phase::CleanupRequired {
+            place(LOGOUT, 0, next, scale.px(180), row);
+        } else {
+            place(LOGOUT, 2 * (button + gap), next, button, row);
+        }
         next += row + gap;
         place(FRESHNESS, 0, next, width, label);
         next += label + gap;
@@ -199,18 +203,34 @@ impl BarsPanel {
     fn sync_controls(&self) {
         let pending = self.pending.get();
         let phase = self.phase.get();
-        let signin = matches!(phase, Phase::SignIn | Phase::Expired);
+        let signin = matches!(
+            phase,
+            Phase::SignIn | Phase::Expired | Phase::RestoreUnavailable
+        );
         let code = phase == Phase::Code;
+        let cleanup = phase == Phase::CleanupRequired;
+        self.set(
+            LOGOUT,
+            if cleanup {
+                "Повторить удаление"
+            } else {
+                "Выйти"
+            },
+        );
         for id in STATUS..=RECORDS {
             let show = self.visible.get()
                 && match id {
                     USER_LABEL | USER | PASSWORD_LABEL | PASSWORD | SAVE | LOGIN => signin,
                     SAVED => signin && self.saved_login.get(),
                     CODE_LABEL | CODE | CONFIRM | SEND => code,
-                    REFRESH => matches!(phase, Phase::Ready | Phase::Offline),
-                    CANCEL => pending || code,
+                    REFRESH => matches!(
+                        phase,
+                        Phase::Ready | Phase::Offline | Phase::RestoreUnavailable
+                    ),
+                    CANCEL => !cleanup && (pending || code),
                     LOGOUT => {
-                        self.has_records.get()
+                        cleanup
+                            || self.has_records.get()
                             || self.storage_warning.get()
                             || matches!(phase, Phase::Offline | Phase::Ready | Phase::Expired)
                     }
@@ -283,7 +303,7 @@ impl BarsPanel {
     pub(super) fn enter(&self) -> bool {
         let focus = unsafe { GetFocus() };
         match self.phase.get() {
-            Phase::SignIn | Phase::Expired
+            Phase::SignIn | Phase::Expired | Phase::RestoreUnavailable
                 if focus == self.hwnd(USER) || focus == self.hwnd(PASSWORD) =>
             {
                 self.command(LOGIN, 0)
@@ -307,8 +327,16 @@ impl BarsPanel {
             return true;
         }
         let phase = self.phase.get();
+        if phase == Phase::CleanupRequired && id != LOGOUT {
+            return true;
+        }
         let action = match id {
-            LOGIN if matches!(phase, Phase::SignIn | Phase::Expired) => {
+            LOGIN
+                if matches!(
+                    phase,
+                    Phase::SignIn | Phase::Expired | Phase::RestoreUnavailable
+                ) =>
+            {
                 let account = self.input(USER, 256).trim().to_owned();
                 let password = self.input(PASSWORD, 512);
                 if account.is_empty() || password.is_empty() {
@@ -328,7 +356,13 @@ impl BarsPanel {
                     save,
                 }
             }
-            SAVED if self.saved_login.get() && matches!(phase, Phase::SignIn | Phase::Expired) => {
+            SAVED
+                if self.saved_login.get()
+                    && matches!(
+                        phase,
+                        Phase::SignIn | Phase::Expired | Phase::RestoreUnavailable
+                    ) =>
+            {
                 Action::SavedLogin
             }
             CONFIRM if phase == Phase::Code => {
@@ -341,7 +375,14 @@ impl BarsPanel {
                 Action::Confirm(code)
             }
             SEND if phase == Phase::Code => Action::SendCode,
-            REFRESH if matches!(phase, Phase::Ready | Phase::Offline) => Action::Refresh,
+            REFRESH
+                if matches!(
+                    phase,
+                    Phase::Ready | Phase::Offline | Phase::RestoreUnavailable
+                ) =>
+            {
+                Action::Refresh
+            }
             CANCEL => {
                 self.set(PASSWORD, "");
                 self.set(CODE, "");
@@ -373,7 +414,7 @@ impl BarsPanel {
         }
         self.saved_login.set(view.can_use_password);
         self.storage_warning.set(view.storage_warning);
-        if view.storage_warning {
+        if view.storage_warning && view.phase != Phase::CleanupRequired {
             self.set(
                 STATUS,
                 &format!("{} Ошибка защищённого хранилища.", view.status),

@@ -507,6 +507,39 @@ function Test-NativeBars {
     }
 }
 
+function Test-BarsCleanupRecovery {
+    # Simulate a previous run that left durable cleanup intent beside a
+    # vault file Windows still has open without delete sharing.
+    $vault = Join-Path $data 'bars'
+    $marker = Join-Path $data 'bars.cleanup-pending'
+    [void](New-Item -ItemType Directory -Force -Path $vault)
+    [void](New-Item -ItemType File -Force -Path $marker)
+    $pointer = Join-Path $vault 'active.bin'
+    Set-Content -LiteralPath $pointer -Value 'synthetic locked pointer'
+    $lock = [IO.File]::Open($pointer, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        Start-Desktop
+        Assert ([DesktopSmoke]::GetDlgItem($window, 326) -eq [IntPtr]::Zero) 'Delayed BARS cleanup changed Schedule startup'
+        Assert ([DesktopSmoke]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) 'Could not request application exit'
+        $warning = Find-DesktopDialog 1
+        Assert (!$app.HasExited) 'Exit silently accepted unresolved protected deletion'
+        Close-ScheduleDialog $warning 1
+        $retry = [DesktopSmoke]::GetDlgItem($window, 334)
+        $login = [DesktopSmoke]::GetDlgItem($window, 326)
+        [void](Wait-Until { [DesktopSmoke]::IsWindowVisible($retry) -and ![DesktopSmoke]::IsWindowVisible($login) } 'Restart did not offer deletion retry without exposing login')
+        [void][DesktopSmoke]::Send($retry, 0x00F5)
+        [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($retry) } 'Failed retry did not release its action')
+        Assert ((Test-Path -LiteralPath $marker) -and ![DesktopSmoke]::IsWindowVisible($login)) 'A locked retry published the old account'
+    } finally {
+        $lock.Dispose()
+    }
+    [void][DesktopSmoke]::Send($retry, 0x00F5)
+    [void](Wait-Until {
+        !(Test-Path -LiteralPath $marker) -and !(Test-Path -LiteralPath $vault) -and [DesktopSmoke]::IsWindowVisible($login)
+    } 'Successful retry did not clear the vault and restore the sign-in form')
+    Stop-Desktop
+}
+
 function Test-NativeSchedule {
     $root = Join-Path $data 'schedule'
     $northDescription = 'North building, laboratory for electrical machines and industrial power systems. Use the entrance near the central stairs and follow the signs to the second floor.'
@@ -859,6 +892,7 @@ try {
     [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($probe) } 'Failed simulation did not re-enable its action')
     Stop-Desktop
     Test-NativeBars
+    Test-BarsCleanupRecovery
     Test-NativeSchedule
     'Windows desktop smoke passed.'
 } finally {

@@ -46,6 +46,7 @@ pub(crate) struct Restored {
     pub record: Option<Record>,
     pub password: Option<SavedPassword>,
     pub damaged: bool,
+    pub cleanup_required: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,9 +56,71 @@ struct Envelope<T> {
     value: T,
 }
 
+#[derive(Debug)]
+pub(crate) enum SaveFailure {
+    Storage,
+    CleanupRequired,
+}
+
+impl From<io::Error> for SaveFailure {
+    fn from(_: io::Error) -> Self {
+        Self::Storage
+    }
+}
+
 pub(crate) struct Vault(pub PathBuf);
 
 impl Vault {
+    fn cleanup_marker(&self) -> PathBuf {
+        // Outside the vault so recursive deletion can never remove the intent
+        // before removing every protected account file.
+        self.0.with_extension("cleanup-pending")
+    }
+
+    fn has_cleanup_marker(&self) -> bool {
+        !matches!(fs::symlink_metadata(self.cleanup_marker()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound)
+    }
+
+    pub fn cleanup_pending(&self) -> bool {
+        self.has_cleanup_marker()
+            || (matches!(fs::symlink_metadata(self.0.join("active.bin")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound)
+                && self.unpublished_files())
+    }
+
+    fn begin_cleanup(&self) -> io::Result<()> {
+        let marker = self.cleanup_marker();
+        fs::create_dir_all(marker.parent().ok_or_else(invalid)?)?;
+        // The marker contains no identity or private data. Flush its existence
+        // before touching the pointer, records or password.
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(marker)?
+            .sync_all()
+    }
+
+    fn finish_cleanup(&self) -> io::Result<()> {
+        remove_file(&self.cleanup_marker())
+    }
+
+    fn unpublished_files(&self) -> bool {
+        match fs::read_dir(&self.0) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(err) => err.kind() != io::ErrorKind::NotFound,
+        }
+    }
+
+    fn cleanup_state() -> Restored {
+        Restored {
+            damaged: true,
+            cleanup_required: true,
+            ..Restored::default()
+        }
+    }
+
     fn scope(&self) -> io::Result<Option<PathBuf>> {
         open::<String>(&self.0.join("active.bin"), "active", SMALL_LIMIT)?
             .map(|name| {
@@ -71,8 +134,12 @@ impl Vault {
     }
 
     pub fn load(&self) -> Restored {
+        if self.cleanup_pending() {
+            return Self::cleanup_state();
+        }
         let path = match self.scope() {
             Ok(Some(p)) => p,
+            Ok(None) if self.unpublished_files() => return Self::cleanup_state(),
             Ok(None) => return Restored::default(),
             Err(_) => {
                 return Restored {
@@ -116,10 +183,16 @@ impl Vault {
             record: Some(record),
             password,
             damaged,
+            cleanup_required: false,
         }
     }
 
-    pub fn write(&self, record: &Record, password: &PasswordChange) -> io::Result<()> {
+    pub fn write(&self, record: &Record, password: &PasswordChange) -> Result<(), SaveFailure> {
+        if self.has_cleanup_marker()
+            || (matches!(self.scope(), Ok(None)) && self.unpublished_files())
+        {
+            return Err(SaveFailure::CleanupRequired);
+        }
         if record.account.is_empty()
             || record.account.len() > 512
             || !record.snapshot.valid()
@@ -128,7 +201,7 @@ impl Vault {
                 .as_ref()
                 .is_some_and(|s| !s.matches(&record.snapshot))
         {
-            return Err(invalid());
+            return Err(SaveFailure::Storage);
         }
 
         let old_scope = self.scope().ok().flatten();
@@ -138,44 +211,60 @@ impl Vault {
             .is_some_and(|old| {
                 old.account == record.account && old.snapshot.same_student(&record.snapshot)
             });
-        let (path, new_scope) = if let Some(path) = old_scope.filter(|_| same) {
-            (path, None)
-        } else {
-            // Clear the previous private scope before publishing a different one.
-            self.clear()?;
+        if let Some(path) = old_scope.filter(|_| same) {
+            let password_path = path.join("password.bin");
+            match password {
+                PasswordChange::Forget => {
+                    self.begin_cleanup()
+                        .map_err(|_| SaveFailure::CleanupRequired)?;
+                    remove_file(&password_path).map_err(|_| SaveFailure::CleanupRequired)?;
+                    self.finish_cleanup()
+                        .map_err(|_| SaveFailure::CleanupRequired)?;
+                }
+                PasswordChange::Keep => {}
+                PasswordChange::Save(saved) if saved.account == record.account => {
+                    seal(&password_path, "password", saved, SMALL_LIMIT)?
+                }
+                PasswordChange::Save(_) => return Err(SaveFailure::Storage),
+            }
+            seal(&path.join("records.bin"), "records", record, RECORD_LIMIT)?;
+            return Ok(());
+        }
+
+        // Keep the intent throughout both deletion and first publication.
+        // A crash cannot advertise an old or partially written account.
+        self.begin_cleanup()
+            .map_err(|_| SaveFailure::CleanupRequired)?;
+        self.delete_private_files()
+            .map_err(|_| SaveFailure::CleanupRequired)?;
+        let publish = || -> io::Result<()> {
             fs::create_dir_all(&self.0)?;
             let name = opaque_name()?;
             let path = self.0.join(&name);
             fs::create_dir(&path)?;
-            (path, Some(name))
-        };
-        let result = (|| {
-            let password_path = path.join("password.bin");
-            // Forget before writing the record; a later write failure must not
-            // silently keep an explicitly disabled saved password.
-            match password {
-                PasswordChange::Keep => {}
-                PasswordChange::Forget => remove_file(&password_path)?,
-                PasswordChange::Save(saved) if saved.account == record.account => {
-                    seal(&password_path, "password", saved, SMALL_LIMIT)?
+            if let PasswordChange::Save(saved) = password {
+                if saved.account != record.account {
+                    return Err(invalid());
                 }
-                PasswordChange::Save(_) => return Err(invalid()),
+                seal(&path.join("password.bin"), "password", saved, SMALL_LIMIT)?;
             }
             seal(&path.join("records.bin"), "records", record, RECORD_LIMIT)?;
-            if let Some(scope) = &new_scope {
-                seal(&self.0.join("active.bin"), "active", scope, SMALL_LIMIT)?;
-            }
-            Ok(())
-        })();
-        if result.is_err() && new_scope.is_some() {
-            let _ = fs::remove_dir_all(path);
-        }
-        result
+            seal(&self.0.join("active.bin"), "active", &name, SMALL_LIMIT)
+        };
+        publish().map_err(|_| SaveFailure::CleanupRequired)?;
+        self.finish_cleanup()
+            .map_err(|_| SaveFailure::CleanupRequired)
     }
 
     pub fn clear(&self) -> io::Result<()> {
-        // Unpublish first: even if delete fails, the old records must not
-        // reappear on launch. Tell the user about actual deletion errors.
+        self.begin_cleanup()?;
+        self.delete_private_files()?;
+        self.finish_cleanup()
+    }
+
+    fn delete_private_files(&self) -> io::Result<()> {
+        // Unpublish first. If that or later deletion fails, the external
+        // marker remains and load/write both fail closed until retry.
         remove_file(&self.0.join("active.bin"))?;
         match fs::remove_dir_all(&self.0) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -353,7 +442,7 @@ pub(crate) mod tests {
         };
         let snapshot = serde_json::from_value(serde_json::json!({
             "student": marker, "fetched_at_ms": now, "name": marker, "group": "fixture",
-            "semester": "fixture", "profile": [], "disciplines": [{"name": "fixture", "assessment": "",
+            "semester": "Осенний 2026", "profile": [], "disciplines": [{"name": "fixture", "assessment": "",
                 "instructor": "", "activities": [{"name": "fixture"}]}],
             "summary": {"grades": [[cell("fixture")], [cell("5")]], "attendance": [[cell("fixture")], [cell("0")]], "notes": []}
         }))

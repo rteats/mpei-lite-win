@@ -434,19 +434,22 @@ async fn group_only_role_menu_never_visits_a_group() {
 
 #[tokio::test]
 async fn incomplete_or_unverified_reports_do_not_replace_the_last_complete_snapshot() {
-    let absent = REPORT.replace("<div id=\"div-Summary\"><div class=\"filter-option-inner-inner\">Учебный семестр</div></div>", "");
-    let duplicated = REPORT.replace(
-        "Учебный семестр",
-        "Учебный семестр</div><div class=\"filter-option-inner-inner\">Другой семестр",
+    let absent = REPORT.replace(
+        "<div id=\"div-Summary\"><div class=\"filter-option-inner-inner\">Осенний 2026</div></div>",
+        "",
     );
-    let headers_only = r#"<div id="div-Summary"><div class="filter-option-inner-inner">Учебный семестр</div></div>
+    let duplicated = REPORT.replace(
+        "Осенний 2026",
+        "Осенний 2026</div><div class=\"filter-option-inner-inner\">Весенний 2026",
+    );
+    let headers_only = r#"<div id="div-Summary"><div class="filter-option-inner-inner">Осенний 2026</div></div>
       <table id="tableMarkSummary"><thead><tr><th>Отчёт</th></tr><tr><th>Дисциплина</th><th>Балл</th></tr></thead></table>
       <table id="tableSkipSummary"><tr><th>Дисциплина</th><th>Пропуски</th></tr><tr><td>Алгебра</td><td>0</td></tr></table>"#;
     let loading = REPORT.replace(
         "<td>Алгебра</td><td>0</td>",
         "<td colspan='2'>Загрузка…</td>",
     );
-    let wrong = REPORT.replace("Учебный семестр", "Другой семестр");
+    let wrong = REPORT.replace("Осенний 2026", "Весенний 2026");
     let repeated_header = REPORT.replace(
         "<td>Алгебра</td><td>0</td>",
         "<td>Дисциплина</td><td>Пропуски</td>",
@@ -468,8 +471,8 @@ async fn incomplete_or_unverified_reports_do_not_replace_the_last_complete_snaps
         (SUMMARY, ok(wrong)),
         (MAIN, ok(MARKS)),
         (SUMMARY, ok(repeated_header)),
-        (MAIN, ok(MARKS.replace("Учебный семестр", ""))),
-        (SUMMARY, ok(REPORT)),
+        (MAIN, ok(MARKS.replace("Осенний 2026", ""))),
+        (MAIN, ok(MARKS.replace("Осенний 2026", "1 семестр"))),
         (MAIN, ok(MARKS)),
         (SUMMARY, ok(REPORT)),
     ]);
@@ -481,7 +484,7 @@ async fn incomplete_or_unverified_reports_do_not_replace_the_last_complete_snaps
     else {
         panic!()
     };
-    for _ in 0..7 {
+    for _ in 0..8 {
         assert_eq!(bars.refresh().await.err(), Some(Failure::MalformedRecords));
         assert!(bars.has_session());
         assert!(previous.academics.valid());
@@ -491,9 +494,9 @@ async fn incomplete_or_unverified_reports_do_not_replace_the_last_complete_snaps
 
 #[tokio::test]
 async fn confirmed_empty_periods_and_ungraded_disciplines_are_valid() {
-    let empty_marks = r#"<select id="ddl_StudyFilterSemester"><option selected>Учебный семестр</option></select>
+    let empty_marks = r#"<select id="ddl_StudyFilterSemester"><option selected>Осенний 2026</option></select>
         <div id="div-Student_SemesterSheet__Mark"><p>Нет данных</p></div>"#;
-    let empty_report = r#"<div id="div-Summary"><div class="filter-option-inner-inner">Учебный семестр</div></div>
+    let empty_report = r#"<div id="div-Summary"><div class="filter-option-inner-inner">Осенний 2026</div></div>
         <table id="tableMarkSummary"><thead><tr><th>Предмет</th><th>Балл</th></tr></thead>
           <tbody><tr><td colspan="2">Нет данных</td></tr></tbody></table>
         <table id="tableSkipSummary"><tr><th>Предмет</th><th>Пропуски</th></tr>

@@ -34,3 +34,9 @@ powershell -NoProfile -File scripts/Test-Desktop.ps1 -ScheduleProfile
 ```
 
 Record warm shell and cached Schedule timings, idle memory, and whether BARS creates no controls or vault on Schedule startup. The smoke also times opening an empty BARS tab. Compare runs on the same laptop, with the same resolution, scale and scratch data; hosted Windows measurements are not a substitute.
+
+## Review corrections
+
+- Account cleanup now records a non-private intent beside the vault before touching protected files. Failed deletion of the active pointer, account files, or a saved password keeps the old scope hidden across restart and blocks sign-in and normal exit until **Повторить удаление** succeeds. Schedule-only startup still initializes no BARS controls or client; exit checks the intent without starting HTTPS. If the file system cannot store the intent at all, the app leaves the vault untouched and blocks normal exit in that instance; a forced termination cannot make an unwritable marker durable.
+- A new academic snapshot must have matching, concrete semester labels on Main and Summary, with populated report rows or explicit no-data markers inside the expected sections. Duplicate headings, loading stubs and missing semesters are not evidence of an empty period. Named disciplines with unposted marks are still valid.
+- Refresh restores the persisted session if the in-memory client is missing or unusable. Local vault, clock, cookie or client-initialization errors do not become confirmed remote expiry or erase the saved session. Only an authenticated refresh observing actual reauthentication or loss of the server session clears it; valid cached records remain available.

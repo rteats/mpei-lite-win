@@ -157,7 +157,9 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn has_session(&self) -> bool {
-        self.student.is_some()
+        self.student
+            .as_deref()
+            .is_some_and(|student| self.has_cookie(student))
     }
 
     pub fn has_challenge(&self) -> bool {
@@ -244,13 +246,13 @@ impl<T: Transport> Client<T> {
                 .checked_sub(session.saved_at)
                 .is_none_or(|age| age > 30 * 24 * 60 * 60 * 1000)
         {
-            return Err(Failure::SessionExpired);
+            return Err(Failure::InvalidState);
         }
         self.jar =
             CookieStore::from_cookies(session.cookies.into_iter().map(Ok::<_, Failure>), false)?;
         if !self.has_cookie(&session.student) {
             self.reset();
-            return Err(Failure::SessionExpired);
+            return Err(Failure::InvalidState);
         }
         self.student = Some(session.student);
         Ok(())
@@ -262,7 +264,11 @@ impl<T: Transport> Client<T> {
 
     pub async fn refresh(&mut self) -> Result<Verified, Failure> {
         self.renewal = None;
-        let student = self.student.clone().ok_or(Failure::InvalidState)?;
+        let student = self
+            .student
+            .clone()
+            .filter(|student| self.has_cookie(student))
+            .ok_or(Failure::InvalidState)?;
         let result = async {
             let main = self
                 .get(student_url(MAIN, &student), None, Some(&student))
@@ -369,6 +375,9 @@ impl<T: Transport> Client<T> {
             .await?;
         self.require_study(&report, SUMMARY, &student)?;
         academics.summary = html::summary(&report.body, &academics.semester)?;
+        if !academics.valid() {
+            return Err(Failure::MalformedRecords);
+        }
         if !self.has_cookie(&student) {
             return Err(Failure::SessionExpired);
         }

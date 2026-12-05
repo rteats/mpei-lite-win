@@ -39,7 +39,15 @@ impl AcademicSnapshot {
         super::valid_id(&self.student)
             && self.fetched_at_ms > 0
             && self.fetched_at_ms <= now_ms()
-            && !self.disciplines.is_empty()
+            && semester_key(&self.semester).is_some()
+            && self
+                .summary
+                .semester
+                .as_ref()
+                .is_none_or(|semester| semester_key(semester) == semester_key(&self.semester))
+            && (!self.disciplines.is_empty()
+                || (confirmed_empty_rows(&self.summary.grades)
+                    && confirmed_empty_rows(&self.summary.attendance)))
             && self
                 .disciplines
                 .iter()
@@ -86,6 +94,9 @@ pub struct Activity {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Summary {
+    // Older, protected draft snapshots did not carry the separate selector.
+    #[serde(default)]
+    pub semester: Option<String>,
     pub grades: Vec<Vec<SummaryCell>>,
     pub attendance: Vec<Vec<SummaryCell>>,
     pub notes: Vec<String>,
@@ -179,6 +190,49 @@ fn as_value(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+fn semester_key(value: &str) -> Option<String> {
+    let value = clean(value).to_lowercase().replace(['–', '—'], "-");
+    (!value.is_empty()
+        && value.len() <= 160
+        && value.split(|c: char| !c.is_ascii_digit()).any(|part| {
+            part.len() == 4
+                && part
+                    .parse::<u16>()
+                    .is_ok_and(|year| (1900..=2199).contains(&year))
+        })
+        && !["выберите", "загрузка", "не выбран", "все семестры"]
+            .iter()
+            .any(|placeholder| value.contains(placeholder)))
+    .then_some(value)
+}
+
+fn verified_semester(values: impl IntoIterator<Item = String>) -> Result<String, Failure> {
+    let mut values = values.into_iter();
+    let value = values.next().ok_or(Failure::MalformedRecords)?;
+    let key = semester_key(&value).ok_or(Failure::MalformedRecords)?;
+    if values.any(|other| semester_key(&other).as_ref() != Some(&key)) {
+        return Err(Failure::MalformedRecords);
+    }
+    Ok(value)
+}
+
+fn explicit_empty(value: &str) -> bool {
+    matches!(
+        clean(value).to_lowercase().trim_end_matches('.'),
+        "нет данных"
+            | "нет записей"
+            | "нет данных за выбранный семестр"
+            | "нет дисциплин в выбранном семестре"
+    )
+}
+
+fn confirmed_empty_rows(rows: &[Vec<SummaryCell>]) -> bool {
+    let Some(last) = rows.last() else {
+        return false;
+    };
+    matches!(last.as_slice(), [cell] if explicit_empty(&cell.text))
+}
+
 fn activity(columns: Vec<String>) -> Result<Activity, Failure> {
     let [name, rest @ ..] = columns.as_slice() else {
         return Err(Failure::MalformedRecords);
@@ -248,13 +302,14 @@ pub(super) fn marks(html: &str, student: String) -> Result<AcademicSnapshot, Fai
             || (first.clone(), identity.next().unwrap_or_default()),
             |(name, group)| (name.trim().to_owned(), group.trim().to_owned()),
         );
-    let semester = doc
-        .select(&select(
-            ".filter-option-inner-inner, #ddl_StudyFilterSemester option[selected]",
-        ))
-        .map(text)
-        .find(|s| !s.is_empty())
-        .unwrap_or_default();
+    let selected = select("#ddl_StudyFilterSemester option[selected]");
+    let fallback = select(".filter-option-inner-inner");
+    let explicit = doc.select(&selected).map(text).collect::<Vec<_>>();
+    let semester = if explicit.is_empty() {
+        verified_semester(doc.select(&fallback).map(text))?
+    } else {
+        verified_semester(explicit)?
+    };
     let mut disciplines = Vec::new();
     let rows = select("tr:not(.collapse)");
     let cells = select("td");
@@ -309,7 +364,7 @@ pub(super) fn marks(html: &str, student: String) -> Result<AcademicSnapshot, Fai
             activities,
         });
     }
-    if disciplines.is_empty() {
+    if disciplines.is_empty() && !explicit_empty(&text(container)) {
         return Err(Failure::MalformedRecords);
     }
     let profile = profile(&doc);
@@ -419,11 +474,11 @@ fn summary_cell(element: ElementRef<'_>, highlight: &Selector) -> SummaryCell {
 
 pub(super) fn summary(html: &str, semester: &str) -> Result<Summary, Failure> {
     let doc = Html::parse_document(html);
-    let summary_semester = doc
-        .select(&select("#div-Summary .filter-option-inner-inner"))
-        .map(text)
-        .next();
-    if summary_semester.is_some_and(|s| !s.is_empty() && !semester.is_empty() && s != semester) {
+    let summary_semester = verified_semester(
+        doc.select(&select("#div-Summary .filter-option-inner-inner"))
+            .map(text),
+    )?;
+    if semester_key(&summary_semester) != semester_key(semester) {
         return Err(Failure::MalformedRecords);
     }
     let read = |id: &str| {
@@ -433,23 +488,81 @@ pub(super) fn summary(html: &str, semester: &str) -> Result<Summary, Failure> {
         if tables.next().is_some() {
             return Err(Failure::MalformedRecords);
         }
-        let cells = select("td, th");
         let highlight = select(".text-danger, .text-success, .badge");
-        let rows: Vec<Vec<SummaryCell>> = table
-            .select(&select("tr:not(.summary-header-min)"))
-            .map(|r| {
-                r.select(&cells)
-                    .map(|cell| summary_cell(cell, &highlight))
-                    .collect::<Vec<_>>()
-            })
-            .filter(|r| r.iter().any(|s| !s.text.is_empty()))
-            .collect();
-        if rows.len() < 2 {
+        let mut rows = Vec::new();
+        let mut has_data = false;
+        let mut has_empty = false;
+        for row in table.select(&select("tr:not(.summary-header-min)")) {
+            let ancestors = || row.ancestors().filter_map(ElementRef::wrap);
+            if !ancestors()
+                .find(|ancestor| ancestor.value().name() == "table")
+                .is_some_and(|owner| owner.id() == table.id())
+            {
+                continue;
+            }
+            let native_cells: Vec<_> = row
+                .child_elements()
+                .filter(|cell| matches!(cell.value().name(), "th" | "td"))
+                .collect();
+            let cells: Vec<_> = native_cells
+                .iter()
+                .map(|&cell| summary_cell(cell, &highlight))
+                .collect();
+            if cells.iter().all(|c| c.text.is_empty()) {
+                continue;
+            }
+            let in_header = ancestors()
+                .take_while(|ancestor| ancestor.id() != table.id())
+                .any(|ancestor| ancestor.value().name() == "thead");
+            let total_width: u32 = cells.iter().map(|cell| u32::from(cell.colspan)).sum();
+            let column_label = matches!(
+                cells[0].text.to_lowercase().trim_end_matches(':'),
+                "предмет"
+                    | "дисциплина"
+                    | "наименование дисциплины"
+                    | "наименование"
+                    | "№"
+            );
+            if let [cell] = cells.as_slice()
+                && explicit_empty(&cell.text)
+                && !in_header
+                && native_cells[0].value().name() == "td"
+            {
+                if rows.is_empty() || has_empty || has_data || cell.colspan < 2 {
+                    return Err(Failure::MalformedRecords);
+                }
+                has_empty = true;
+            } else if in_header
+                || native_cells.iter().all(|cell| cell.value().name() == "th")
+                || column_label
+                || (rows.is_empty() && cells.len() > 1)
+            {
+                // Older BARS pages may use td for the first header row.
+                // Headers repeated in the body are not academic records.
+                if has_empty {
+                    return Err(Failure::MalformedRecords);
+                }
+            } else {
+                if rows.is_empty()
+                    || has_empty
+                    || total_width < 2
+                    || cells.len() < 2
+                    || cells[0].text.trim().is_empty()
+                {
+                    return Err(Failure::MalformedRecords);
+                }
+                // A named discipline with empty marks is a legitimate row.
+                has_data = true;
+            }
+            rows.push(cells);
+        }
+        if !has_data && !has_empty {
             return Err(Failure::MalformedRecords);
         }
         Ok(rows)
     };
     Ok(Summary {
+        semester: Some(summary_semester),
         grades: read("#tableMarkSummary")?,
         attendance: read("#tableSkipSummary")?,
         notes: doc.select(&select("#div-Student_SemesterSheet__MarkSummary .small, #div-Student_SemesterSheet__MarkSummary small, #div-AttendanceSheet_Student__SkipSummary .small"))

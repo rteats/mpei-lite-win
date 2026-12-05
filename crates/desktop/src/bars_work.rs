@@ -1,7 +1,7 @@
 //! BARS owns one serial worker on the shared runtime. Only HTTP work is
 //! interruptible; protected writes and logout finish in FIFO order.
-use crate::bars_private::{PasswordChange, Record, SavedPassword, Vault};
-use mpei_core::bars::{AcademicSnapshot, Auth, Client, Failure, Https, Verified};
+use crate::bars_private::{PasswordChange, Record, SaveFailure, SavedPassword, Vault};
+use mpei_core::bars::{AcademicSnapshot, Auth, Client, Failure, Https, Transport, Verified};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::path::PathBuf;
@@ -29,6 +29,8 @@ pub(crate) enum Action {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
+    CleanupRequired,
+    RestoreUnavailable,
     SignIn,
     Code,
     Ready,
@@ -50,7 +52,9 @@ pub(crate) enum BarsEvent {
         pending: bool,
         view: Box<View>,
     },
-    Flushed,
+    Flushed {
+        cleanup_required: bool,
+    },
 }
 
 type Sink = Arc<dyn Fn(BarsEvent) + Send + Sync>;
@@ -112,8 +116,9 @@ struct Pending {
     password: PasswordChange,
 }
 
-struct Model {
-    client: Option<Client<Https>>,
+struct Model<T = Https> {
+    client: Option<Client<T>>,
+    connect: fn() -> Result<T, Failure>,
     record: Option<Record>,
     saved: Option<SavedPassword>,
     pending: Option<Pending>,
@@ -124,8 +129,15 @@ struct Model {
 
 impl Default for Model {
     fn default() -> Self {
+        Self::new(Https::new)
+    }
+}
+
+impl<T: Transport> Model<T> {
+    fn new(connect: fn() -> Result<T, Failure>) -> Self {
         Self {
             client: None,
+            connect,
             record: None,
             saved: None,
             pending: None,
@@ -134,12 +146,10 @@ impl Default for Model {
             storage_warning: false,
         }
     }
-}
 
-impl Model {
-    fn client(&mut self) -> Result<&mut Client<Https>, Failure> {
+    fn client(&mut self) -> Result<&mut Client<T>, Failure> {
         if self.client.is_none() {
-            self.client = Some(Client::new(Https::new()?));
+            self.client = Some(Client::new((self.connect)()?));
         }
         Ok(self.client.as_mut().unwrap())
     }
@@ -168,32 +178,37 @@ impl Model {
             PasswordChange::Keep => {}
         }
         let vault = vault.clone();
-        let ok = tokio::task::spawn_blocking(move || vault.write(&record, &change))
-            .await
-            .is_ok_and(|r| r.is_ok());
-        if !ok {
-            self.storage_warning = true;
+        let result = tokio::task::spawn_blocking(move || vault.write(&record, &change)).await;
+        match result {
+            Ok(Ok(())) => self.storage_warning = false,
+            Ok(Err(SaveFailure::Storage)) => self.storage_warning = true,
+            Ok(Err(SaveFailure::CleanupRequired)) | Err(_) => self.quarantine(),
         }
     }
 
-    async fn logout(&mut self, vault: &Arc<Vault>) -> bool {
+    fn quarantine(&mut self) {
         self.record = None;
         self.saved = None;
         self.pending = None;
         if let Some(client) = &mut self.client {
             client.reset();
         }
-        self.phase = Phase::SignIn;
+        self.phase = Phase::CleanupRequired;
+        self.storage_warning = true;
+        self.status = "Удаление данных БАРС не завершено. Повторите удаление.";
+    }
+
+    async fn logout(&mut self, vault: &Arc<Vault>) -> bool {
+        self.quarantine();
         let vault = vault.clone();
         let cleared = tokio::task::spawn_blocking(move || vault.clear())
             .await
             .is_ok_and(|r| r.is_ok());
-        self.storage_warning = !cleared;
-        self.status = if cleared {
-            "Вход в БАРС не выполнен."
-        } else {
-            "Не удалось удалить локальные данные. Повторите выход."
-        };
+        if cleared {
+            self.phase = Phase::SignIn;
+            self.storage_warning = false;
+            self.status = "Вход в БАРС не выполнен.";
+        }
         cleared
     }
 
@@ -205,6 +220,9 @@ impl Model {
         save: bool,
         cancel: &mut oneshot::Receiver<()>,
     ) -> Result<Auth, Failure> {
+        if self.phase == Phase::CleanupRequired {
+            return Err(Failure::InvalidState);
+        }
         self.pending = None;
         // Never expose or retain a previous user's snapshot during account
         // switching, even when the new account cannot reach the server.
@@ -266,11 +284,61 @@ impl Model {
         self.persist(vault, change).await;
     }
 
+    async fn load_local(&mut self, vault: &Arc<Vault>) -> bool {
+        let disk = vault.clone();
+        let restored = tokio::task::spawn_blocking(move || disk.load()).await;
+        let Ok(restored) = restored else {
+            self.quarantine();
+            return false;
+        };
+        if restored.cleanup_required {
+            self.quarantine();
+            return false;
+        }
+        self.storage_warning = restored.damaged;
+        self.saved = restored.password;
+        self.record = restored.record;
+        if self
+            .record
+            .as_ref()
+            .is_some_and(|record| record.session.is_some())
+        {
+            self.phase = Phase::Offline;
+            self.status = "Проверяем сохранённую сессию…";
+            true
+        } else {
+            if self.record.is_none() && restored.damaged {
+                // A failed vault read does not prove that the account is gone.
+                self.phase = Phase::Offline;
+                self.status = "Не удалось прочитать данные БАРС. Повторите попытку.";
+            } else {
+                self.phase = Phase::SignIn;
+                self.status = if self.record.is_some() {
+                    "Сохранённые данные. Для обновления войдите в БАРС."
+                } else {
+                    "Введите логин и пароль БАРС."
+                };
+            }
+            false
+        }
+    }
+
     async fn refresh(&mut self, vault: &Arc<Vault>, cancel: &mut oneshot::Receiver<()>) {
-        let result = interruptible(cancel, async { self.client()?.refresh().await }).await;
+        let persisted = self
+            .record
+            .as_ref()
+            .and_then(|record| record.session.clone());
+        let result = interruptible(cancel, async {
+            let client = self.client()?;
+            if !client.has_session() {
+                client.restore(persisted.ok_or(Failure::InvalidState)?)?;
+            }
+            client.refresh().await
+        })
+        .await;
         match result {
             Ok(verified) => self.publish(vault, verified).await,
-            Err(Failure::SessionExpired | Failure::InvalidState) => {
+            Err(Failure::SessionExpired) => {
                 self.phase = Phase::Expired;
                 self.status = "Сессия истекла. Для обновления войдите снова.";
                 if let Some(record) = &mut self.record
@@ -278,6 +346,11 @@ impl Model {
                 {
                     self.persist(vault, PasswordChange::Keep).await;
                 }
+            }
+            Err(Failure::InvalidState) => {
+                self.phase = Phase::RestoreUnavailable;
+                self.status =
+                    "Не удалось восстановить сессию. Повторите попытку или войдите снова.";
             }
             Err(error) => {
                 self.phase = Phase::Offline;
@@ -316,42 +389,26 @@ async fn run(mut jobs: mpsc::UnboundedReceiver<Job>, vault: Arc<Vault>, sink: Si
     {
         match action {
             Action::Flush => {
-                sink(BarsEvent::Flushed);
+                sink(BarsEvent::Flushed {
+                    cleanup_required: model.phase == Phase::CleanupRequired,
+                });
                 continue;
             }
+            Action::Logout => {
+                model.logout(&vault).await;
+            }
+            Action::Login { .. } | Action::SavedLogin
+                if model.record.is_none()
+                    && model.storage_warning
+                    && model.phase == Phase::Offline => {}
+            _ if model.phase == Phase::CleanupRequired => {
+                // In particular, queued or repeated login commands must not
+                // run while a previous account is still on disk.
+            }
             Action::Load => {
-                let disk = vault.clone();
-                let restored = tokio::task::spawn_blocking(move || disk.load()).await;
-                if let Ok(restored) = restored {
-                    model.storage_warning = restored.damaged;
-                    model.saved = restored.password;
-                    model.record = restored.record;
-                } else {
-                    model.storage_warning = true;
-                }
-                let session = model
-                    .record
-                    .as_ref()
-                    .and_then(|record| record.session.clone());
-                if let Some(session) = session {
-                    model.phase = Phase::Offline;
-                    model.status = "Проверяем сохранённую сессию…";
+                if model.load_local(&vault).await {
                     model.emit(&sink, generation, true);
-                    match model.client().and_then(|client| client.restore(session)) {
-                        Ok(()) => model.refresh(&vault, &mut cancel).await,
-                        Err(Failure::SessionExpired) => {
-                            model.phase = Phase::Expired;
-                            model.status = "Сессия истекла. Для обновления войдите снова.";
-                            if let Some(record) = &mut model.record {
-                                record.session = None;
-                            }
-                            model.persist(&vault, PasswordChange::Keep).await;
-                        }
-                        Err(error) => model.status = failure_text(error),
-                    }
-                } else if model.record.is_some() {
-                    model.phase = Phase::Expired;
-                    model.status = "Сохранённые данные. Для обновления войдите в БАРС.";
+                    model.refresh(&vault, &mut cancel).await;
                 }
             }
             Action::Login { .. } | Action::SavedLogin => {
@@ -382,10 +439,11 @@ async fn run(mut jobs: mpsc::UnboundedReceiver<Job>, vault: Arc<Vault>, sink: Si
                             deliver(&mut model, &mut cancel).await;
                         }
                         Ok(Auth::Complete(verified)) => model.publish(&vault, *verified).await,
-                        Err(error) => {
+                        Err(error) if model.phase != Phase::CleanupRequired => {
                             model.phase = Phase::SignIn;
                             model.status = failure_text(error);
                         }
+                        Err(_) => {}
                     }
                 }
             }
@@ -404,23 +462,28 @@ async fn run(mut jobs: mpsc::UnboundedReceiver<Job>, vault: Arc<Vault>, sink: Si
                     }
                 }
             }
-            Action::Refresh => model.refresh(&vault, &mut cancel).await,
+            Action::Refresh => {
+                if model.record.is_some() || model.load_local(&vault).await {
+                    model.refresh(&vault, &mut cancel).await;
+                }
+            }
             Action::Cancel => {
                 model.pending = None;
                 if let Some(client) = &mut model.client
                     && !client.has_session()
                 {
                     client.reset();
-                    model.phase = if model.record.is_some() {
-                        Phase::Expired
+                    model.phase = if model
+                        .record
+                        .as_ref()
+                        .is_some_and(|record| record.session.is_some())
+                    {
+                        Phase::Offline
                     } else {
                         Phase::SignIn
                     };
                 }
                 model.status = "Операция отменена.";
-            }
-            Action::Logout => {
-                model.logout(&vault).await;
             }
         }
         model.emit(&sink, generation, false);
@@ -499,7 +562,12 @@ mod tests {
             assert_eq!(work.current(generation), expected == 3);
             assert!(view.cached.is_none());
         }
-        assert!(matches!(next(), BarsEvent::Flushed));
+        assert!(matches!(
+            next(),
+            BarsEvent::Flushed {
+                cleanup_required: false
+            }
+        ));
     }
 
     #[tokio::test]
@@ -550,6 +618,191 @@ mod tests {
         assert!(vault.load().record.is_none());
         drop(jobs);
         runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_logout_blocks_repeated_account_changes_and_exit_until_retry() {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        let scratch = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Vault(scratch.path().join("bars")));
+        let previous = crate::bars_private::tests::record("fixture-a", "synthetic-student-a");
+        vault.write(&previous, &PasswordChange::Forget).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(vault.0.join("active.bin"))
+            .unwrap();
+
+        let (jobs, receiver) = mpsc::unbounded_channel();
+        let (events, mut output) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(
+            receiver,
+            vault.clone(),
+            Arc::new(move |event| {
+                let _ = events.send(event);
+            }),
+        ));
+        let submit = |generation, action| {
+            let (sender, cancel) = oneshot::channel();
+            // The account-change check precedes the HTTP cancellable region.
+            // These closed tokens prevent accidental network on a regression.
+            drop(sender);
+            assert!(
+                jobs.send(Job {
+                    generation,
+                    action,
+                    cancel
+                })
+                .is_ok()
+            );
+        };
+        submit(1, Action::Load);
+        let BarsEvent::View { view, .. } = output.recv().await.unwrap() else {
+            panic!()
+        };
+        assert!(view.cached.is_some());
+        // The first account change attempts deletion and fails. None of the
+        // repeated credentials may clear the unresolved state or publish data.
+        for generation in 2..=4 {
+            submit(
+                generation,
+                Action::Login {
+                    account: "fixture-b".into(),
+                    password: Zeroizing::new("synthetic".into()),
+                    save: false,
+                },
+            );
+            let BarsEvent::View { view, .. } = output.recv().await.unwrap() else {
+                panic!()
+            };
+            assert!(view.phase == Phase::CleanupRequired && view.cached.is_none());
+            assert!(!view.can_use_password);
+        }
+        submit(5, Action::Flush);
+        assert!(matches!(
+            output.recv().await,
+            Some(BarsEvent::Flushed {
+                cleanup_required: true
+            })
+        ));
+        assert!(vault.cleanup_pending());
+        assert!(Vault(vault.0.clone()).load().cleanup_required);
+        drop(lock);
+        submit(6, Action::Logout);
+        let BarsEvent::View { view, .. } = output.recv().await.unwrap() else {
+            panic!()
+        };
+        assert!(view.phase == Phase::SignIn && view.cached.is_none());
+        submit(7, Action::Flush);
+        assert!(matches!(
+            output.recv().await,
+            Some(BarsEvent::Flushed {
+                cleanup_required: false
+            })
+        ));
+        assert!(!vault.cleanup_pending());
+        drop(jobs);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_reopens_the_saved_session_after_client_initialization_fails() {
+        use mpei_core::bars::{Request, Response};
+        use std::collections::VecDeque;
+        const MAIN: &str = "/bars_web/ST_Study/Main/Main";
+        const SUMMARY: &str = "/bars_web/ST_Study/Main/Summary";
+        const MARKS: &str = include_str!("../../core/tests/fixtures/bars/marks.html");
+        const REPORT: &str = include_str!("../../core/tests/fixtures/bars/summary.html");
+        struct Mock(VecDeque<(&'static str, Response)>);
+        impl Transport for Mock {
+            async fn send(&mut self, req: Request) -> Result<Response, Failure> {
+                let (expected, response) = self.0.pop_front().expect("unexpected HTTP call");
+                assert_eq!(req.url.path(), expected);
+                if matches!(expected, MAIN | SUMMARY) {
+                    assert!(req.cookies.contains("ses_bars=synthetic-fixture"));
+                    assert!(!req.is_post);
+                }
+                Ok(response)
+            }
+        }
+        let ok = |body: &str| Response {
+            status: 200,
+            body: body.to_owned(),
+            location: None,
+            set_cookie: Vec::new(),
+            retry_after: None,
+        };
+        let mut first = Client::new(Mock(
+            [
+                (
+                    "/bars_web/",
+                    ok("<form method='post'><input name='Password'></form>"),
+                ),
+                (
+                    "/bars_web/",
+                    Response {
+                        status: 302,
+                        location: Some(format!("{MAIN}?studentID=synthetic-a")),
+                        set_cookie: vec![
+                            "ses_bars=synthetic-fixture; Secure; Path=/bars_web/".into(),
+                        ],
+                        ..ok("")
+                    },
+                ),
+                (MAIN, ok(MARKS)),
+                (SUMMARY, ok(REPORT)),
+            ]
+            .into(),
+        ));
+        first.open_login().await.unwrap();
+        let Auth::Complete(first) = first
+            .credentials("fixture", "synthetic", false)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let scratch = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Vault(scratch.path().join("bars")));
+        vault
+            .write(
+                &Record {
+                    account: "fixture".into(),
+                    snapshot: first.academics,
+                    session: Some(first.session),
+                },
+                &PasswordChange::Keep,
+            )
+            .unwrap();
+        let mut model = Model::<Mock>::new(|| Err(Failure::Network));
+        assert!(model.load_local(&vault).await);
+        let (_sender, mut token) = oneshot::channel();
+        model.refresh(&vault, &mut token).await;
+        assert!(model.phase == Phase::Offline);
+        assert!(vault.load().record.unwrap().session.is_some());
+        model.connect = || {
+            let ok = |body: &str| Response {
+                status: 200,
+                body: body.to_owned(),
+                location: None,
+                set_cookie: Vec::new(),
+                retry_after: None,
+            };
+            Ok(Mock([(MAIN, ok(MARKS)), (SUMMARY, ok(REPORT))].into()))
+        };
+        model.refresh(&vault, &mut token).await;
+        assert!(model.phase == Phase::Ready && vault.load().record.unwrap().session.is_some());
+
+        let mut record = vault.load().record.unwrap();
+        let mut expired_locally = serde_json::to_value(record.session.take().unwrap()).unwrap();
+        expired_locally["saved_at"] = 0.into();
+        record.session = Some(serde_json::from_value(expired_locally).unwrap());
+        vault.write(&record, &PasswordChange::Keep).unwrap();
+        model.client = None;
+        assert!(model.load_local(&vault).await);
+        model.refresh(&vault, &mut token).await;
+        assert!(model.phase == Phase::RestoreUnavailable);
+        assert!(vault.load().record.unwrap().session.is_some());
     }
 
     #[tokio::test]
