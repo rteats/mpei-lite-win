@@ -149,3 +149,45 @@ impl MoscowScheduleTime {
             .then(|| ((now - start).as_seconds_f64() / (end - start).as_seconds_f64()) as f32)
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+pub enum TimetableDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Coordinates are (period row, day column), excluding the period gutter.
+/// Prefer another slot on the same axis, then scan cyclically along the
+/// requested axis. On fallback, ties go to the earlier orthogonal coordinate.
+pub fn next_timetable_slot(
+    current: (usize, usize),
+    direction: TimetableDirection,
+    occupied: impl IntoIterator<Item = (usize, usize)>,
+) -> Option<(usize, usize)> {
+    let axes = |(row, day)| match direction {
+        TimetableDirection::Left | TimetableDirection::Right => (day, row),
+        TimetableDirection::Up | TimetableDirection::Down => (row, day),
+    };
+    let (from, across) = axes(current);
+    let forward = matches!(
+        direction,
+        TimetableDirection::Right | TimetableDirection::Down
+    );
+    occupied.into_iter().min_by_key(|&slot| {
+        let (axis, orthogonal) = axes(slot);
+        let cyclic = if forward {
+            (axis <= from, axis)
+        } else {
+            (axis >= from, usize::MAX - axis)
+        };
+        (
+            slot == current,
+            orthogonal != across,
+            cyclic,
+            orthogonal.abs_diff(across),
+            orthogonal,
+        )
+    })
+}

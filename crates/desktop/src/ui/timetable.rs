@@ -808,6 +808,11 @@ mod tests {
     #[test]
     fn the_grid_keeps_parallel_lessons_in_their_actual_period() {
         let rows = timetable_display_rows(&test_week(), &ScheduleProfile::default());
+        assert_eq!(
+            rows.len(),
+            7,
+            "simultaneous lessons must not add another native row"
+        );
         assert_eq!(rows.last().unwrap().period, "7 · 20:30");
         assert_eq!(rows[0].cells[0].as_ref().unwrap().lesson.name, "Физика");
         assert_eq!(rows[1].cells[0].as_ref().unwrap().lesson.name, "Оптика");

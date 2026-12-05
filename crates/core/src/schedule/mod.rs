@@ -11,7 +11,10 @@ pub use http::{ScheduleHttp, search_urls, week_url};
 pub use search::{Favorite, ScheduleProfile, rank_targets, related_targets, should_query_server};
 pub use state::{ScheduleState, SearchRequest, WeekRequest};
 pub use store::ScheduleStore;
-pub use timetable::{MoscowScheduleTime, TimetableRow, lesson_period, timetable_rows};
+pub use timetable::{
+    MoscowScheduleTime, TimetableDirection, TimetableRow, lesson_period, next_timetable_slot,
+    timetable_rows,
+};
 pub use wire::{RemoteError, parse_search, parse_week};
 
 use serde::{Deserialize, Serialize};

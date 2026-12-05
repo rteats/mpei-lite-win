@@ -121,6 +121,12 @@ fn timetable_rows_keep_period_numbers_and_all_lessons_across_columns() {
     unspecified.start.clear();
     snapshot.days[6].lessons.push(unspecified);
 
+    let mut same_time = snapshot.days[6].lessons[0].clone();
+    same_time.name = "Воскресная консультация".into();
+    same_time.start = "9:20".into();
+    same_time.end = "10:00".into();
+    snapshot.days[6].lessons.push(same_time);
+
     let rows = timetable_rows(&snapshot);
     assert_eq!(
         rows.iter().filter_map(|row| row.period).collect::<Vec<_>>(),
@@ -129,7 +135,13 @@ fn timetable_rows_keep_period_numbers_and_all_lessons_across_columns() {
     assert_eq!(rows[0].start.as_deref(), Some("09:05"));
     assert_eq!(rows[0].period, None);
     assert_eq!(rows[0].lessons[0][0].name, "Нестандартное время");
-    assert_eq!(rows[1].lessons[6][0].name, "Воскресный практикум");
+    assert_eq!(
+        rows[1].lessons[6]
+            .iter()
+            .map(|lesson| lesson.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Воскресный практикум", "Воскресная консультация"]
+    );
     assert!(rows[1].lessons[0].is_empty());
     let late = &rows[7];
     assert_eq!(late.period, Some(7));
@@ -588,4 +600,40 @@ fn current_day_and_progress_follow_moscow_instead_of_the_supplied_offset() {
     let mut invalid = lesson;
     invalid.end = invalid.start.clone();
     assert_eq!(at(15).lesson_progress(week, 0, &invalid), None);
+}
+
+#[test]
+fn directional_navigation_prefers_the_axis_before_falling_back_and_wraps() {
+    use TimetableDirection::{Down, Left, Right, Up};
+    let slots = [(0, 0), (0, 5), (1, 3), (2, 1), (2, 5), (7, 6), (7, 4)];
+    let step = |at, direction| next_timetable_slot(at, direction, slots);
+    assert_eq!(step((0, 0), Right), Some((0, 5)));
+    assert_eq!(step((0, 5), Right), Some((0, 0)));
+    assert_eq!(step((0, 0), Left), Some((0, 5)));
+    assert_eq!(step((0, 5), Down), Some((2, 5)));
+    assert_eq!(step((0, 5), Up), Some((2, 5)));
+    // No other lesson on this day: try the next period, then nearest day.
+    assert_eq!(step((1, 3), Down), Some((2, 1))); // equidistant: earlier day
+    assert_eq!(step((7, 6), Down), Some((0, 5)));
+    assert_eq!(step((1, 3), Up), Some((0, 5)));
+    // No other lesson in this period: try the next day, then nearest period.
+    assert_eq!(step((1, 3), Right), Some((7, 4)));
+    assert_eq!(step((1, 3), Left), Some((2, 1)));
+    assert_eq!(step((2, 4), Up), Some((7, 4))); // empty anchor, same axis
+}
+
+#[test]
+fn directional_navigation_terminates_on_empty_and_single_slot_weeks() {
+    use TimetableDirection::{Down, Left, Right, Up};
+    for direction in [Down, Left, Right, Up] {
+        assert_eq!(next_timetable_slot((0, 0), direction, []), None);
+        assert_eq!(
+            next_timetable_slot((4, 6), direction, [(4, 6)]),
+            Some((4, 6))
+        );
+        assert_eq!(
+            next_timetable_slot((0, 0), direction, [(4, 6)]),
+            Some((4, 6))
+        );
+    }
 }
