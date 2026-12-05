@@ -1,6 +1,6 @@
 use super::{tests::login_request, *};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::TcpListener,
 };
 
