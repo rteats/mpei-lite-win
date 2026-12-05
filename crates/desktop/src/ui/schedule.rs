@@ -1,9 +1,11 @@
 //! Native schedule controls and their UI-thread presentation state.
+use super::timetable::{Grid, LessonSlot};
+use super::timetable_dialogs::{LessonAction, lesson_details, pick_lesson, pick_week};
 use super::{Scale, control, wide};
 use crate::schedule_work::{ScheduleEvent, ScheduleWork};
 use mpei_core::schedule::{
-    ScheduleProfile, ScheduleSource, ScheduleState, SearchRequest, Target, TargetKey, TargetType,
-    WeekKey, WeekRequest, WeekStart,
+    Lesson, ScheduleProfile, ScheduleSource, ScheduleState, SearchRequest, Target, TargetKey,
+    TargetType, WeekKey, WeekRequest, WeekStart, related_targets,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -17,6 +19,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, Se
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
+pub(super) const MOSCOW_CLOCK_TIMER: usize = 2;
+
 const QUERY: usize = 200;
 const CATEGORY: usize = 201;
 const SEARCH: usize = 202;
@@ -25,7 +29,7 @@ const OPEN: usize = 204;
 const FAVORITE: usize = 205;
 const NAME: usize = 206;
 const RENAME: usize = 207;
-const WEEK_TEXT: usize = 208;
+const WEEK_GRID: usize = 208;
 const REFRESH: usize = 209;
 const PREVIOUS: usize = 210;
 const TODAY: usize = 211;
@@ -34,6 +38,8 @@ const ACTIVE: usize = 213;
 const WEEK_STATUS: usize = 214;
 const SEARCH_STATUS: usize = 215;
 const RESULT_DESCRIPTION: usize = 216;
+const PICK_DATE: usize = 217;
+const SEARCH_PANEL: usize = 218;
 const TYPES: [Option<TargetType>; 5] = [
     None,
     Some(TargetType::Group),
@@ -52,6 +58,13 @@ struct Model {
     save_failed: bool,
     week: Option<WeekStart>,
     pending: Option<WeekRequest>,
+    related: Option<RelatedSchedule>,
+}
+
+struct RelatedSchedule {
+    name: String,
+    kind: TargetType,
+    week: WeekStart,
 }
 
 #[derive(Clone, Copy)]
@@ -65,9 +78,13 @@ struct ResultArea {
 }
 
 pub struct SchedulePanel {
+    window: HWND,
     work: ScheduleWork,
     model: RefCell<Model>,
     visible: Cell<bool>,
+    clock_running: Cell<bool>,
+    search_open: Cell<bool>,
+    page: Cell<Option<[i32; 5]>>,
     text_height: Cell<i32>,
     result_area: Cell<Option<ResultArea>>,
     alias_target: Cell<Option<TargetKey>>,
@@ -92,7 +109,9 @@ pub struct SchedulePanel {
     next: HWND,
     refresh: HWND,
     week_status: HWND,
-    week_text: HWND,
+    grid: Grid,
+    pick_date: HWND,
+    search_panel: HWND,
 }
 
 impl SchedulePanel {
@@ -103,9 +122,13 @@ impl SchedulePanel {
             let label = |text, id| make(w!("STATIC"), text, 0, id);
             let button = |text, id| make(w!("BUTTON"), text, WS_TABSTOP, id);
             let panel = Self {
+                window,
                 work,
                 model: RefCell::new(Model::default()),
                 visible: Cell::new(true),
+                clock_running: Cell::new(false),
+                search_open: Cell::new(true),
+                page: Cell::new(None),
                 text_height: Cell::new(0),
                 result_area: Cell::new(None),
                 alias_target: Cell::new(None),
@@ -158,24 +181,16 @@ impl SchedulePanel {
                     w!("Выберите группу, преподавателя или аудиторию."),
                     WEEK_STATUS,
                 ),
-                week_text: make(
-                    w!("EDIT"),
-                    w!(""),
-                    WS_TABSTOP
-                        | WS_BORDER
-                        | WS_VSCROLL
-                        | ES_MULTILINE as u32
-                        | ES_READONLY as u32
-                        | ES_AUTOVSCROLL as u32,
-                    WEEK_TEXT,
-                ),
+                grid: Grid::create(window, WEEK_GRID),
+                pick_date: button(w!("К дате…"), PICK_DATE),
+                search_panel: button(w!("Скрыть поиск"), SEARCH_PANEL),
             };
-            if panel.controls().iter().any(|control| control.is_null()) {
+            if panel.controls().any(|control| control.is_null()) {
                 return None;
             }
             // The tab paints the page background; keep native page controls
             // above it while retaining their relative keyboard order.
-            for child in panel.controls().into_iter().rev() {
+            for child in panel.controls().rev() {
                 SetWindowPos(
                     child,
                     HWND_TOP,
@@ -206,7 +221,7 @@ impl SchedulePanel {
         }
     }
 
-    fn controls(&self) -> [HWND; 21] {
+    fn search_controls(&self) -> [HWND; 14] {
         [
             self.query_label,
             self.query,
@@ -222,14 +237,27 @@ impl SchedulePanel {
             self.alias,
             self.rename,
             self.search_status,
+        ]
+    }
+
+    fn timetable_controls(&self) -> [HWND; 9] {
+        [
+            self.search_panel,
             self.active,
             self.previous,
             self.today,
             self.next,
+            self.pick_date,
             self.refresh,
             self.week_status,
-            self.week_text,
+            self.grid.window,
         ]
+    }
+
+    fn controls(&self) -> impl DoubleEndedIterator<Item = HWND> {
+        self.search_controls()
+            .into_iter()
+            .chain(self.timetable_controls())
     }
 
     pub fn load(&self) {
@@ -247,15 +275,59 @@ impl SchedulePanel {
             return true;
         }
         self.warned_revision.set(Some(revision));
+        self.set_search_open(true);
         self.render_search_status(&self.model.borrow());
         false
     }
 
     pub unsafe fn show(&self, visible: bool) {
         self.visible.set(visible);
-        for control in self.controls() {
-            unsafe {
-                ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
+        for control in self.timetable_controls() {
+            unsafe { ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE }) };
+        }
+        self.show_search();
+        self.update_clock_timer();
+    }
+
+    pub fn update_clock_timer(&self) {
+        unsafe {
+            let needed = self.visible.get() && self.grid.has_week() && IsIconic(self.window) == 0;
+            if needed && !self.clock_running.get() {
+                self.grid.tick();
+                self.clock_running
+                    .set(SetTimer(self.window, MOSCOW_CLOCK_TIMER, 30_000, None) != 0);
+            } else if !needed && self.clock_running.replace(false) {
+                KillTimer(self.window, MOSCOW_CLOCK_TIMER);
+            }
+        }
+    }
+
+    pub fn tick_clock(&self) {
+        if self.clock_running.get() {
+            self.grid.tick();
+        }
+    }
+
+    fn show_search(&self) {
+        let visible = self.visible.get() && self.search_open.get();
+        for control in self.search_controls() {
+            unsafe { ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE }) };
+        }
+    }
+
+    fn set_search_open(&self, open: bool) {
+        if self.search_open.replace(open) != open {
+            set(
+                self.search_panel,
+                if open {
+                    "Скрыть поиск"
+                } else {
+                    "Поиск и избранное"
+                },
+            );
+            self.show_search();
+            if let Some([dpi, x, y, width, height]) = self.page.get() {
+                unsafe { self.layout(&Scale(dpi), x, y, width, height) };
             }
         }
     }
@@ -273,6 +345,7 @@ impl SchedulePanel {
             for control in self.controls() {
                 SendMessageW(control, WM_SETFONT, font as WPARAM, 1);
             }
+            self.grid.font(scale, self.text_height.get());
             // Native combo selection and popup items have independent heights.
             let field = self.text_height.get() + scale.px(4);
             SendMessageW(self.category, CB_SETITEMHEIGHT, 0, field as LPARAM);
@@ -281,19 +354,83 @@ impl SchedulePanel {
     }
 
     pub unsafe fn layout(&self, scale: &Scale, x: i32, y: i32, width: i32, height: i32) {
+        self.page.set(Some([scale.0, x, y, width, height]));
+        let pad = scale.px(10);
+        let gap = scale.px(4);
+        let line = self.text_height.get().max(scale.px(16));
+        let row = line + scale.px(10);
+        let bottom = y + height.max(0);
+        let at = |control, x, y, w: i32, h: i32| unsafe {
+            MoveWindow(control, x, y, w.max(0), h.max(0), 1);
+        };
+        let left = (width * 44 / 100).clamp(scale.px(244), scale.px(268));
+        let sidebar = if self.search_open.get() {
+            left + pad
+        } else {
+            0
+        };
+        let rx = x + sidebar;
+        let right = (width - sidebar).max(0);
+        if self.search_open.get() {
+            self.layout_search(x, y, left, bottom, scale);
+        }
+        let nav = [
+            self.search_panel,
+            self.previous,
+            self.today,
+            self.next,
+            self.pick_date,
+            self.refresh,
+        ];
+        let bar_height = if right >= scale.px(530) {
+            let search_width = scale.px(142);
+            let each = ((right - search_width - 5 * gap) / 5).min(scale.px(96));
+            at(self.search_panel, rx, y, search_width, row);
+            for (index, button) in nav.into_iter().skip(1).enumerate() {
+                at(
+                    button,
+                    rx + search_width + gap + (each + gap) * index as i32,
+                    y,
+                    each,
+                    row,
+                );
+            }
+            row + gap
+        } else {
+            let each = ((right - 2 * gap) / 3).min(scale.px(124));
+            for (index, button) in nav.into_iter().enumerate() {
+                let width = if index == 0 { right } else { each };
+                let (x, y) = if index == 0 {
+                    (rx, y)
+                } else {
+                    (
+                        rx + ((index - 1) % 3) as i32 * (each + gap),
+                        y + (1 + (index - 1) / 3) as i32 * (row + gap),
+                    )
+                };
+                at(button, x, y, width, row);
+            }
+            3 * (row + gap)
+        };
+        let y = y + bar_height;
+        at(self.active, rx, y, right, 2 * line + gap);
+        let status_y = y + 2 * line + 2 * gap;
+        at(self.week_status, rx, status_y, right, 3 * line + gap);
+        // A narrower label must wrap from scratch instead of retaining clipped pixels.
+        unsafe { InvalidateRect(self.week_status, std::ptr::null(), 1) };
+        let grid_y = status_y + 3 * line + 2 * gap;
+        unsafe { self.grid.layout(scale, rx, grid_y, right, bottom - grid_y) };
+    }
+
+    fn layout_search(&self, x: i32, y: i32, left: i32, bottom: i32, scale: &Scale) {
         let pad = scale.px(10);
         let gap = scale.px(4);
         let line = self.text_height.get().max(scale.px(16));
         let label = line + scale.px(2);
         let row = line + scale.px(10);
-        let left = width * 46 / 100;
-        let right = (width - left - pad).max(0);
-        let rx = x + left + pad;
-        let bottom = y + height.max(0);
         let at = |control, x, y, w: i32, h: i32| unsafe {
             MoveWindow(control, x, y, w.max(0), h.max(0), 1);
         };
-
         let query_width = (left - pad) / 2;
         let category_x = x + query_width + pad;
         let category_width = left - query_width - pad;
@@ -344,22 +481,6 @@ impl SchedulePanel {
         at(self.alias, x, alias_y, left - action_width - pad, row);
         at(self.rename, action_x, alias_y, action_width, row);
         at(self.search_status, x, status_y, left, status_height);
-
-        at(self.active, rx, y, right, status_height);
-        let nav_y = y + status_height + gap;
-        let each = (right - 3 * gap) / 4;
-        for (i, button) in [self.previous, self.today, self.next, self.refresh]
-            .into_iter()
-            .enumerate()
-        {
-            at(button, rx + (each + gap) * i as i32, nav_y, each, row);
-        }
-        let week_status_y = nav_y + row + gap;
-        at(self.week_status, rx, week_status_y, right, status_height);
-        // A narrower label must wrap from scratch instead of retaining clipped pixels.
-        unsafe { InvalidateRect(self.week_status, std::ptr::null(), 1) };
-        let week_y = week_status_y + status_height + gap;
-        at(self.week_text, rx, week_y, right, bottom - week_y);
     }
 
     fn layout_results(&self) {
@@ -424,11 +545,15 @@ impl SchedulePanel {
             target: target.key(),
             week,
         };
+        let before = model.state.visible_week().map(|visible| visible.week.key());
         model.pending = model.state.begin_week(key, None, force);
         if let Some(request) = model.pending {
             self.work.read_cache(request);
         }
-        self.render_week(model, true);
+        self.render_week(
+            model,
+            before != model.state.visible_week().map(|visible| visible.week.key()),
+        );
     }
 
     fn chosen(&self, model: &Model) -> Option<Target> {
@@ -437,6 +562,7 @@ impl SchedulePanel {
     }
 
     pub fn focus_search(&self) {
+        self.set_search_open(true);
         unsafe {
             SetFocus(self.query);
             SendMessageW(self.query, EM_SETSEL, 0, -1);
@@ -452,7 +578,17 @@ impl SchedulePanel {
         }
     }
 
+    pub fn copy_lesson(&self) -> bool {
+        self.grid.copy_focused_lesson()
+    }
+
     pub fn enter(&self) -> bool {
+        if self.grid.has_focus() {
+            if let Some(slot) = self.grid.selected_slot() {
+                self.open_slot(slot);
+            }
+            return true;
+        }
         let focus = unsafe { GetFocus() };
         let id = if focus == self.query {
             SEARCH
@@ -466,32 +602,181 @@ impl SchedulePanel {
         self.command(id, 0)
     }
 
-    pub fn command(&self, id: usize, code: u32) -> bool {
-        if !self.visible.get() || !(QUERY..=NEXT).contains(&id) {
+    pub fn navigate_grid(&self, key: usize) -> bool {
+        self.grid.navigate(key)
+    }
+
+    pub unsafe fn grid_notice(&self, lparam: LPARAM, interactive: bool) -> Option<LRESULT> {
+        let notice = unsafe { self.grid.notice(lparam) }?;
+        if interactive
+            && self.visible.get()
+            && let Some(slot) = notice.slot
+        {
+            self.open_slot(slot);
+        }
+        Some(notice.result)
+    }
+
+    fn open_slot(&self, slot: LessonSlot) {
+        if let [lesson] = slot.lessons.as_slice() {
+            self.open_lesson(lesson, &slot.date, false);
+            return;
+        }
+        let mut selected = 0;
+        while let Some(index) = pick_lesson(self.window, &slot.lessons, &slot.date, selected) {
+            if !self.open_lesson(&slot.lessons[index], &slot.date, true) {
+                break;
+            }
+            selected = index;
+        }
+    }
+
+    /// Returns true to go back to the slot's lesson list.
+    fn open_lesson(&self, lesson: &Lesson, date: &str, grouped: bool) -> bool {
+        let (alias, week) = {
+            let Ok(model) = self.model.try_borrow() else {
+                return false;
+            };
+            let Some(week) = model.week else {
+                return false;
+            };
+            (
+                model.profile.subject_alias(&lesson.name).map(str::to_owned),
+                week,
+            )
+        };
+        let Some(action) = lesson_details(self.window, lesson, date, alias.as_deref(), grouped)
+        else {
             return false;
+        };
+        let Ok(mut model) = self.model.try_borrow_mut() else {
+            return false;
+        };
+        match action {
+            LessonAction::SaveAlias(alias) => {
+                model.profile.set_subject_alias(&lesson.name, &alias);
+                self.save_profile(&model);
+                self.render_week(&model, true);
+            }
+            LessonAction::OpenLecturer => {
+                self.find_related(&mut model, &lesson.lecturer, TargetType::Lecturer, week);
+            }
+            LessonAction::OpenRoom => {
+                self.find_related(&mut model, &lesson.room, TargetType::Room, week);
+            }
+            LessonAction::BackToList => return true,
+        }
+        false
+    }
+
+    fn find_related(&self, model: &mut Model, name: &str, kind: TargetType, week: WeekStart) {
+        let query = if kind == TargetType::Lecturer {
+            name.split_whitespace().next().unwrap_or("")
+        } else {
+            name.trim()
+        };
+        if query.is_empty() {
+            return;
+        }
+        model.related = Some(RelatedSchedule {
+            name: name.into(),
+            kind,
+            week,
+        });
+        self.set_search_open(true);
+        unsafe {
+            SendMessageW(
+                self.category,
+                CB_SETCURSEL,
+                if kind == TargetType::Lecturer { 2 } else { 3 },
+                0,
+            );
+        }
+        set(self.query, query);
+        self.begin_search(model, Duration::ZERO);
+        if !model.state.search_pending() {
+            self.open_unique_related(model);
+        }
+        if self.search_open.get() {
+            unsafe { SetFocus(self.results) };
+        }
+    }
+
+    fn open_unique_related(&self, model: &mut Model) {
+        if let Some(related) = &model.related
+            && let [target] = model.rows.as_slice()
+        {
+            let (target, week) = (target.clone(), related.week);
+            self.open_target(model, target, week);
+        }
+    }
+
+    fn open_target(&self, model: &mut Model, target: Target, week: WeekStart) {
+        let already = model
+            .profile
+            .selected()
+            .is_some_and(|selected| selected.key() == target.key());
+        model.related = None;
+        model.profile.select(target);
+        self.save_profile(model);
+        if !already || model.week != Some(week) || !model.state.week_pending() {
+            self.begin_week(model, week, week == WeekStart::current_moscow());
+        }
+        self.render_results(model);
+        self.set_search_open(false);
+        unsafe { SetFocus(self.grid.window) };
+    }
+
+    pub fn command(&self, id: usize, code: u32) -> bool {
+        if !self.visible.get()
+            || !((QUERY..=NEXT).contains(&id) || id == PICK_DATE || id == SEARCH_PANEL)
+        {
+            return false;
+        }
+        if id == SEARCH_PANEL && code == 0 {
+            if self.search_open.get() {
+                self.set_search_open(false);
+            } else {
+                self.focus_search();
+            }
+            return true;
+        }
+        if id == PICK_DATE && code == 0 {
+            let initial = self.model.try_borrow().ok().and_then(|model| model.week);
+            if let Some(initial) = initial
+                && let Some(week) = pick_week(self.window, initial)
+                && let Ok(mut model) = self.model.try_borrow_mut()
+            {
+                model.related = None;
+                if model.week != Some(week)
+                    || (model.state.week_error().is_some() && !model.state.week_pending())
+                {
+                    self.begin_week(&mut model, week, week == WeekStart::current_moscow());
+                }
+            }
+            return true;
         }
         let Ok(mut model) = self.model.try_borrow_mut() else {
             return true;
         };
         match (id, code) {
-            (QUERY, EN_CHANGE) => self.begin_search(&mut model, SearchRequest::TYPING_DEBOUNCE),
-            (CATEGORY, CBN_SELCHANGE) | (SEARCH, 0) => {
+            (QUERY, EN_CHANGE) => {
+                model.related = None;
+                self.begin_search(&mut model, SearchRequest::TYPING_DEBOUNCE);
+            }
+            (CATEGORY, CBN_SELCHANGE) => {
+                model.related = None;
                 self.begin_search(&mut model, Duration::ZERO)
             }
+            (SEARCH, 0) => self.begin_search(&mut model, Duration::ZERO),
             (RESULTS, LBN_SELCHANGE) => self.render_actions(&model, false),
             (OPEN, 0) | (RESULTS, LBN_DBLCLK) if model.ready => {
                 if let Some(target) = self.chosen(&model) {
-                    let already = model
-                        .profile
-                        .selected()
-                        .is_some_and(|t| t.key() == target.key());
-                    model.profile.select(target);
-                    self.save_profile(&model);
-                    let current = WeekStart::current_moscow();
-                    if !already || model.week != Some(current) || !model.state.week_pending() {
-                        self.begin_week(&mut model, current, true);
-                    }
-                    self.render_results(&mut model);
+                    let week = model
+                        .related
+                        .as_ref()
+                        .map_or_else(WeekStart::current_moscow, |request| request.week);
+                    self.open_target(&mut model, target, week);
                 }
             }
             (FAVORITE, 0) | (RENAME, 0) if model.ready => {
@@ -512,6 +797,11 @@ impl SchedulePanel {
                 }
             }
             (PREVIOUS, 0) | (TODAY, 0) | (NEXT, 0) | (REFRESH, 0) => {
+                if id != REFRESH {
+                    // A week navigation supersedes automatic navigation from a lesson.
+                    // Search may still finish and populate the sidebar.
+                    model.related = None;
+                }
                 if let Some(selected) = model.week {
                     let current = WeekStart::current_moscow();
                     let requested = match id {
@@ -551,6 +841,7 @@ impl SchedulePanel {
                 let current = WeekStart::current_moscow();
                 if model.profile.selected().is_some() {
                     self.begin_week(&mut model, current, true);
+                    self.set_search_open(false);
                 }
                 self.work.prune(current);
                 self.begin_search(&mut model, Duration::ZERO);
@@ -564,12 +855,14 @@ impl SchedulePanel {
                         self.work.save_index(profile.clone());
                     }
                     self.render_results(&mut model);
+                    self.open_unique_related(&mut model);
                 }
             }
             ScheduleEvent::Cache(request, result) if model.pending == Some(request) => {
-                if let Ok(Some(week)) = result {
-                    model.state.apply_week_cache(request, week);
-                }
+                let updated = result
+                    .ok()
+                    .flatten()
+                    .is_some_and(|week| model.state.apply_week_cache(request, week));
                 if model.state.week_pending() {
                     if let Some(target) = model
                         .profile
@@ -581,7 +874,7 @@ impl SchedulePanel {
                 } else {
                     model.pending = None;
                 }
-                self.render_week(&model, true);
+                self.render_week(&model, updated);
             }
             ScheduleEvent::Week(request, result) if model.pending == Some(request) => {
                 if model.state.finish_week(request, result) {
@@ -592,7 +885,7 @@ impl SchedulePanel {
                     {
                         self.work.save_week(visible.week.clone());
                     }
-                    self.render_week(&model, true);
+                    self.render_week(&model, model.state.week_error().is_none());
                 }
             }
             ScheduleEvent::PreferencesSaved(ok) => {
@@ -611,7 +904,9 @@ impl SchedulePanel {
         let query = get_text(self.query, 256);
         let kind = self.category();
         let mut keys = HashSet::new();
-        model.rows = if query.trim().is_empty() {
+        model.rows = if let Some(related) = &model.related {
+            related_targets(&related.name, related.kind, model.state.search_results())
+        } else if query.trim().is_empty() {
             model
                 .profile
                 .matching_favorites("", kind)
@@ -686,6 +981,8 @@ impl SchedulePanel {
             "Поиск на сервере… Локальные результаты доступны."
         } else if model.state.search_error().is_some() {
             "Сервер недоступен. Повторите поиск."
+        } else if model.related.is_some() && model.rows.len() > 1 {
+            "Выберите нужное расписание."
         } else if !query.trim().is_empty() && model.rows.is_empty() {
             "Ничего не найдено."
         } else {
@@ -734,10 +1031,10 @@ impl SchedulePanel {
         }
     }
 
-    fn render_week(&self, model: &Model, update_text: bool) {
+    fn render_week(&self, model: &Model, update_grid: bool) {
         let selected = model.profile.selected();
         let pending = model.state.week_pending();
-        for button in [self.previous, self.today, self.next] {
+        for button in [self.previous, self.today, self.next, self.pick_date] {
             enable(button, selected.is_some());
         }
         enable(self.refresh, selected.is_some() && !pending);
@@ -767,41 +1064,34 @@ impl SchedulePanel {
             (None, _, true) => "Расписание недоступно. Нажмите «Обновить».",
             _ => "Выберите группу, преподавателя или аудиторию.",
         };
-        set(self.week_status, status);
-        if update_text {
-            let mut lines = Vec::new();
-            if let Some(visible) = visible {
-                let mut lessons = 0;
-                for day in &visible.week.days {
-                    if day.lessons.is_empty() {
-                        continue;
-                    }
-                    lines.push(day.date.to_string());
-                    for lesson in &day.lessons {
-                        if lessons >= 150 {
-                            break;
-                        }
-                        lines.push(format!(
-                            "{}–{}  {}  {}  {}",
-                            lesson.start,
-                            lesson.end,
-                            single_line(&lesson.name),
-                            single_line(&lesson.kind),
-                            single_line(&lesson.room)
-                        ));
-                        lessons += 1;
-                    }
-                    if lessons >= 150 {
-                        lines.push("Показаны первые 150 занятий.".into());
-                        break;
-                    }
-                    lines.push(String::new());
-                }
-                if lines.is_empty() {
-                    lines.push("На этой неделе занятий нет.".into());
-                }
-            }
-            set(self.week_text, &lines.join("\r\n"));
+        let label = if let Some(visible) = visible {
+            let source = if visible.source == ScheduleSource::Cache {
+                "Кэш"
+            } else {
+                "Сервер"
+            };
+            let freshness = visible.week.fetched_at_moscow().map_or_else(
+                || "время получения неизвестно".into(),
+                |at| {
+                    format!(
+                        "{:02}.{:02}.{} {:02}:{:02} МСК",
+                        at.day(),
+                        u8::from(at.month()),
+                        at.year(),
+                        at.hour(),
+                        at.minute()
+                    )
+                },
+            );
+            format!("{status}\r\n{source} · {freshness}")
+        } else {
+            status.into()
+        };
+        set(self.week_status, &label);
+        if update_grid {
+            self.grid
+                .render(visible.map(|visible| &visible.week), &model.profile);
+            self.update_clock_timer();
         }
     }
 }
@@ -848,6 +1138,83 @@ mod tests {
     use std::ptr::null_mut;
     use windows_sys::Win32::Graphics::Gdi::{DT_CALCRECT, DT_WORDBREAK, DeleteObject, DrawTextW};
     use windows_sys::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo};
+
+    #[test]
+    fn old_related_results_do_not_replace_explicit_week_or_target_navigation() {
+        unsafe {
+            let worker = crate::work::Worker::new(std::env::temp_dir()).unwrap();
+            let window = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                800,
+                600,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!window.is_null());
+            let panel = SchedulePanel::create(window, worker.schedule(|| {}).unwrap()).unwrap();
+            let target = |id, kind, name: &str| Target {
+                id,
+                kind,
+                name: name.into(),
+                description: String::new(),
+            };
+            let initial = target(1, TargetType::Group, "Fixture group");
+            let room = target(2, TargetType::Room, "Fixture room");
+            let alternate = target(3, TargetType::Group, "Other group");
+            let lecturer = target(4, TargetType::Lecturer, "Fixture Instructor");
+            let week = WeekStart::current_moscow();
+            let request = {
+                let mut model = panel.model.borrow_mut();
+                model.ready = true;
+                model.profile.select(initial.clone());
+                model.week = Some(week);
+                model.related = Some(RelatedSchedule {
+                    name: room.name.clone(),
+                    kind: room.kind,
+                    week,
+                });
+                let Model { state, profile, .. } = &mut *model;
+                state
+                    .begin_search(&room.name, Some(room.kind), profile)
+                    .unwrap()
+            };
+            panel.command(NEXT, 0);
+            panel.receive(ScheduleEvent::Search(request, Ok(vec![room.clone()])));
+            assert_eq!(panel.model.borrow().profile.selected(), Some(&initial));
+            assert_eq!(panel.model.borrow().week, week.offset(1));
+
+            let request = {
+                let mut model = panel.model.borrow_mut();
+                model.related = Some(RelatedSchedule {
+                    name: lecturer.name.clone(),
+                    kind: lecturer.kind,
+                    week,
+                });
+                let Model { state, profile, .. } = &mut *model;
+                state
+                    .begin_search(&lecturer.name, Some(lecturer.kind), profile)
+                    .unwrap()
+            };
+            {
+                let mut model = panel.model.borrow_mut();
+                model.rows = vec![alternate.clone()];
+                let label = wide(&alternate.name);
+                SendMessageW(panel.results, LB_ADDSTRING, 0, label.as_ptr() as LPARAM);
+                SendMessageW(panel.results, LB_SETCURSEL, 0, 0);
+            }
+            panel.command(OPEN, 0);
+            panel.receive(ScheduleEvent::Search(request, Ok(vec![lecturer])));
+            assert_eq!(panel.model.borrow().profile.selected(), Some(&alternate));
+            DestroyWindow(window);
+        }
+    }
 
     #[test]
     fn native_controls_fit_the_schedule_at_96_and_192_dpi_after_resize() {

@@ -1,7 +1,8 @@
 param(
     [string]$Executable = 'target/release/mpei-lite-win.exe',
     [switch]$Profile,
-    [switch]$ScheduleProfile
+    [switch]$ScheduleProfile,
+    [ValidateRange(1, 600)][int]$ScheduleIdleSeconds = 5
 )
 
 $ErrorActionPreference = 'Stop'
@@ -153,10 +154,10 @@ public static class DesktopSmoke
         }
         return count;
     }
-    public static long Send(IntPtr hwnd, uint msg, int wp = 0)
+    public static long Send(IntPtr hwnd, uint msg, int wp = 0, int lp = 0)
     {
         IntPtr result;
-        if (SendMessageTimeout(hwnd, msg, (IntPtr)wp, IntPtr.Zero, 2, 1000, out result) == IntPtr.Zero)
+        if (SendMessageTimeout(hwnd, msg, (IntPtr)wp, (IntPtr)lp, 2, 1000, out result) == IntPtr.Zero)
             throw new Exception("Window did not respond within 1000 ms: " + msg);
         return result.ToInt64();
     }
@@ -229,8 +230,7 @@ function Stop-Desktop {
     Assert ($app.WaitForExit(5000) -and $app.ExitCode -eq 0) 'Application did not close normally'
 }
 
-function Open-Settings {
-    [void][DesktopSmoke]::Send($window, 0x0111, 100)
+function Find-DesktopDialog([int]$ControlId) {
     Wait-Until {
         $candidate = [IntPtr]::Zero
         do {
@@ -238,12 +238,18 @@ function Open-Settings {
             if ($candidate -ne [IntPtr]::Zero) {
                 $ownerPid = 0
                 [void][DesktopSmoke]::GetWindowThreadProcessId($candidate, [ref]$ownerPid)
-                if ($ownerPid -eq $app.Id -and [DesktopSmoke]::GetDlgItem($candidate, 103) -ne [IntPtr]::Zero) {
+                if ($ownerPid -eq $app.Id -and [DesktopSmoke]::IsWindowVisible($candidate) -and
+                    [DesktopSmoke]::GetDlgItem($candidate, $ControlId) -ne [IntPtr]::Zero) {
                     return $candidate
                 }
             }
         } while ($candidate -ne [IntPtr]::Zero)
-    } 'Native settings dialog did not open'
+    } "Native dialog with control $ControlId did not open"
+}
+
+function Open-Settings {
+    [void][DesktopSmoke]::Send($window, 0x0111, 100)
+    Find-DesktopDialog 103
 }
 
 function Schedule-Control([int]$Id) {
@@ -254,6 +260,13 @@ function Schedule-Control([int]$Id) {
 
 function Schedule-Click([int]$Id) {
     [void][DesktopSmoke]::Send((Schedule-Control $Id), 0x00F5)
+}
+
+function Show-ScheduleSearch {
+    if (![DesktopSmoke]::IsWindowVisible((Schedule-Control 200))) {
+        Schedule-Click 218
+    }
+    Assert ([DesktopSmoke]::IsWindowVisible((Schedule-Control 200))) 'Search panel did not open'
 }
 
 function Write-ScheduleFixture([string]$Root, [string]$NorthDescription) {
@@ -277,19 +290,101 @@ function Write-ScheduleFixture([string]$Root, [string]$NorthDescription) {
         $start = $monday.AddDays($offset)
         $key = $start.ToString('yyyy-MM-dd', $culture)
         $lesson = @{ name = $(if ($offset -eq 0) { 'Cached algebra' } else { 'Historical algebra' });
-            kind = 'lab'; start = '13:45'; end = '15:20'; room = 'Synthetic room'; lecturer = ''; groups = @() }
+            kind = 'lab'; start = '09:20'; end = '10:55'; room = 'Synthetic room';
+            lecturer = 'Synthetic Instructor'; groups = @('Synthetic group') }
         $days = @(foreach ($day in 0..6) {
             $items = @()
-            if ($day -eq 0) { $items = @($lesson) }
+            if ($day -eq 0) {
+                $items = @($lesson)
+                if ($offset -eq 0) {
+                    $items += @{ name = 'Parallel optics'; kind = 'lecture'; start = '09:20'; end = '10:55'; room = 'Room 2'; lecturer = ''; groups = @() }
+                    $items += @{ name = 'Off-slot consultation'; kind = ''; start = '10:30'; end = '10:50'; room = ''; lecturer = ''; groups = @() }
+                }
+            }
+            if ($offset -eq 0 -and $day -eq 1) {
+                $items = @(@{ name = 'Tuesday exercise'; kind = 'practice'; start = '09:20'; end = '10:55'; room = ''; lecturer = ''; groups = @() })
+            }
+            if ($offset -eq 0 -and $day -eq 6) {
+                $items = @(@{ name = 'Sunday seminar'; kind = 'practice'; start = '20:30'; end = '22:05'; room = ''; lecturer = ''; groups = @() })
+            }
             @{ date = $start.AddDays($day).ToString('yyyy-MM-dd', $culture); lessons = $items }
         })
-        @{ version = 1; data = @{ target = $group; week = $key; days = $days; fetched_at_ms = 42 } } |
+        @{ version = 1; data = @{ target = $group; week = $key; days = $days; fetched_at_ms = 1796083200000 } } |
             ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $Root "weeks/group-321-$key.json") -Encoding ASCII
     }
 }
 
-function Assert-WeekText([string]$Expected) {
-    [void](Wait-Until { [DesktopSmoke]::ReadText((Schedule-Control 208)).Contains($Expected) } "Schedule did not render $Expected")
+function Assert-Timetable([int]$Rows, [int]$Columns) {
+    $grid = Schedule-Control 208
+    Assert ([DesktopSmoke]::FindClass($window, [IntPtr]::Zero, 'SysListView32') -eq $grid) 'The weekly timetable is not a native report ListView'
+    $header = [IntPtr][DesktopSmoke]::Send($grid, 0x101F) # LVM_GETHEADER
+    Assert ($header -ne [IntPtr]::Zero) 'Timetable is missing its native column header'
+    try {
+        [void](Wait-Until {
+            [DesktopSmoke]::IsWindowVisible($grid) -and [DesktopSmoke]::Send($grid, 0x1004) -eq $Rows -and
+                [DesktopSmoke]::Send($header, 0x1200) -eq $Columns
+        } "Timetable did not render $Rows rows and $Columns columns")
+    } catch {
+        $actualRows = [DesktopSmoke]::Send($grid, 0x1004)
+        $actualColumns = [DesktopSmoke]::Send($header, 0x1200)
+        $status = [DesktopSmoke]::ReadText((Schedule-Control 214))
+        $active = [DesktopSmoke]::ReadText((Schedule-Control 213))
+        throw "$_. Observed $actualRows rows, $actualColumns columns. Target/week: $active. Status: $status. Call site: $($_.ScriptStackTrace)"
+    }
+}
+
+function Open-WeekPicker {
+    Assert ([DesktopSmoke]::PostMessage($window, 0x0111, [IntPtr]217, [IntPtr]::Zero)) 'Could not open the week picker'
+    Find-DesktopDialog 301
+}
+
+function Close-ScheduleDialog([IntPtr]$Dialog, [int]$Action) {
+    [void][DesktopSmoke]::Send($Dialog, 0x0111, $Action)
+    [void](Wait-Until { ![DesktopSmoke]::IsWindowVisible($Dialog) } 'The Schedule dialog did not close')
+}
+
+function Open-FirstLesson([ValidateSet("Monday", "Parallel", "Tuesday", "OffSlot", "Sunday")][string]$Cell = "Monday") {
+    # Select the first Monday cell by its header boundary, then activate it using Enter.
+    $grid = Schedule-Control 208
+    [void][DesktopSmoke]::Send($grid, 0x1014, -4096, -4096) # LVM_SCROLL back to the first cell.
+    $header = [IntPtr][DesktopSmoke]::Send($grid, 0x101F)
+    $gridRect = New-Object DesktopSmoke+Rect
+    $headerRect = New-Object DesktopSmoke+Rect
+    $oldDpi = [DesktopSmoke]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    try {
+        Assert ([DesktopSmoke]::GetWindowRect($grid, [ref]$gridRect)) 'Could not locate the timetable'
+        Assert ([DesktopSmoke]::GetWindowRect($header, [ref]$headerRect)) 'Could not locate the timetable header'
+    } finally {
+        [void][DesktopSmoke]::SetThreadDpiAwarenessContext($oldDpi)
+    }
+    $x = 10 + [DesktopSmoke]::Send($grid, 0x101D) # LVM_GETCOLUMNWIDTH, period gutter
+    $y = 8 + $headerRect.Bottom - $gridRect.Top
+    $point = [IntPtr](($y -shl 16) -bor $x)
+    Assert ([DesktopSmoke]::PostMessage($grid, 0x0201, [IntPtr]1, $point)) 'Could not select the first lesson'
+    Assert ([DesktopSmoke]::PostMessage($grid, 0x0202, [IntPtr]::Zero, $point)) 'Could not release the timetable click'
+    [void](Wait-Until { [DesktopSmoke]::Send($grid, 0x100C, -1, 1) -eq 0 } 'The first row did not get focus')
+    if ($Cell -eq 'Tuesday') {
+        Assert ([DesktopSmoke]::PostMessage($grid, 0x0100, [IntPtr]0x27, [IntPtr]::Zero)) 'Could not move right to Tuesday'
+    } elseif ($Cell -in @('OffSlot', 'Sunday')) {
+        Assert ([DesktopSmoke]::PostMessage($grid, 0x0100, [IntPtr]0x28, [IntPtr]::Zero)) 'Could not move down to the next start time'
+        [void](Wait-Until { [DesktopSmoke]::Send($grid, 0x100C, -1, 1) -eq 1 } 'Down did not focus the off-slot row')
+        if ($Cell -eq 'Sunday') {
+            Assert ([DesktopSmoke]::PostMessage($grid, 0x0100, [IntPtr]0x25, [IntPtr]::Zero)) 'Could not wrap left to Sunday'
+            [void](Wait-Until { [DesktopSmoke]::Send($grid, 0x100C, -1, 1) -eq 7 } 'Left did not wrap to Sunday period 7')
+        }
+    }
+    Assert ([DesktopSmoke]::PostMessage($grid, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)) 'Could not activate the selected lesson'
+    if ($Cell -in @('Monday', 'Parallel')) {
+        $picker = Find-DesktopDialog 309
+        $list = [DesktopSmoke]::GetDlgItem($picker, 309)
+        Assert ([DesktopSmoke]::Send($list, 0x018B) -eq 2) 'The slot picker must contain both simultaneous lessons'
+        if ($Cell -eq 'Parallel') {
+            [void][DesktopSmoke]::Send($list, 0x0100, 0x28) # Down selects the second lesson.
+            Assert ([DesktopSmoke]::Send($list, 0x0188) -eq 1) 'Down did not select the second lesson in the native list'
+        }
+        Assert ([DesktopSmoke]::PostMessage($list, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)) 'Could not open the highlighted lesson'
+    }
+    Find-DesktopDialog 302
 }
 
 function Test-ScheduleResize {
@@ -300,6 +395,8 @@ function Test-ScheduleResize {
         $dpi = [DesktopSmoke]::GetDpiForWindow($window)
         $original = New-Object DesktopSmoke+Rect
         Assert ([DesktopSmoke]::GetWindowRect($window, [ref]$original)) 'Could not read the initial window rectangle'
+        $wasSearchVisible = [DesktopSmoke]::IsWindowVisible((Schedule-Control 200))
+        Show-ScheduleSearch
         $listHeight = 0
         # The first size is the shell's minimum track size; the second must grow the results list.
         foreach ($size in @(@{ Width = 620; Height = 450 }, @{ Width = 760; Height = 540 })) {
@@ -309,7 +406,7 @@ function Test-ScheduleResize {
             $frame = New-Object DesktopSmoke+Rect
             Assert ([DesktopSmoke]::GetWindowRect($window, [ref]$frame)) 'Could not read the resized window rectangle'
             Assert (($frame.Right - $frame.Left -eq $width) -and ($frame.Bottom - $frame.Top -eq $height)) 'Schedule window did not reach the requested size'
-            foreach ($id in @(200, 201, 202, 203, 206, 207, 208, 215)) {
+            foreach ($id in @(200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 213, 214, 215, 216, 217, 218)) {
                 $control = New-Object DesktopSmoke+Rect
                 Assert ([DesktopSmoke]::GetWindowRect((Schedule-Control $id), [ref]$control)) "Could not read Schedule control $id"
                 Assert ($control.Left -ge $frame.Left -and $control.Top -ge $frame.Top -and
@@ -322,11 +419,40 @@ function Test-ScheduleResize {
                 }
             }
         }
+        $narrowGrid = New-Object DesktopSmoke+Rect
+        [void][DesktopSmoke]::GetWindowRect((Schedule-Control 208), [ref]$narrowGrid)
+        Schedule-Click 218
+        $wideGrid = New-Object DesktopSmoke+Rect
+        [void][DesktopSmoke]::GetWindowRect((Schedule-Control 208), [ref]$wideGrid)
+        Assert (($wideGrid.Right - $wideGrid.Left) -gt ($narrowGrid.Right - $narrowGrid.Left)) 'Hiding search did not expand the timetable'
+        if ($wasSearchVisible) { Show-ScheduleSearch }
         Assert ([DesktopSmoke]::MoveWindow($window, $original.Left, $original.Top,
             ($original.Right - $original.Left), ($original.Bottom - $original.Top), $true)) 'Could not restore the Schedule window size'
         "Schedule resize smoke passed at ${dpi} DPI."
     } finally {
         [void][DesktopSmoke]::SetThreadDpiAwarenessContext($previousDpiContext)
+    }
+}
+
+function Measure-ResizeRoundTrips {
+    $oldDpi = [DesktopSmoke]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    Assert ($oldDpi -ne [IntPtr]::Zero) 'Could not set the responsiveness probe DPI context'
+    try {
+        $frame = New-Object DesktopSmoke+Rect
+        Assert ([DesktopSmoke]::GetWindowRect($window, [ref]$frame)) 'Could not read the original responsiveness probe bounds'
+        $width = $frame.Right - $frame.Left
+        $height = $frame.Bottom - $frame.Top
+        $step = [int]([DesktopSmoke]::GetDpiForWindow($window) / 2)
+        foreach ($index in 1..16) {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            Assert ([DesktopSmoke]::MoveWindow($window, $frame.Left, $frame.Top,
+                ($width + ($index % 2) * $step), $height, $true)) 'Could not resize the loaded timetable spot check'
+            [void][DesktopSmoke]::Send($window, 0x0000) # WM_NULL, with a bounded native send
+            $timer.Stop()
+            [Math]::Round($timer.Elapsed.TotalMilliseconds, 2)
+        }
+    } finally {
+        [void][DesktopSmoke]::SetThreadDpiAwarenessContext($oldDpi)
     }
 }
 
@@ -344,25 +470,73 @@ function Test-NativeSchedule {
         $listener.Start()
         $env:HTTPS_PROXY = "http://127.0.0.1:$($listener.LocalEndpoint.Port)"
         $env:NO_PROXY = ''
+        $cachedTimer = [Diagnostics.Stopwatch]::StartNew()
         Start-Desktop
-        Assert-WeekText 'Cached algebra'
+        Assert-Timetable 8 8 # Seven standard periods and an off-slot row; Sunday is populated.
+        $cachedTimer.Stop()
+        $firstTimetable = [pscustomobject]@{ shell_ms = $launchTimer.ElapsedMilliseconds; cached_week_ms = $cachedTimer.ElapsedMilliseconds }
         [void](Wait-Until { $listener.Pending() } 'The asynchronous refresh never opened its HTTPS proxy connection')
         $socket = $listener.AcceptTcpClient()
         Assert (![DesktopSmoke]::IsWindowEnabled((Schedule-Control 209))) 'Only refresh should be pending'
         Assert (([DesktopSmoke]::ReadText((Schedule-Control 213))).Contains('Alias A')) 'Selected target or favorite alias did not restore'
+        $cacheSource = -join (@(0x041A, 0x044D, 0x0448) | ForEach-Object { [char]$_ })
+        $moscowTime = -join (@(0x041C, 0x0421, 0x041A) | ForEach-Object { [char]$_ })
+        $weekStatus = [DesktopSmoke]::ReadText((Schedule-Control 214))
+        Assert ($weekStatus.Contains($cacheSource) -and $weekStatus.Contains($moscowTime)) 'Cached timetable freshness/source is missing'
+        $resizeRoundTrips = if ($ScheduleProfile) { @(Measure-ResizeRoundTrips) }
+        Show-ScheduleSearch
         Assert ([DesktopSmoke]::IsWindowEnabled((Schedule-Control 202))) 'Search blocked during network refresh'
         Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 2) 'Favorites and recents were not restored or deduplicated'
-        Schedule-Click 210
-        Assert-WeekText 'Historical algebra'
+
+        $weekBefore = [DesktopSmoke]::ReadText((Schedule-Control 213))
+        $picker = Open-WeekPicker
+        $calendar = [DesktopSmoke]::GetDlgItem($picker, 301)
+        [void][DesktopSmoke]::Send($calendar, 0x0100, 0x22) # Page Down browses the next month.
+        Assert (([DesktopSmoke]::ReadText((Schedule-Control 213)) -eq $weekBefore) -and !$listener.Pending()) 'Calendar browsing started a week change'
+        Close-ScheduleDialog $picker 2
+        Assert-Timetable 8 8
+        $picker = Open-WeekPicker
+        $calendar = [DesktopSmoke]::GetDlgItem($picker, 301)
+        foreach ($day in 1..7) { [void][DesktopSmoke]::Send($calendar, 0x0100, 0x25) } # Previous Monday.
+        Close-ScheduleDialog $picker 1
+        Assert-Timetable 7 7
         # Old current-week completion must not replace the historical view.
         $socket.Close()
         $socket = $null
         [DesktopSmoke]::RejectProxyConnections($listener)
-        Assert-WeekText 'Historical algebra'
+        Assert-Timetable 7 7
+        Schedule-Click 212
+        Assert-Timetable 8 8
+        Schedule-Click 210
+        Assert-Timetable 7 7
         Schedule-Click 211
-        Assert-WeekText 'Cached algebra'
+        Assert-Timetable 8 8
         [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209)) } 'Offline retry did not become available' 12000)
-        Assert-WeekText 'Cached algebra'
+        Assert-Timetable 8 8
+
+        $details = Open-FirstLesson
+        $detailsText = [DesktopSmoke]::ReadText([DesktopSmoke]::GetDlgItem($details, 302))
+        foreach ($value in @('Cached algebra', 'Synthetic room', 'Synthetic Instructor', 'Synthetic group', '09:20', '10:55')) {
+            Assert ($detailsText.Contains($value)) "Lesson details missing $value"
+        }
+        [DesktopSmoke]::WriteText([DesktopSmoke]::GetDlgItem($details, 303), 'Algebra alias')
+        Close-ScheduleDialog $details 304
+        Assert-Timetable 8 8
+        foreach ($choice in @(
+            @{ Cell = 'Parallel'; Name = 'Parallel optics' },
+            @{ Cell = 'Tuesday'; Name = 'Tuesday exercise' },
+            @{ Cell = 'OffSlot'; Name = 'Off-slot consultation' },
+            @{ Cell = 'Sunday'; Name = 'Sunday seminar' }
+        )) {
+            $details = Open-FirstLesson $choice.Cell
+            Assert (([DesktopSmoke]::ReadText([DesktopSmoke]::GetDlgItem($details, 302))).Contains($choice.Name)) "Keyboard did not open $($choice.Name)"
+            Close-ScheduleDialog $details 2
+            if ($choice.Cell -eq 'Parallel') {
+                $picker = Find-DesktopDialog 309
+                Assert ([DesktopSmoke]::Send([DesktopSmoke]::GetDlgItem($picker, 309), 0x0188) -eq 1) 'Returning to the list lost its selection'
+                Close-ScheduleDialog $picker 2
+            }
+        }
 
         [DesktopSmoke]::WriteText((Schedule-Control 200), 'Duplicate room')
         Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 2) 'Same-name targets should remain distinct'
@@ -387,26 +561,33 @@ function Test-NativeSchedule {
         Schedule-Click 207
         # Close immediately to exercise the FIFO persistence barrier.
         Stop-Desktop
+        Assert ((Get-Content -LiteralPath (Join-Path $root 'profile.json') -Raw).Contains('Algebra alias')) 'Subject alias did not survive close'
         Start-Desktop
-        Assert-WeekText 'Cached algebra'
+        Assert-Timetable 8 8
         Assert (([DesktopSmoke]::ReadText((Schedule-Control 213))).Contains('Alias B')) 'Custom name did not survive close and restart'
         [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209)) } 'The refresh action did not recover after restart')
-        [void][DesktopSmoke]::Send((Schedule-Control 203), 0x0186, 1) # LB_SETCURSEL.
-        Schedule-Click 204
+        $details = Open-FirstLesson
+        Assert (([DesktopSmoke]::ReadText([DesktopSmoke]::GetDlgItem($details, 303))) -eq 'Algebra alias') 'Subject alias did not restore in lesson details'
+        Close-ScheduleDialog $details 307
         [void](Wait-Until {
             ([DesktopSmoke]::ReadText((Schedule-Control 213))).Contains('Synthetic room') -and
             [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209))
         } 'Uncached offline target did not expose a retry')
-        Assert (([DesktopSmoke]::ReadText((Schedule-Control 208))).Length -eq 0) 'Uncached target displayed the old target week'
-        [void][DesktopSmoke]::Send((Schedule-Control 203), 0x0186, 0)
+        Assert (([DesktopSmoke]::Send((Schedule-Control 208), 0x1004)) -eq 0) 'Uncached target displayed the old target week'
+        Show-ScheduleSearch
+        [void][DesktopSmoke]::Send((Schedule-Control 201), 0x014E, 1) # Switch from rooms back to groups.
+        [void][DesktopSmoke]::Send($window, 0x0111, (201 + 65536)) # CBN_SELCHANGE.
+        [DesktopSmoke]::WriteText((Schedule-Control 200), 'Alias B')
+        Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 1) 'Group favorite was not found after leaving a room schedule'
+        [void][DesktopSmoke]::Send((Schedule-Control 203), 0x0186, 0) # LB_SETCURSEL.
         Schedule-Click 204
-        Assert-WeekText 'Cached algebra'
+        Assert-Timetable 8 8
         Stop-Desktop
         if ($ScheduleProfile) {
             $samples = @(foreach ($iteration in 1..5) {
                 $cachedTimer = [Diagnostics.Stopwatch]::StartNew()
                 Start-Desktop
-                Assert-WeekText 'Cached algebra'
+                Assert-Timetable 8 8
                 $cachedTimer.Stop()
                 [pscustomobject]@{ shell_ms = $launchTimer.ElapsedMilliseconds; cached_week_ms = $cachedTimer.ElapsedMilliseconds }
                 [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209)) } 'Profiling refresh did not settle')
@@ -415,23 +596,28 @@ function Test-NativeSchedule {
             $app.Refresh()
             $cpu = $app.TotalProcessorTime
             $idle = [Diagnostics.Stopwatch]::StartNew()
-            Start-Sleep -Seconds 5
+            Start-Sleep -Seconds $ScheduleIdleSeconds
             $app.Refresh()
             $idle.Stop()
-            'Schedule release profile (warm OS cache, offline proxy, synthetic week):'
+            'Timetable release profile (offline proxy, synthetic week, OS cache not flushed):'
             [pscustomobject]@{
                 executable_bytes = (Get-Item -LiteralPath $executablePath).Length
                 dpi = [DesktopSmoke]::GetDpiForWindow($window)
+                first_seeded_launch = $firstTimetable
                 samples = $samples
+                resize_roundtrip_ms_while_refresh_held = $resizeRoundTrips
                 private_working_set_bytes = [DesktopSmoke]::PrivateWorkingSet($app.Handle)
                 total_working_set_bytes = $app.WorkingSet64
                 idle_ms = $idle.ElapsedMilliseconds
                 idle_cpu_ms = ($app.TotalProcessorTime - $cpu).TotalMilliseconds
+                threads = $app.Threads.Count
+                handles = $app.HandleCount
             } | ConvertTo-Json -Depth 4 -Compress
             Stop-Desktop
         }
         Start-Desktop
-        Assert-WeekText 'Cached algebra'
+        Assert-Timetable 8 8
+        Show-ScheduleSearch
         $originalProfile = Join-Path $root 'profile.json'
         $previousProfile = Join-Path $root 'profile-before-failure.json'
         Move-Item -LiteralPath $originalProfile -Destination $previousProfile

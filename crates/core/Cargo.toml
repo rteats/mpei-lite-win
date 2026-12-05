@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 time = { version = "0.3", default-features = false, features = ["serde-human-readable"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls-no-alpn"] }
 tokio = { version = "1", features = ["macros", "time"] }

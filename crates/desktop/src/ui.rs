@@ -1,9 +1,11 @@
 use crate::work::{COMMIT, Command, Event, VERSION, Worker};
 mod placement;
 mod schedule;
+mod timetable;
+mod timetable_dialogs;
 
 use crate::schedule_work::ScheduleEvent;
-use schedule::SchedulePanel;
+use schedule::{MOSCOW_CLOCK_TIMER, SchedulePanel};
 
 use mpei_core::{Settings, SettingsStatus, Stage, WindowPlacement, millis};
 use placement::{capture_placement, restore_placement};
@@ -124,7 +126,7 @@ pub fn run() -> bool {
         };
         let common = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_TAB_CLASSES,
+            dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_DATE_CLASSES,
         };
         if InitCommonControlsEx(&common) == 0 {
             return false;
@@ -569,17 +571,23 @@ impl Ui {
             if message.message != WM_KEYDOWN {
                 return false;
             }
-            if self.selected.get() == 0
-                && !self.closing.get()
-                && message.wParam == VK_RETURN as usize
-                && self.schedule.enter()
-            {
-                return true;
+            if self.selected.get() == 0 && !self.closing.get() {
+                if message.wParam == VK_RETURN as usize && self.schedule.enter() {
+                    return true;
+                }
+                if GetKeyState(VK_CONTROL as i32) >= 0
+                    && self.schedule.navigate_grid(message.wParam)
+                {
+                    return true;
+                }
             }
             if GetKeyState(VK_CONTROL as i32) >= 0 {
                 return false;
             }
             match message.wParam {
+                0x43 if self.selected.get() == 0 && !self.closing.get() => {
+                    return self.schedule.copy_lesson();
+                }
                 0x31..=0x33 => {
                     self.select(message.wParam - 0x31);
                     SetFocus(self.tab);
@@ -634,11 +642,26 @@ unsafe extern "system" fn window_proc(
             SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
             return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
         }
+        if message == WM_NOTIFY
+            && let Some(result) = UI.with(|slot| {
+                let ui = slot.get()?;
+                ui.schedule.grid_notice(lparam, !ui.closing.get())
+            })
+        {
+            return result;
+        }
         let handled = UI.with(|slot| {
             let Some(ui) = slot.get() else { return false };
             match message {
-                WM_SIZE => ui.layout(),
+                WM_SIZE => {
+                    if wparam != SIZE_MINIMIZED as WPARAM {
+                        ui.layout();
+                    }
+                    ui.schedule.update_clock_timer();
+                }
                 WM_TIMER if wparam == STARTUP_TIMER => ui.show_initial(None),
+                WM_TIMER if wparam == MOSCOW_CLOCK_TIMER => ui.schedule.tick_clock(),
+                WM_TIMECHANGE => ui.schedule.tick_clock(),
                 WM_DPICHANGED => {
                     let rect = &*(lparam as *const RECT);
                     ui.update_font();

@@ -4,16 +4,26 @@ mod http;
 mod search;
 mod state;
 mod store;
+mod timetable;
 mod wire;
 
 pub use http::{ScheduleHttp, search_urls, week_url};
-pub use search::{Favorite, ScheduleProfile, rank_targets, should_query_server};
+pub use search::{Favorite, ScheduleProfile, rank_targets, related_targets, should_query_server};
 pub use state::{ScheduleState, SearchRequest, WeekRequest};
 pub use store::ScheduleStore;
+pub use timetable::{
+    MoscowScheduleTime, TimetableDirection, TimetableRow, lesson_period, next_timetable_slot,
+    timetable_rows,
+};
 pub use wire::{RemoteError, parse_search, parse_week};
 
 use serde::{Deserialize, Serialize};
-use time::{Date, Duration, OffsetDateTime, Time, UtcOffset, Weekday};
+use time::{Date, Duration, Month, OffsetDateTime, Time, UtcOffset, Weekday};
+
+const MOSCOW_OFFSET: UtcOffset = match UtcOffset::from_hms(3, 0, 0) {
+    Ok(offset) => offset,
+    Err(_) => panic!("invalid Moscow offset"),
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,10 +119,18 @@ impl WeekStart {
             .expect("date outside representable timetable weeks")
     }
 
+    /// Round a confirmed date from the timetable picker to its Monday.
+    pub fn from_calendar_date(year: i32, month: u8, day: u8) -> Option<Self> {
+        if !(2000..=2100).contains(&year) {
+            return None;
+        }
+        let date = Date::from_calendar_date(year, Month::try_from(month).ok()?, day).ok()?;
+        Some(Self::containing(date))
+    }
+
     /// The modern university timetable uses Moscow UTC+03:00, not the host timezone.
     pub fn at_moscow(instant: OffsetDateTime) -> Self {
-        let moscow = UtcOffset::from_hms(3, 0, 0).expect("valid Moscow offset");
-        Self::containing(instant.to_offset(moscow).date())
+        Self::containing(instant.to_offset(MOSCOW_OFFSET).date())
     }
 
     pub fn current_moscow() -> Self {
@@ -184,6 +202,16 @@ impl ScheduleWeek {
         }
     }
 
+    /// The time the displayed week was retrieved, independent of the desktop timezone.
+    pub fn fetched_at_moscow(&self) -> Option<OffsetDateTime> {
+        if self.fetched_at_ms == 0 {
+            return None;
+        }
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(self.fetched_at_ms) * 1_000_000)
+            .ok()?
+            .checked_to_offset(MOSCOW_OFFSET)
+    }
+
     fn usable(&self) -> bool {
         self.target.usable()
             && self.days.len() == 7
@@ -241,20 +269,4 @@ fn parse_calendar_date(value: &str, separator: u8) -> Option<Date> {
     }
     let month = time::Month::try_from(value[5..7].parse::<u8>().ok()?).ok()?;
     Date::from_calendar_date(value[..4].parse().ok()?, month, value[8..].parse().ok()?).ok()
-}
-
-pub fn lesson_period(start: &str) -> Option<u8> {
-    let time = local_time(start)?;
-    [
-        (9, 20),
-        (11, 10),
-        (13, 45),
-        (15, 35),
-        (17, 20),
-        (18, 55),
-        (20, 30),
-    ]
-    .iter()
-    .position(|slot| *slot == (time.hour(), time.minute()))
-    .map(|index| index as u8 + 1)
 }

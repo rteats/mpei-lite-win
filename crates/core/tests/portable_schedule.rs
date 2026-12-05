@@ -115,6 +115,145 @@ fn schedule_wire_preserves_sunday_simultaneous_and_nonstandard_lessons() {
 }
 
 #[test]
+fn timetable_rows_keep_period_numbers_and_all_lessons_across_columns() {
+    let mut snapshot = sample_week(100);
+    let mut unspecified = snapshot.days[6].lessons[0].clone();
+    unspecified.start.clear();
+    snapshot.days[6].lessons.push(unspecified);
+
+    let mut same_time = snapshot.days[6].lessons[0].clone();
+    same_time.name = "Воскресная консультация".into();
+    same_time.start = "9:20".into();
+    same_time.end = "10:00".into();
+    snapshot.days[6].lessons.push(same_time);
+
+    let rows = timetable_rows(&snapshot);
+    assert_eq!(
+        rows.iter().filter_map(|row| row.period).collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6, 7]
+    );
+    assert_eq!(rows[0].start.as_deref(), Some("09:05"));
+    assert_eq!(rows[0].period, None);
+    assert_eq!(rows[0].lessons[0][0].name, "Нестандартное время");
+    assert_eq!(
+        rows[1].lessons[6]
+            .iter()
+            .map(|lesson| lesson.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Воскресный практикум", "Воскресная консультация"]
+    );
+    assert!(rows[1].lessons[0].is_empty());
+    let late = &rows[7];
+    assert_eq!(late.period, Some(7));
+    assert_eq!(late.start.as_deref(), Some("20:30"));
+    assert_eq!(
+        late.lessons[0]
+            .iter()
+            .map(|lesson| lesson.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Алгебра", "Эксперимент"]
+    );
+    assert_eq!(rows[8].start, None);
+    assert_eq!(rows[8].lessons[6][0].name, "Воскресный практикум");
+}
+
+#[test]
+fn subject_aliases_override_android_abbreviations_and_survive_restart() {
+    let temp = Temp::new();
+    let store = ScheduleStore::new(temp.0.clone());
+    fs::write(
+        temp.0.join("profile.json"),
+        br#"{"version":1,"data":{"selected":null,"favorites":[],"recent":[]}}"#,
+    )
+    .unwrap();
+    let mut profile = store.read_profile().unwrap();
+    let name = "Теоретические основы электротехники";
+    assert_eq!(profile.compact_subject(name), "ТОЭ");
+    assert_eq!(
+        profile.compact_subject("Математический анализ"),
+        "Мат. анализ"
+    );
+    assert_eq!(profile.compact_subject("Физика"), "Физика");
+    assert_eq!(
+        profile.compact_subject("Теория и практика электроприводов"),
+        "ТПЭ"
+    );
+    profile.set_subject_alias("  Теоретические  основы электротехники ", "  Электрика  ");
+    profile.set_subject_alias("Ёмкостный анализ １", "Ёмкость");
+    store.write_profile(&profile).unwrap();
+
+    let mut restored = store.read_profile().unwrap();
+    assert_eq!(restored.compact_subject(&name.to_uppercase()), "Электрика");
+    assert_eq!(
+        restored.subject_alias("Е\u{308}мкостный анализ 1"),
+        Some("Ёмкость")
+    );
+    restored.set_subject_alias(name, "  ");
+    store.write_profile(&restored).unwrap();
+    assert_eq!(store.read_profile().unwrap().compact_subject(name), "ТОЭ");
+}
+
+#[test]
+fn lesson_links_match_exact_initials_or_room_codes_without_guessing_an_id() {
+    let target = |id, name: &str, kind| Target {
+        id,
+        name: name.into(),
+        description: String::new(),
+        kind,
+    };
+    let first = target(1, "Иванов Иван Иванович", TargetType::Lecturer);
+    let second = target(2, "Иванов Игорь Ильич", TargetType::Lecturer);
+    let wrong = target(3, "Иванов Пётр Иванович", TargetType::Lecturer);
+    let room = target(1, "В-206", TargetType::Room);
+    let other_room = target(2, "В-206А", TargetType::Room);
+    let candidates = [
+        first.clone(),
+        first.clone(),
+        second.clone(),
+        wrong,
+        room.clone(),
+        other_room,
+    ];
+
+    assert_eq!(
+        related_targets("Иванов И.И.", TargetType::Lecturer, &candidates),
+        [first, second]
+    );
+    assert_eq!(
+        related_targets("B206", TargetType::Room, &candidates),
+        [room]
+    );
+    assert!(related_targets("В-20", TargetType::Room, &candidates).is_empty());
+    assert!(related_targets("  ", TargetType::Lecturer, &candidates).is_empty());
+}
+
+#[test]
+fn calendar_dates_pick_their_moscow_schedule_week() {
+    assert_eq!(
+        WeekStart::from_calendar_date(2027, 1, 3).unwrap().date(),
+        date(2026, 12, 28)
+    );
+    assert_eq!(
+        WeekStart::from_calendar_date(2027, 1, 4).unwrap().date(),
+        date(2027, 1, 4)
+    );
+    assert!(WeekStart::from_calendar_date(2026, 2, 29).is_none());
+    assert!(WeekStart::from_calendar_date(1999, 12, 31).is_none());
+    assert!(WeekStart::from_calendar_date(2101, 1, 1).is_none());
+}
+
+#[test]
+fn cached_snapshot_freshness_uses_moscow_time_and_ignores_invalid_stamps() {
+    let expected = OffsetDateTime::parse("1970-01-02T02:59:59.123+03:00", &Rfc3339).unwrap();
+    let timestamp = sample_week(86_399_123).fetched_at_moscow().unwrap();
+    assert_eq!(timestamp.date(), expected.date());
+    assert_eq!(timestamp.time(), expected.time());
+    assert_eq!(timestamp.offset(), expected.offset());
+    assert!(sample_week(0).fetched_at_moscow().is_none());
+    assert!(sample_week(u64::MAX).fetched_at_moscow().is_none());
+}
+
+#[test]
 fn sunday_utc_rolls_into_moscow_monday_and_retention_is_inclusive() {
     let before = OffsetDateTime::parse("2026-10-04T20:59:59Z", &Rfc3339).unwrap();
     let after = OffsetDateTime::parse("2026-10-04T21:00:00Z", &Rfc3339).unwrap();
@@ -427,4 +566,74 @@ fn former_week_snapshot_date_strings_are_still_compatible() {
     );
     json["week"] = serde_json::json!("2026-10-06");
     assert!(serde_json::from_value::<ScheduleWeek>(json).is_err());
+}
+
+#[test]
+fn current_day_and_progress_follow_moscow_instead_of_the_supplied_offset() {
+    use mpei_core::schedule::{Lesson, MoscowScheduleTime};
+    let week = WeekStart::from_calendar_date(2026, 12, 21).unwrap();
+    let lesson = Lesson {
+        name: "Synthetic consultation".into(),
+        start: "00:05".into(),
+        end: "00:25".into(),
+        kind: String::new(),
+        room: String::new(),
+        lecturer: String::new(),
+        groups: Vec::new(),
+    };
+    let sunday = week.date().previous_day().unwrap();
+    let at = |minute| {
+        MoscowScheduleTime::from_instant(sunday.with_hms(21, minute, 0).unwrap().assume_utc())
+    };
+    assert_eq!(at(15).day_in(week), Some(0));
+    assert_eq!(at(15).day_in(week.offset(-1).unwrap()), None);
+    assert_eq!(at(4).lesson_progress(week, 0, &lesson), None);
+    assert_eq!(at(5).lesson_progress(week, 0, &lesson), Some(0.0));
+    assert_eq!(at(15).lesson_progress(week, 0, &lesson), Some(0.5));
+    assert_eq!(at(25).lesson_progress(week, 0, &lesson), None);
+    assert_eq!(at(15).lesson_progress(week, 1, &lesson), None);
+    let midnight = sunday.with_hms(21, 15, 0).unwrap().assume_utc();
+    let across_date_line = midnight.to_offset(time::UtcOffset::from_hms(-8, 0, 0).unwrap());
+    let moscow = MoscowScheduleTime::from_instant(across_date_line);
+    assert_eq!(moscow.day_in(week), Some(0));
+    assert_eq!(moscow.lesson_progress(week, 0, &lesson), Some(0.5));
+    let mut invalid = lesson;
+    invalid.end = invalid.start.clone();
+    assert_eq!(at(15).lesson_progress(week, 0, &invalid), None);
+}
+
+#[test]
+fn directional_navigation_prefers_the_axis_before_falling_back_and_wraps() {
+    use TimetableDirection::{Down, Left, Right, Up};
+    let slots = [(0, 0), (0, 5), (1, 3), (2, 1), (2, 5), (7, 6), (7, 4)];
+    let step = |at, direction| next_timetable_slot(at, direction, slots);
+    assert_eq!(step((0, 0), Right), Some((0, 5)));
+    assert_eq!(step((0, 5), Right), Some((0, 0)));
+    assert_eq!(step((0, 0), Left), Some((0, 5)));
+    assert_eq!(step((0, 5), Down), Some((2, 5)));
+    assert_eq!(step((0, 5), Up), Some((2, 5)));
+    // No other lesson on this day: try the next period, then nearest day.
+    assert_eq!(step((1, 3), Down), Some((2, 1))); // equidistant: earlier day
+    assert_eq!(step((7, 6), Down), Some((0, 5)));
+    assert_eq!(step((1, 3), Up), Some((0, 5)));
+    // No other lesson in this period: try the next day, then nearest period.
+    assert_eq!(step((1, 3), Right), Some((7, 4)));
+    assert_eq!(step((1, 3), Left), Some((2, 1)));
+    assert_eq!(step((2, 4), Up), Some((7, 4))); // empty anchor, same axis
+}
+
+#[test]
+fn directional_navigation_terminates_on_empty_and_single_slot_weeks() {
+    use TimetableDirection::{Down, Left, Right, Up};
+    for direction in [Down, Left, Right, Up] {
+        assert_eq!(next_timetable_slot((0, 0), direction, []), None);
+        assert_eq!(
+            next_timetable_slot((4, 6), direction, [(4, 6)]),
+            Some((4, 6))
+        );
+        assert_eq!(
+            next_timetable_slot((0, 0), direction, [(4, 6)]),
+            Some((4, 6))
+        );
+    }
 }

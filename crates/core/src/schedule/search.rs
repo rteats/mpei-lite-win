@@ -1,6 +1,7 @@
+use super::timetable::{abbreviate_subject, subject_key};
 use super::{Target, TargetKey, TargetType};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 const INDEX_LIMIT: usize = 750;
 const RECENT_LIMIT: usize = 12;
@@ -48,6 +49,38 @@ fn compact_code(normalized: &str) -> String {
             'y' => 'у',
             _ => ch,
         })
+        .collect()
+}
+
+/// A lesson names its lecturer or room without an ID. Return only plausible
+/// exact candidates and leave any ambiguity for the user to resolve.
+pub fn related_targets(query: &str, kind: TargetType, candidates: &[Target]) -> Vec<Target> {
+    let normalized = normalize(&subject_key(query));
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let room_code = compact_code(&normalized);
+    let mut seen = HashSet::new();
+    candidates
+        .iter()
+        .filter(|target| target.kind == kind && target.usable())
+        .filter(|target| {
+            let name = normalize(&subject_key(&target.name));
+            match kind {
+                TargetType::Lecturer => {
+                    let mut full = name.split_whitespace();
+                    normalized.split_whitespace().all(|part| {
+                        full.next().is_some_and(|word| {
+                            part == word || (part.chars().count() == 1 && word.starts_with(part))
+                        })
+                    })
+                }
+                TargetType::Room => compact_code(&name) == room_code,
+                _ => false,
+            }
+        })
+        .filter(|target| seen.insert(target.key()))
+        .cloned()
         .collect()
 }
 
@@ -218,6 +251,8 @@ pub struct ScheduleProfile {
     selected: Option<Target>,
     favorites: Vec<Favorite>,
     recent: Vec<Target>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    subject_aliases: BTreeMap<String, String>,
     #[serde(default, skip_serializing)]
     // Read the original combined format, but no longer write it.
     pub(super) index: Vec<Target>,
@@ -232,6 +267,41 @@ impl ScheduleProfile {
     }
     pub fn recent(&self) -> &[Target] {
         &self.recent
+    }
+
+    pub fn subject_alias(&self, official_name: &str) -> Option<&str> {
+        self.subject_aliases
+            .get(&subject_key(official_name))
+            .map(String::as_str)
+            .filter(|alias| !alias.trim().is_empty())
+    }
+
+    /// An empty alias restores the automatic abbreviation for that subject.
+    pub fn set_subject_alias(&mut self, official_name: &str, alias: &str) {
+        let key = subject_key(official_name);
+        if key.is_empty() {
+            return;
+        }
+        let alias = alias.trim();
+        if alias.is_empty() {
+            self.subject_aliases.remove(&key);
+        } else {
+            let mut end = 0;
+            let mut units = 0;
+            for (index, ch) in alias.char_indices() {
+                units += ch.len_utf16();
+                if units > 32 {
+                    break;
+                }
+                end = index + ch.len_utf8();
+            }
+            self.subject_aliases.insert(key, alias[..end].to_owned());
+        }
+    }
+
+    pub fn compact_subject(&self, official_name: &str) -> String {
+        self.subject_alias(official_name)
+            .map_or_else(|| abbreviate_subject(official_name), str::to_owned)
     }
 
     pub fn select(&mut self, target: Target) {

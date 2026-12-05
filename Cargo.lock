@@ -483,6 +483,7 @@ dependencies = [
 name = "mpei-core"
 version = "0.1.0"
 dependencies = [
+ "icu_normalizer",
  "reqwest",
  "serde",
  "serde_json",
