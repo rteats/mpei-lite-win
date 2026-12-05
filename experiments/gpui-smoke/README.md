@@ -40,7 +40,14 @@ ICD, sends real X11 mouse and keyboard events, resizes the window, captures
 the rendered client pixels and checks the expected visual states. It also
 asserts synthetic event traces. Do not use the existing-display mode on a
 personal desktop. Selenium and model-only tests would not validate this
-rendering/input path.
+rendering/input path. Focus the actual X11 window before asking for the
+first visible frame: on bare Xvfb without a window manager, the probe
+can receive a layout callback yet remain black while unfocused.
+The harness treats a trace without matching rendered pixels as failure.
+On the Debian 13 cloud host, Unix display sockets were unavailable in
+the sandbox; the isolated local trial used a loopback-only X11 connection
+with Xauthority authentication, Mesa 25.0.7 and llvmpipe. CI uses the
+standard isolated Unix Xvfb path.
 
 From an unlocked, interactive x64 Windows desktop:
 
@@ -68,3 +75,20 @@ independent runtime check and overhead comparison, not client OS
 certification. Run the same script on Windows 10 22H2 x64 and Windows 11 x64
 before rollout, then check WebView2, DPAPI, Windows DPI/accessibility, IME,
 tray/lifecycle and physical GPU behavior during the actual migration.
+
+## Local evidence (Debian 13, x64)
+
+The release binary was 16,272,600 bytes. The local virtual display recorded
+`render 560 360`, `click 1`, `key k`, and `render 800 520`. All four
+screenshots passed pixel checks, including the wide-layout badge; the
+window shut down normally on Escape. GPUI reported the actual selected
+software device as `llvmpipe (LLVM 19.1.7, 256 bits)`. This size and device
+are Linux observations, not the Windows executable's footprint.
+
+A preliminary `cargo metadata --filter-platform` view of the spike resolves
+hundreds of packages (roughly 539 nodes on Linux and 478 on Windows, including
+the fixture/build-time graph). The metadata scan identified normal
+permissive and dual-license options, with one Mozilla Public License 2.0
+entry in the Linux graph. Check the actual shipped contents, applicable
+license choices and notices before production pinning. This fixture does
+not add any of those packages to the normal app's Cargo.lock.

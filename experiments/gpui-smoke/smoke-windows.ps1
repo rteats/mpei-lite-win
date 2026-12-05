@@ -70,6 +70,31 @@ public static class GpuiSmoke {
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
     [DllImport("dwmapi.dll")] public static extern int DwmFlush();
 
+    [DllImport("psapi.dll", SetLastError=true)]
+    private static extern bool QueryWorkingSet(IntPtr process, IntPtr buffer, int bytes);
+
+    public static long PrivateWorkingSet(IntPtr process) {
+        for (int bytes = 1024 * 1024; bytes <= 64 * 1024 * 1024; bytes *= 2) {
+            IntPtr buffer = Marshal.AllocHGlobal(bytes);
+            try {
+                if (!QueryWorkingSet(process, buffer, bytes)) {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == 24 || error == 122) continue;
+                    throw new Win32Exception(error, "QueryWorkingSet");
+                }
+                long pages = Marshal.ReadIntPtr(buffer).ToInt64();
+                if (pages >= bytes / IntPtr.Size) continue;
+                long privatePages = 0;
+                for (int i = 1; i <= pages; i++) {
+                    if ((Marshal.ReadIntPtr(buffer, i * IntPtr.Size).ToInt64() & 0x100) == 0)
+                        privatePages++;
+                }
+                return privatePages * Environment.SystemPageSize;
+            } finally { Marshal.FreeHGlobal(buffer); }
+        }
+        throw new InvalidOperationException("Working set exceeded the 64 MiB query buffer.");
+    }
+
     public static IntPtr Find(int processId, string title, string windowClass) {
         IntPtr found = IntPtr.Zero;
         EnumWindows(delegate (IntPtr hwnd, IntPtr ignored) {
@@ -243,6 +268,10 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
     } else {
         [void]$info.EnvironmentVariables.Remove('MPEI_GPUI_TRACE')
         [void]$info.EnvironmentVariables.Remove('MPEI_WEBVIEW_SYNTHETIC')
+        # No live service requests from the otherwise untouched Win32 shell.
+        $info.EnvironmentVariables['HTTPS_PROXY'] = 'http://127.0.0.1:9'
+        $info.EnvironmentVariables['HTTP_PROXY'] = 'http://127.0.0.1:9'
+        $info.EnvironmentVariables['NO_PROXY'] = ''
         if ([GpuiSmoke]::Find(0, $null, 'MPEI.Lite.Win.Main') -ne [IntPtr]::Zero) {
             throw 'Close your existing MPEI Lite Win instance before running the baseline.'
         }
@@ -289,6 +318,7 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
             idle_wall_ms = [math]::Round($idle.Elapsed.TotalMilliseconds, 2)
             idle_cpu_ms = [math]::Round($cpu, 2)
             working_set_bytes = $proc.WorkingSet64
+            private_working_set_bytes = [GpuiSmoke]::PrivateWorkingSet($proc.Handle)
             private_committed_bytes = $proc.PrivateMemorySize64
         }
         if ($Kind -eq 'gpui' -and $Trial -eq 1) {

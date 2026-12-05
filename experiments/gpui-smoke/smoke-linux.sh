@@ -40,6 +40,9 @@ cleanup() {
         wait "$pid" 2>/dev/null || true
     fi
     if (( status != 0 )); then
+        if [[ -s "$scratch/frame.png" ]]; then
+            cp "$scratch/frame.png" "$out/last-frame-on-failure.png" || true
+        fi
         for log in "$out/app.log" "$out/events.log" "$out/vulkan.log"; do
             if [[ -f $log ]]; then tail -n 40 "$log" >&2; fi
         done
@@ -107,10 +110,10 @@ painted() {
 }
 
 wait_for "visible GPUI window" window
+timeout 5s xdotool windowfocus --sync "$wid"
 wait_for "initial UI render" render_at_least 560 360
 wait_for "initial indicator pixels" painted 4260b8 3b4b6a 01-initial.png 560 360
 
-timeout 5s xdotool windowfocus --sync "$wid"
 xdotool mousemove --window "$wid" 110 112 click 1
 wait_for "native mouse click" trace_line 'click 1'
 wait_for "click indicator pixels" painted 197557 3b4b6a 02-clicked.png 560 360
