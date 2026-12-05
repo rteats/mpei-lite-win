@@ -80,6 +80,10 @@ pub struct ScheduleHttp {
 impl ScheduleHttp {
     pub fn new() -> Result<Self, RemoteError> {
         let client = Client::builder()
+            // BARS diagnostic Cargo features are unified for reqwest. Keep
+            // Schedule on HTTP/1.x and avoid advertising or decoding gzip.
+            .http1_only()
+            .no_gzip()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))

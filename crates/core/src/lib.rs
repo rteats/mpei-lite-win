@@ -1,3 +1,4 @@
+pub mod bars;
 pub mod schedule;
 
 use serde::{Deserialize, Serialize};
@@ -56,7 +57,7 @@ pub enum SettingsStatus {
     Unavailable,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
     Started,
@@ -65,6 +66,7 @@ pub enum Stage {
     SettingsLate,
     SettingsSaveFailed,
     ProbeFinished,
+    Bars,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -73,6 +75,19 @@ struct Diagnostic {
     unix_ms: u64,
     elapsed_ms: u64,
     stage: Stage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bars: Option<bars::DiagnosticEvent>,
+}
+
+impl Diagnostic {
+    fn valid(&self) -> bool {
+        (self.stage == Stage::Bars) == self.bars.is_some()
+            && self.bars.is_none_or(|event| {
+                event
+                    .http_status
+                    .is_none_or(|code| (100..=599).contains(&code))
+            })
+    }
 }
 
 pub struct Storage {
@@ -110,9 +125,19 @@ impl Storage {
 
     // The caller serializes access to this directory. The journal accepts only typed data.
     pub fn record(&self, stage: Stage, elapsed_ms: u64) -> io::Result<()> {
-        let directory = self.root.join("diagnostics");
-        fs::create_dir_all(&directory)?;
-        let current = directory.join("runtime.jsonl");
+        self.append_diagnostic(stage, elapsed_ms, None)
+    }
+
+    pub fn record_bars(&self, event: bars::DiagnosticEvent) -> io::Result<()> {
+        self.append_diagnostic(Stage::Bars, event.elapsed_ms, Some(event))
+    }
+
+    fn append_diagnostic(
+        &self,
+        stage: Stage,
+        elapsed_ms: u64,
+        bars: Option<bars::DiagnosticEvent>,
+    ) -> io::Result<()> {
         let entry = Diagnostic {
             unix_ms: millis(
                 SystemTime::now()
@@ -121,7 +146,14 @@ impl Storage {
             ),
             elapsed_ms,
             stage,
+            bars,
         };
+        if !entry.valid() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let directory = self.root.join("diagnostics");
+        fs::create_dir_all(&directory)?;
+        let current = directory.join("runtime.jsonl");
         let mut line = serde_json::to_vec(&entry)?;
         line.push(b'\n');
         match fs::metadata(&current) {
@@ -159,7 +191,9 @@ impl Storage {
                 };
                 archive.start_file(name, options)?;
                 for line in bytes.split(|byte| *byte == b'\n') {
-                    if let Ok(entry) = serde_json::from_slice::<Diagnostic>(line) {
+                    if let Ok(entry) = serde_json::from_slice::<Diagnostic>(line)
+                        && entry.valid()
+                    {
                         serde_json::to_writer(&mut archive, &entry)?;
                         archive.write_all(b"\n")?;
                     }

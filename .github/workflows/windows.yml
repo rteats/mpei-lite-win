@@ -45,6 +45,67 @@ jobs:
       - name: Smoke test native release
         shell: powershell
         run: ./scripts/Test-Desktop.ps1 -ScheduleProfile
+      - name: Compare and test the BARS transport diagnostic build
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 15 && github.event.pull_request.head.repo.full_name == github.repository
+        shell: powershell
+        run: |
+          $feature = 'bars-transport-diagnostics'
+          $format = '{p}'
+          $baseline = cargo tree --locked -p mpei-lite-win --edges normal --prefix none --format $format
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $diagnostic = cargo tree --locked -p mpei-lite-win --edges normal --prefix none --format $format --features $feature
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $baseline = @($baseline | ForEach-Object { $_ -replace ' \(\*\)$' } | Sort-Object -Unique)
+          $diagnostic = @($diagnostic | ForEach-Object { $_ -replace ' \(\*\)$' } | Sort-Object -Unique)
+          $added = @($diagnostic | Where-Object { $_ -notin $baseline })
+          "Runtime graph packages (including desktop): baseline=$($baseline.Count), diagnostic=$($diagnostic.Count)"
+          "Added runtime packages: $($added -join ', ')"
+          $tls = @($diagnostic | Where-Object { $_ -match '^(rustls|hyper-rustls|tokio-rustls|aws-lc-rs|ring) v' })
+          if ($tls.Count -ne 0) { throw "Unexpected second TLS backend: $tls" }
+          cargo clippy --workspace --all-targets --locked --features $feature -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --locked --features $feature
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force bars-transport-artifact | Out-Null
+          Copy-Item target/release/mpei-lite-win.exe bars-transport-artifact/MPEI-Lite-Win-baseline.exe
+          cargo build --release --locked --features $feature
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:MPEI_BARS_HTTP_PROFILE = 'standard'
+          ./scripts/Test-Desktop.ps1 -ScheduleProfile
+          Copy-Item target/release/mpei-lite-win.exe bars-transport-artifact/MPEI-Lite-Win-diagnostic.exe
+          Get-ChildItem bars-transport-artifact/*.exe | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Tee-Object -FilePath bars-transport-artifact/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v6
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 15 && github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          name: bars-webview-diagnostic
+          path: bars-transport-artifact/
+          if-no-files-found: error
+      - name: Validate isolated WebView2 runtime lifecycle
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 15 && github.event.pull_request.head.repo.full_name == github.repository
+        shell: powershell
+        run: |
+          $id = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $pv = @(
+            foreach ($key in @("HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$id", "HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$id")) {
+              (Get-ItemProperty -LiteralPath $key -Name pv -ErrorAction SilentlyContinue).pv
+            }
+          ) | Where-Object { $_ -and $_ -ne '0.0.0.0' }
+          if (!$pv) {
+            $setup = Join-Path $env:RUNNER_TEMP 'MPEI-WebView2Bootstrapper.exe'
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $setup
+            $signature = Get-AuthenticodeSignature -LiteralPath $setup
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation(,|$)') {
+              throw 'The WebView2 bootstrapper is not signed by Microsoft.'
+            }
+            $installer = Start-Process -FilePath $setup -ArgumentList '/silent', '/install' -Wait -PassThru
+            if ($installer.ExitCode -ne 0) { throw "WebView2 installer exited with $($installer.ExitCode)" }
+          } else {
+            "Hosted WebView2 runtime version: $pv"
+          }
+          ./scripts/Test-Desktop.ps1 -WebViewProfile
       - uses: actions/upload-artifact@v6
         if: github.event_name == 'push'
         with:

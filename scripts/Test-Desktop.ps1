@@ -2,6 +2,7 @@ param(
     [string]$Executable = 'target/release/mpei-lite-win.exe',
     [switch]$Profile,
     [switch]$ScheduleProfile,
+    [switch]$WebViewProfile,
     [ValidateRange(1, 600)][int]$ScheduleIdleSeconds = 5
 )
 
@@ -456,6 +457,124 @@ function Measure-ResizeRoundTrips {
     }
 }
 
+function Test-NativeBars {
+    $oldProxy = $env:HTTPS_PROXY
+    $oldNoProxy = $env:NO_PROXY
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $socket = $null
+    try {
+        $listener.Start()
+        $env:HTTPS_PROXY = "http://127.0.0.1:$($listener.LocalEndpoint.Port)"
+        $env:NO_PROXY = ''
+        Start-Desktop
+        $signIn = 326
+        Assert ([DesktopSmoke]::GetDlgItem($window, $signIn) -eq [IntPtr]::Zero) 'BARS created controls during Schedule startup'
+        Assert (!(Test-Path -LiteralPath (Join-Path $data 'bars'))) 'BARS touched the vault during Schedule startup'
+        $tab = [DesktopSmoke]::FindClass($window, [IntPtr]::Zero, 'SysTabControl32')
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        [void][DesktopSmoke]::Send($tab, 0x0100, 0x27)
+        $login = [DesktopSmoke]::GetDlgItem($window, $signIn)
+        [void](Wait-Until { $login -ne [IntPtr]::Zero -and [DesktopSmoke]::IsWindowEnabled($login) } 'The lazy native BARS login did not become ready')
+        $timer.Stop()
+        Assert (!$listener.Pending()) 'Opening an empty BARS vault should not make a network request'
+        Assert ([DesktopSmoke]::Send([DesktopSmoke]::GetDlgItem($window, 325), 0x00F0) -eq 0) 'Password storage was checked by default'
+        [void][DesktopSmoke]::Send($login, 0x00F5)
+        Assert (!$listener.Pending()) 'An empty form attempted sign-in'
+        [DesktopSmoke]::WriteText([DesktopSmoke]::GetDlgItem($window, 322), 'synthetic-smoke-user')
+        [DesktopSmoke]::WriteText([DesktopSmoke]::GetDlgItem($window, 324), 'synthetic-smoke-password')
+        [void][DesktopSmoke]::Send($login, 0x00F5)
+        [void](Wait-Until { $listener.Pending() } 'The synthetic sign-in did not reach the isolated HTTPS proxy')
+        $socket = $listener.AcceptTcpClient()
+        Assert (![DesktopSmoke]::IsWindowEnabled($login)) 'A duplicate sign-in could be submitted'
+        [void][DesktopSmoke]::Send($window, 0x0111, $signIn)
+        Assert (!$listener.Pending()) 'Duplicate sign-in made a second request'
+        [void][DesktopSmoke]::Send([DesktopSmoke]::GetDlgItem($window, 333), 0x00F5)
+        [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($login) } 'Cancel did not release the native login form')
+        Assert (!(Test-Path -LiteralPath (Join-Path $data 'bars'))) 'An unverified login touched the private vault'
+        # Complete a genuine network failure using only the isolated proxy,
+        # then immediately export through the real Settings command.
+        $socket.Dispose()
+        $socket = $null
+        [DesktopSmoke]::RejectProxyConnections($listener)
+        [DesktopSmoke]::WriteText([DesktopSmoke]::GetDlgItem($window, 324), 'synthetic-smoke-password')
+        [void][DesktopSmoke]::Send($login, 0x00F5)
+        [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($login) } 'Synthetic connection failure did not finish')
+        $dialog = Open-Settings
+        [void][DesktopSmoke]::Send([DesktopSmoke]::GetDlgItem($dialog, 103), 0x00F5)
+        $field = [DesktopSmoke]::GetDlgItem($dialog, 105)
+        $expectedArchive = Join-Path (Join-Path $data 'diagnostics') 'MPEI-Lite-Win-diagnostics.zip'
+        [void](Wait-Until { [DesktopSmoke]::ReadText($field) -eq $expectedArchive } 'The Settings path field did not show the exported archive')
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $bundle = [IO.Compression.ZipFile]::OpenRead($expectedArchive)
+        try {
+            $entry = $bundle.GetEntry('runtime.jsonl')
+            Assert ($null -ne $entry) 'Exported archive is missing the runtime journal'
+            $stream = [IO.StreamReader]::new($entry.Open())
+            try { $journal = $stream.ReadToEnd() } finally { $stream.Dispose() }
+            $events = @($journal -split '\r?\n' | Where-Object { $_.Trim().Length -gt 0 } | ForEach-Object { ConvertFrom-Json $_ })
+            Assert (@($events | Where-Object { $_.stage -eq 'bars' -and $_.bars.stage -eq 'protected_storage' }).Count -gt 0) 'Missing completed BARS storage event'
+            Assert (@($events | Where-Object { $_.stage -eq 'bars' -and $_.bars.stage -eq 'login_form' -and $_.bars.network -eq 'connection' }).Count -gt 0) 'Missing classified BARS connection failure'
+            foreach ($private in @('synthetic-smoke-user', 'synthetic-smoke-password', 'bars.mpei.ru', 'studentID=')) {
+                Assert (!$journal.Contains($private)) 'Exported BARS diagnostics contained a sensitive fixture value'
+            }
+        } finally { $bundle.Dispose() }
+        [void][DesktopSmoke]::Send($dialog, 0x0111, 2)
+        [void][DesktopSmoke]::Send($tab, 0x0100, 0x25)
+        Assert ([DesktopSmoke]::Send($tab, 0x130B) -eq 0 -and ![DesktopSmoke]::IsWindowVisible($login)) 'Could not return from BARS to Schedule'
+        $barsDpi = [DesktopSmoke]::GetDpiForWindow($window)
+        Stop-Desktop
+        [pscustomobject]@{
+            bars_empty_vault_login_ready_ms = $timer.ElapsedMilliseconds
+            bars_controls_on_schedule_start = 0
+            dpi = $barsDpi
+        } | ConvertTo-Json
+    } finally {
+        if ($socket) { $socket.Dispose() }
+        $listener.Stop()
+        $env:HTTPS_PROXY = $oldProxy
+        $env:NO_PROXY = $oldNoProxy
+    }
+}
+
+function Test-BarsCleanupRecovery {
+    # Simulate a previous run that left durable cleanup intent beside a
+    # vault file Windows still has open without delete sharing.
+    $vault = Join-Path $data 'bars'
+    $marker = Join-Path $data 'bars.cleanup-pending'
+    [void](New-Item -ItemType Directory -Force -Path $vault)
+    [void](New-Item -ItemType File -Force -Path $marker)
+    $pointer = Join-Path $vault 'active.bin'
+    Set-Content -LiteralPath $pointer -Value 'synthetic locked pointer'
+    $lock = [IO.File]::Open($pointer, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        Start-Desktop
+        Assert ([DesktopSmoke]::GetDlgItem($window, 326) -eq [IntPtr]::Zero) 'Delayed BARS cleanup changed Schedule startup'
+        Assert ([DesktopSmoke]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) 'Could not request application exit'
+        $retry = Wait-Until {
+            if ($app.HasExited) { throw 'Exit silently accepted unresolved protected deletion' }
+            $button = [DesktopSmoke]::GetDlgItem($window, 334)
+            $signIn = [DesktopSmoke]::GetDlgItem($window, 326)
+            if ($button -ne [IntPtr]::Zero -and [DesktopSmoke]::IsWindowVisible($button) -and
+                [DesktopSmoke]::IsWindowEnabled($button) -and ![DesktopSmoke]::IsWindowVisible($signIn)) {
+                $button
+            }
+        } 'Exit did not show the BARS cleanup retry'
+        $login = [DesktopSmoke]::GetDlgItem($window, 326)
+        [void][DesktopSmoke]::Send($retry, 0x00F5)
+        [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($retry) } 'Failed retry did not release its action')
+        Assert ((Test-Path -LiteralPath $marker) -and ![DesktopSmoke]::IsWindowVisible($login)) 'A locked retry published the old account'
+    } finally {
+        $lock.Dispose()
+    }
+    [void][DesktopSmoke]::Send($retry, 0x00F5)
+    [void](Wait-Until {
+        # Check the completed UI phase first. NTFS may report AccessDenied
+        # while a file is delete-pending and its final handle is still open.
+        [DesktopSmoke]::IsWindowVisible($login) -and !(Test-Path -LiteralPath $marker) -and !(Test-Path -LiteralPath $vault)
+    } 'Successful retry did not clear the vault and restore the sign-in form')
+    Stop-Desktop
+}
+
 function Test-NativeSchedule {
     $root = Join-Path $data 'schedule'
     $northDescription = 'North building, laboratory for electrical machines and industrial power systems. Use the entrance near the central stairs and follow the signs to the second floor.'
@@ -641,6 +760,336 @@ function Test-NativeSchedule {
     }
 }
 
+function Find-BarsBrowser {
+    [DesktopSmoke]::FindClass([IntPtr]::Zero, [IntPtr]::Zero, 'MPEI.Lite.Win.BarsBrowser')
+}
+
+function Open-BarsBrowser {
+    $tab = [DesktopSmoke]::FindClass($window, [IntPtr]::Zero, 'SysTabControl32')
+    if ([DesktopSmoke]::Send($tab, 0x130B) -ne 1) {
+        [void][DesktopSmoke]::Send($tab, 0x0100, 0x27)
+    }
+    $open = [DesktopSmoke]::GetDlgItem($window, 337)
+    [void](Wait-Until { [DesktopSmoke]::IsWindowVisible($open) -and [DesktopSmoke]::IsWindowEnabled($open) } 'The explicit WebView2 option did not become available')
+    [void][DesktopSmoke]::Send($open, 0x00F5)
+    return [DesktopSmoke]::GetDlgItem($window, 320)
+}
+
+function Read-ExportedBarsJournal {
+    $dialog = Open-Settings
+    try {
+        $export = [DesktopSmoke]::GetDlgItem($dialog, 105)
+        [void][DesktopSmoke]::Send([DesktopSmoke]::GetDlgItem($dialog, 103), 0x00F5)
+        $archive = Wait-Until {
+            $candidate = [DesktopSmoke]::ReadText($export)
+            if ($candidate.EndsWith('.zip') -and (Test-Path -LiteralPath $candidate)) { $candidate }
+        } 'Could not export the BARS diagnostics'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+        try {
+            $reader = [IO.StreamReader]::new($zip.GetEntry('runtime.jsonl').Open())
+            try { $reader.ReadToEnd() } finally { $reader.Dispose() }
+        } finally { $zip.Dispose() }
+    } finally {
+        [void][DesktopSmoke]::Send($dialog, 0x0111, 2)
+    }
+}
+
+function Wait-BarsBrowserClean {
+    $base = Join-Path $env:LOCALAPPDATA 'MPEI Lite Win\browser-private-v1'
+    [void](Wait-Until {
+        @(Get-ChildItem -LiteralPath $base -Directory -Filter 'session-*').Count -eq 0
+    } 'WebView2 did not remove the closed profile' -TimeoutMs 16000)
+}
+
+function Write-WebViewStages($journal) {
+    $journal -split '\r?\n' | ForEach-Object {
+        if ($_.Trim().Length -eq 0) { return }
+        $entry = (ConvertFrom-Json $_).bars
+        if ($entry.stage -like 'browser_*') {
+            Write-Host ('WebView diagnostic: {0} {1} {2}' -f $entry.stage, $entry.outcome, $entry.hresult)
+        }
+    }
+}
+
+function Test-BarsWebViewEarlyLifecycle {
+    $env:MPEI_WEBVIEW_SYNTHETIC = '1'
+    $env:MPEI_WEBVIEW_TEST_DELAY = 'controller'
+    try {
+        Start-Desktop
+        $status = Open-BarsBrowser
+        [void](Wait-Until {
+            [DesktopSmoke]::ReadText($status) -eq 'WebView2 synthetic controller delay.'
+        } 'Did not reach delayed controller startup' -TimeoutMs 16000)
+        $browser = Find-BarsBrowser
+        Assert ($browser -ne [IntPtr]::Zero -and [DesktopSmoke]::IsWindowVisible($browser)) 'The modeless browser was not visible during initialization'
+        $browserPid = 0
+        $mainPid = 0
+        $browserTid = [DesktopSmoke]::GetWindowThreadProcessId($browser, [ref]$browserPid)
+        $mainTid = [DesktopSmoke]::GetWindowThreadProcessId($window, [ref]$mainPid)
+        Assert ($browserPid -eq $app.Id -and $browserTid -ne $mainTid) 'Browser must use a separate STA/window pump'
+        1..5 | ForEach-Object {
+            [void][DesktopSmoke]::Send($window, 0)
+            Assert ([DesktopSmoke]::ReadText($status) -eq 'WebView2 synthetic controller delay.') 'Main responsiveness test missed the initialization window'
+            Start-Sleep -Milliseconds 100
+        }
+        [void][DesktopSmoke]::Send([DesktopSmoke]::GetDlgItem($window, 338), 0x00F5)
+        Assert ([DesktopSmoke]::IsWindowVisible([DesktopSmoke]::GetDlgItem($window, 337))) 'Main Cancel did not return to native sign-in during initialization'
+        [void][DesktopSmoke]::Send($window, 0)
+        [void](Wait-Until {
+            (Find-BarsBrowser) -eq [IntPtr]::Zero
+        } 'Late controller startup left the authentication window visible' -TimeoutMs 16000)
+        Wait-BarsBrowserClean
+        $journal = Read-ExportedBarsJournal
+        Assert ($journal -match '"stage":"browser_controller_request".*"outcome":"cancelled"') 'Delayed controller did not observe cancellation'
+        Stop-Desktop
+
+        $env:MPEI_WEBVIEW_TEST_DELAY = 'watchdog'
+        Start-Desktop
+        $status = Open-BarsBrowser
+        [void](Wait-Until {
+            [DesktopSmoke]::ReadText($status) -eq 'WebView2 synthetic controller delay.'
+        } 'Did not reach the simulated blocking controller call' -TimeoutMs 16000)
+        [void](Wait-Until {
+            [DesktopSmoke]::IsWindowVisible([DesktopSmoke]::GetDlgItem($window, 337))
+        } 'Independent watchdog did not release the shell controls' -TimeoutMs 5000)
+        [void][DesktopSmoke]::Send($window, 0)
+        Assert ((Find-BarsBrowser) -ne [IntPtr]::Zero) 'Watchdog test missed the blocked STA'
+        $journal = Read-ExportedBarsJournal
+        Assert ($journal -match '"stage":"browser_controller_request".*"outcome":"timed_out"') 'Watchdog archive did not identify blocking stage'
+        Assert ($journal -notmatch 'mpei-bars-smoke\.invalid|browser-private-v1|session-[0-9a-zA-Z]') 'Watchdog archive leaked profile or request data'
+        Stop-Desktop
+
+        $base = Join-Path $env:LOCALAPPDATA 'MPEI Lite Win\browser-private-v1'
+        $leftovers = @(Get-ChildItem -LiteralPath $base -Directory -Filter 'session-*')
+        Assert ($leftovers.Count -eq 1) 'The interrupted process did not leave recovery intent'
+        $dir = $leftovers[0].FullName
+        $hold = [IO.File]::Open((Join-Path $dir 'synthetic-locked-file'), 'OpenOrCreate', 'ReadWrite', 'None')
+        try {
+            $env:MPEI_WEBVIEW_TEST_DELAY = ''
+            Start-Desktop
+            $status = Open-BarsBrowser
+            [void](Wait-Until {
+                [DesktopSmoke]::IsWindowVisible([DesktopSmoke]::GetDlgItem($window, 337)) -and
+                    [DesktopSmoke]::ReadText($status).StartsWith('WebView2 ')
+            } 'Unresolved profile did not return to native sign-in')
+            Assert ((Find-BarsBrowser) -eq [IntPtr]::Zero -and (Test-Path -LiteralPath $dir)) 'A new browser opened despite locked old profile'
+        } finally { $hold.Dispose() }
+        $status = Open-BarsBrowser
+        [void](Wait-Until { [DesktopSmoke]::ReadText($status) -eq 'WebView2 synthetic fixture loaded.' } 'Retry did not recover pending profile cleanup' -TimeoutMs 32000)
+        Assert (!(Test-Path -LiteralPath $dir)) 'Abandoned profile survived successful recovery'
+        [void][DesktopSmoke]::PostMessage((Find-BarsBrowser), 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+        [void](Wait-Until { (Find-BarsBrowser) -eq [IntPtr]::Zero } 'Closing browser with its window chrome did not work')
+        try { Wait-BarsBrowserClean } catch {
+            Write-WebViewStages (Read-ExportedBarsJournal)
+            throw
+        }
+        Stop-Desktop
+        Write-Host 'WebView2 delayed start, watchdog, and restart cleanup passed.'
+
+        $env:MPEI_WEBVIEW_TEST_DELAY = 'missing'
+        Start-Desktop
+        [void](Open-BarsBrowser)
+        [void](Wait-Until {
+            [DesktopSmoke]::IsWindowVisible([DesktopSmoke]::GetDlgItem($window, 337)) -and
+                (Find-BarsBrowser) -eq [IntPtr]::Zero
+        } 'Missing runtime did not return to native sign-in')
+        $journal = Read-ExportedBarsJournal
+        $missing = @($journal -split '\r?\n' | Where-Object { $_.Trim().Length -gt 0 } |
+            ForEach-Object { (ConvertFrom-Json $_).bars } | Where-Object {
+                $_.stage -eq 'browser_runtime' -and $_.outcome -eq 'not_present' -and $_.hresult -eq -2147024894
+            })
+        if ($missing.Count -eq 0) { Write-WebViewStages $journal }
+        Assert ($missing.Count -eq 1) 'Missing-runtime diagnostics did not include the numeric failure'
+        Write-Host 'WebView2 missing-runtime case passed.'
+        Wait-BarsBrowserClean
+        Stop-Desktop
+    } finally {
+        Remove-Item Env:MPEI_WEBVIEW_TEST_DELAY -ErrorAction SilentlyContinue
+        Remove-Item Env:MPEI_WEBVIEW_SYNTHETIC -ErrorAction SilentlyContinue
+    }
+}
+
+function Test-BarsWebView {
+    # Diagnostic build only. The reserved .invalid hostname has a synthetic response;
+    # neither WebView2 nor the native client accesses BARS in this test.
+    $originalFixture = $env:MPEI_WEBVIEW_SYNTHETIC
+    $env:MPEI_WEBVIEW_SYNTHETIC = '1'
+    try {
+        Start-Desktop
+        function Snapshot-WebViewTree {
+            $processTree = @(Get-CimInstance Win32_Process)
+            $ids = @($app.Id)
+            do {
+                $next = @($processTree | Where-Object { $_.ParentProcessId -in $ids -and $_.ProcessId -notin $ids } | ForEach-Object { [int]$_.ProcessId })
+                $ids += $next
+            } while ($next.Count -gt 0)
+            $processes = @(Get-Process -Id $ids -ErrorAction SilentlyContinue)
+            $app.Refresh()
+            [pscustomobject]@{
+                app_private_bytes = [DesktopSmoke]::PrivateWorkingSet($app.Handle)
+                webview_processes = @($processes | Where-Object { $_.ProcessName -eq 'msedgewebview2' }).Count
+                webview_working_set_bytes = [long](($processes | Where-Object { $_.ProcessName -eq 'msedgewebview2' } | Measure-Object -Property WorkingSet64 -Sum).Sum)
+                webview_ids = @($processes | Where-Object { $_.ProcessName -eq 'msedgewebview2' } | ForEach-Object { $_.Id })
+            }
+        }
+        $schedule = Snapshot-WebViewTree
+        Assert ($schedule.webview_processes -eq 0) 'WebView2 started during Schedule startup'
+        $tab = [DesktopSmoke]::FindClass($window, [IntPtr]::Zero, 'SysTabControl32')
+        [void][DesktopSmoke]::Send($tab, 0x0100, 0x27)
+        $open = [DesktopSmoke]::GetDlgItem($window, 337)
+        [void](Wait-Until { [DesktopSmoke]::IsWindowVisible($open) -and [DesktopSmoke]::IsWindowEnabled($open) } 'The explicit WebView2 option did not become available')
+        Assert ((Snapshot-WebViewTree).webview_processes -eq 0) 'Opening native BARS initialized WebView2 before selection'
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        [void][DesktopSmoke]::Send($open, 0x00F5)
+        $status = [DesktopSmoke]::GetDlgItem($window, 320)
+        try {
+            [void](Wait-Until {
+                if ($app.HasExited) { throw 'Application exited during WebView2 startup.' }
+                [DesktopSmoke]::ReadText($status) -eq 'WebView2 synthetic fixture loaded.'
+            } 'WebView2 did not load the offline fixture' -TimeoutMs 32000)
+        } catch {
+            Write-Host ('WebView2 last status: ' + [DesktopSmoke]::ReadText($status))
+            throw
+        }
+        $timer.Stop()
+        $browser = Find-BarsBrowser
+        Assert ([DesktopSmoke]::IsWindowVisible($browser)) 'The ready browser window is not visible'
+        $rect = New-Object DesktopSmoke+Rect
+        [void][DesktopSmoke]::GetWindowRect($browser, [ref]$rect)
+        Assert ([DesktopSmoke]::MoveWindow($browser, $rect.Left, $rect.Top,
+            ($rect.Right - $rect.Left + 180), ($rect.Bottom - $rect.Top + 120), $true)) 'Could not resize the modeless browser'
+        [void](Wait-Until {
+            [DesktopSmoke]::ReadText($status) -eq 'WebView2 synthetic fixture resized.'
+        } 'The WebView2 content did not resize with the Win32 window')
+        Write-Host 'WebView2 native viewport resize passed.'
+        $active = Snapshot-WebViewTree
+        Assert ($active.webview_processes -gt 0) 'Fixture did not use a WebView2 process'
+        $close = [DesktopSmoke]::GetDlgItem($window, 338)
+        [void][DesktopSmoke]::Send($close, 0x00F5)
+        [void](Wait-Until {
+            @(Get-Process -Id $active.webview_ids -ErrorAction SilentlyContinue).Count -eq 0
+        } 'The WebView2 process tree did not terminate after close' -TimeoutMs 25000)
+        $closed = Snapshot-WebViewTree
+        [pscustomobject]@{
+            webview_fixture_ready_ms = $timer.ElapsedMilliseconds
+            executable_bytes = (Get-Item -LiteralPath $executablePath).Length
+            dpi = [DesktopSmoke]::GetDpiForWindow($window)
+            schedule = $schedule
+            browser_open = $active
+            browser_closed = $closed
+        } | ConvertTo-Json -Depth 4 -Compress
+        Wait-BarsBrowserClean
+        # Kill only the browser process whose parent is this synthetic fixture app.
+        $status = Open-BarsBrowser
+        [void](Wait-Until { [DesktopSmoke]::ReadText($status) -eq 'WebView2 synthetic fixture loaded.' } 'Could not open the process-failure fixture' -TimeoutMs 32000)
+        $browserProcess = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id) AND Name = 'msedgewebview2.exe'" |
+            Where-Object { $_.CommandLine -notmatch '\s--type=' })
+        Assert ($browserProcess.Count -eq 1) 'The synthetic app did not own exactly one browser process'
+        Stop-Process -Id $browserProcess[0].ProcessId -Force
+        [void](Wait-Until {
+            (Find-BarsBrowser) -eq [IntPtr]::Zero -and
+                [DesktopSmoke]::IsWindowVisible([DesktopSmoke]::GetDlgItem($window, 337))
+        } 'Browser-process failure did not restore native sign-in' -TimeoutMs 10000)
+        $journal = Read-ExportedBarsJournal
+        Assert ($journal -match '"stage":"browser_process".*"outcome":"invalid_state"') 'Missing browser-process failure diagnostic'
+        Write-Host 'WebView2 browser-process failure case passed.'
+        Stop-Desktop
+    } finally {
+        $env:MPEI_WEBVIEW_SYNTHETIC = $originalFixture
+    }
+}
+
+function Test-BarsWebViewExtraction {
+    $env:MPEI_WEBVIEW_SYNTHETIC = '1'
+    $env:MPEI_WEBVIEW_TEST_DELAY = 'extraction'
+    try {
+        Start-Desktop
+        [void](Open-BarsBrowser)
+        $import = [DesktopSmoke]::GetDlgItem($window, 339)
+        [void](Wait-Until {
+            [DesktopSmoke]::IsWindowVisible($import) -and [DesktopSmoke]::IsWindowEnabled($import)
+        } 'Synthetic Main navigation did not enable the import' -TimeoutMs 32000)
+        [void][DesktopSmoke]::Send($import, 0x00F5)
+        $records = [DesktopSmoke]::GetDlgItem($window, 336)
+        $rendered = -join (@(0x041C,0x043E,0x0434,0x0435,0x043B,0x0438,0x0440,0x043E,0x0432,0x0430,0x043D,0x0438,0x0435) |
+            ForEach-Object { [char]$_ })
+        try {
+            [void](Wait-Until {
+                [DesktopSmoke]::IsWindowVisible($records) -and [DesktopSmoke]::ReadText($records).Contains($rendered)
+            } 'Rendered Main and Summary did not reach the native academic pane' -TimeoutMs 16000)
+        } catch {
+            Write-WebViewStages (Read-ExportedBarsJournal)
+            throw
+        }
+        $journal = Read-ExportedBarsJournal
+        $events = @($journal -split '\r?\n' | Where-Object { $_.Trim().Length -gt 0 } |
+            ForEach-Object { (ConvertFrom-Json $_).bars } | Where-Object { $_.stage -eq 'browser_extraction' })
+        foreach ($route in @('main', 'summary')) {
+            Assert (@($events | Where-Object { $_.route -eq $route -and $_.extraction.retrying }).Count -gt 0) "Missing delayed DOM observation for $route"
+            Assert (@($events | Where-Object {
+                $_.route -eq $route -and $_.outcome -eq 'verified' -and $_.extraction.structure.semester -eq 'agree'
+            }).Count -eq 1) "Missing verified semester from the live option and label for $route"
+        }
+        Assert ($journal -notmatch 'synth-a|studentID=|<table|bars\.mpei\.ru|SyntheticBarsSession|private-fixture-cookie' -and !$journal.Contains($rendered)) 'WebView archive leaked fixture data'
+        Wait-BarsBrowserClean
+        Stop-Desktop
+        $cached = {
+            $tab = [DesktopSmoke]::FindClass($window, [IntPtr]::Zero, 'SysTabControl32')
+            [void][DesktopSmoke]::Send($tab, 0x0100, 0x27)
+            $records = [DesktopSmoke]::GetDlgItem($window, 336)
+            [void](Wait-Until {
+                [DesktopSmoke]::IsWindowVisible($records) -and [DesktopSmoke]::ReadText($records).Contains($rendered)
+            } 'Verified WebView2 records were not restored offline after restart')
+            Assert (@(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id) AND Name = 'msedgewebview2.exe'").Count -eq 0) 'Offline cache started WebView2'
+            $records
+        }
+        $readEvents = {
+            (Read-ExportedBarsJournal) -split '\r?\n' | Where-Object { $_.Trim().Length -gt 0 } |
+                ForEach-Object { (ConvertFrom-Json $_).bars }
+        }
+        foreach ($mode in @('extraction-offline', 'extraction', 'extraction-expired')) {
+            $env:MPEI_WEBVIEW_TEST_DELAY = $mode
+            Start-Desktop
+            $records = & $cached
+            $open = [DesktopSmoke]::GetDlgItem($window, 337)
+            $previousLabel = [DesktopSmoke]::ReadText($open)
+            [void](Open-BarsBrowser)
+            [void](Wait-Until {
+                ![DesktopSmoke]::IsWindowVisible([DesktopSmoke]::GetDlgItem($window, 338)) -and
+                    [DesktopSmoke]::IsWindowVisible($open) -and [DesktopSmoke]::IsWindowEnabled($open)
+            } "Manual browser refresh did not resolve: $mode" -TimeoutMs 32000)
+            Assert ([DesktopSmoke]::ReadText($records).Contains($rendered)) "Refresh lost the cache: $mode"
+            Wait-BarsBrowserClean
+            $events = @(& $readEvents)
+            if ($mode -eq 'extraction-offline') {
+                Assert (@($events | Where-Object { $_.stage -eq 'browser_navigation' -and $_.http_status -eq 503 }).Count -gt 0) 'Offline fixture did not fail before extraction'
+                Assert ([DesktopSmoke]::ReadText($open) -eq $previousLabel) 'Transient failure discarded the session'
+            } elseif ($mode -eq 'extraction') {
+                Assert (@($events | Where-Object { $_.stage -eq 'browser_session_read' -and $_.outcome -eq 'ok' }).Count -eq 2) 'The renewed browser cookie did not round-trip through DPAPI and WebView2'
+                Assert (@($events | Where-Object { $_.stage -eq 'browser_extraction' -and $_.route -eq 'summary' -and $_.outcome -eq 'verified' }).Count -eq 2) 'Restored session did not import automatically'
+            } else {
+                Assert (@($events | Where-Object { $_.stage -eq 'browser_session_restore' -and $_.outcome -eq 'session_expired' }).Count -eq 1) 'The browser did not recognize confirmed expiry'
+                Assert ([DesktopSmoke]::ReadText($open) -ne $previousLabel) 'Expired session still offered silent refresh'
+            }
+            Stop-Desktop
+        }
+        $env:MPEI_WEBVIEW_TEST_DELAY = 'extraction-offline'
+        Start-Desktop
+        $records = & $cached
+        $logout = [DesktopSmoke]::GetDlgItem($window, 334)
+        [void][DesktopSmoke]::Send($logout, 0x00F5)
+        [void](Wait-Until {
+            ![DesktopSmoke]::IsWindowVisible($records) -and !(Test-Path -LiteralPath (Join-Path $data 'bars'))
+        } 'Browser logout did not remove the protected cache')
+        Stop-Desktop
+        Write-Host 'WebView2 delayed extraction, protected restart, offline refresh, restored session, expiry, logout and diagnostic redaction passed.'
+    } finally {
+        Remove-Item Env:MPEI_WEBVIEW_TEST_DELAY -ErrorAction SilentlyContinue
+        Remove-Item Env:MPEI_WEBVIEW_SYNTHETIC -ErrorAction SilentlyContinue
+    }
+}
+
 Assert ((Find-Main) -eq [IntPtr]::Zero) 'Close the existing MPEI Lite Win instance before the smoke test'
 $originalData = $env:LOCALAPPDATA
 $scratch = Join-Path ([IO.Path]::GetTempPath()) "mpei-win-smoke-$([guid]::NewGuid())"
@@ -807,8 +1256,17 @@ try {
     Assert ((Get-Item -LiteralPath $diagnosticsDirectory) -is [IO.FileInfo]) 'The failure fixture was replaced'
     [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($probe) } 'Failed simulation did not re-enable its action')
     Stop-Desktop
+    Remove-Item -LiteralPath $diagnosticsDirectory
+    Move-Item -LiteralPath (Join-Path $data 'diagnostics-before-failure') -Destination $diagnosticsDirectory
+    Test-NativeBars
+    if ($WebViewProfile) { Test-BarsWebViewEarlyLifecycle; Test-BarsWebView; Test-BarsWebViewExtraction }
+    Test-BarsCleanupRecovery
     Test-NativeSchedule
     'Windows desktop smoke passed.'
+} catch {
+    # Never let a secondary scratch cleanup failure hide the failed assertion.
+    Write-Host ('Desktop smoke failed: ' + $_.Exception.Message)
+    throw
 } finally {
     if ($app -and !$app.HasExited) {
         $app.Kill()
@@ -818,7 +1276,16 @@ try {
     if (Test-Path -LiteralPath $scratch) {
         $verifiedScratch = (Resolve-Path -LiteralPath $scratch).Path
         if ($verifiedScratch -eq $scratch -and (Split-Path -Leaf $verifiedScratch) -match '^mpei-win-smoke-[0-9a-f-]{36}$') {
-            Remove-Item -LiteralPath $verifiedScratch -Recurse -Force
+            $removed = $false
+            for ($attempt = 0; !$removed -and $attempt -lt 12; $attempt++) {
+                try {
+                    Remove-Item -LiteralPath $verifiedScratch -Recurse -Force
+                    $removed = $true
+                } catch {
+                    Start-Sleep -Milliseconds 250
+                }
+            }
+            if (!$removed) { Write-Warning 'Synthetic scratch files remain locked; the ephemeral runner owns them.' }
         }
     }
 }

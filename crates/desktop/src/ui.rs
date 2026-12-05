@@ -1,10 +1,14 @@
 use crate::work::{COMMIT, Command, Event, VERSION, Worker};
+mod bars;
+mod bars_browser;
 mod placement;
 mod schedule;
 mod timetable;
 mod timetable_dialogs;
 
+use crate::bars_work::BarsEvent;
 use crate::schedule_work::ScheduleEvent;
+use bars::BarsPanel;
 use schedule::{MOSCOW_CLOCK_TIMER, SchedulePanel};
 
 use mpei_core::{Settings, SettingsStatus, Stage, WindowPlacement, millis};
@@ -31,6 +35,7 @@ const INSTANCE: PCWSTR = w!("Local\\MPEI.Lite.Win.Instance");
 const READY: PCWSTR = w!("Local\\MPEI.Lite.Win.Ready");
 const WORK_COMPLETE: u32 = WM_APP + 1;
 const ACTIVATE: u32 = WM_APP + 2;
+const BARS_BROWSER_CHANGED: u32 = WM_APP + 3;
 const STARTUP_TIMER: usize = 1;
 const SETTINGS_WAIT_MS: u32 = 200;
 const OPEN_SETTINGS: usize = 100;
@@ -38,6 +43,7 @@ const EXIT: usize = 101;
 const SIMULATE: usize = 102;
 const EXPORT: usize = 103;
 const EXPORT_STATUS: usize = 104;
+const EXPORT_PATH: usize = 105;
 
 const TABS: [PCWSTR; 3] = [w!("Расписание"), w!("БАРС"), w!("Почта")];
 const UNAVAILABLE: [PCWSTR; 3] = [
@@ -65,6 +71,7 @@ struct Preferences {
     window: HWND,
     build: HWND,
     export: HWND,
+    status: HWND,
     path: HWND,
     close: HWND,
     font: HFONT,
@@ -77,6 +84,7 @@ struct Ui {
     probe: HWND,
     status: HWND,
     schedule: SchedulePanel,
+    bars: OnceCell<BarsPanel>,
     font: Cell<HFONT>,
     prefs: Cell<Option<Preferences>>,
     worker: Worker,
@@ -174,9 +182,18 @@ pub fn run() -> bool {
                 if let Some(prefs) = ui.prefs.get()
                     && (message.hwnd == prefs.window || IsChild(prefs.window, message.hwnd) != 0)
                 {
+                    if message.hwnd == prefs.path
+                        && message.message == WM_KEYDOWN
+                        && message.wParam == b'A' as WPARAM
+                        && GetKeyState(VK_CONTROL as i32) < 0
+                    {
+                        SendMessageW(prefs.path, EM_SETSEL, 0, -1);
+                        return true;
+                    }
                     return IsDialogMessageW(prefs.window, &message) != 0;
                 }
-                ui.shortcut(&message) || IsDialogMessageW(ui.window, &message) != 0
+                (message.hwnd == ui.window || IsChild(ui.window, message.hwnd) != 0)
+                    && (ui.shortcut(&message) || IsDialogMessageW(ui.window, &message) != 0)
             });
             if !handled {
                 TranslateMessage(&message);
@@ -277,6 +294,7 @@ impl Ui {
                 probe,
                 status,
                 schedule,
+                bars: OnceCell::new(),
                 font: Cell::new(null_mut()),
                 prefs: Cell::new(None),
                 worker,
@@ -341,6 +359,23 @@ impl Ui {
         unsafe {
             for event in self.worker.events.try_iter() {
                 match event {
+                    Event::Bars(BarsEvent::Flushed { cleanup_required }) if self.closing.get() => {
+                        if cleanup_required {
+                            self.report_bars_close_blocked();
+                        } else {
+                            self.close_schedule();
+                        }
+                    }
+                    Event::Bars(BarsEvent::Flushed { .. }) => {}
+                    Event::Bars(BarsEvent::View {
+                        generation,
+                        pending,
+                        view,
+                    }) => {
+                        if let Some(panel) = self.bars.get() {
+                            panel.receive(generation, pending, *view);
+                        }
+                    }
                     Event::Schedule(ScheduleEvent::Flushed { preferences_saved })
                         if self.closing.get() =>
                     {
@@ -404,12 +439,19 @@ impl Ui {
                         self.exporting.set(false);
                         if let Some(prefs) = self.prefs.get() {
                             EnableWindow(prefs.export, 1);
-                            let label = path
-                                .map(|path| wide(&format!("Архив сохранён:\r\n{}", path.display())))
-                                .unwrap_or_else(|| {
-                                    wide("Не удалось сохранить диагностический архив.")
-                                });
-                            SetWindowTextW(prefs.path, label.as_ptr());
+                            if let Some(path) = path {
+                                let path: Vec<u16> =
+                                    path.as_os_str().encode_wide().chain([0]).collect();
+                                SetWindowTextW(prefs.status, w!("Архив сохранён. Путь к файлу:"));
+                                SetWindowTextW(prefs.path, path.as_ptr());
+                                SendMessageW(prefs.path, EM_SETSEL, 0, 0);
+                            } else {
+                                SetWindowTextW(
+                                    prefs.status,
+                                    w!("Не удалось сохранить диагностический архив."),
+                                );
+                                SetWindowTextW(prefs.path, w!(""));
+                            }
                         }
                     }
                     Event::Saved(ok) => {
@@ -457,6 +499,9 @@ impl Ui {
             let strip = scale.px(34);
             self.schedule
                 .layout(&scale, left, top, content_width, content_height - strip);
+            if let Some(panel) = self.bars.get() {
+                panel.layout(&scale, left, top, content_width, content_height);
+            }
             MoveWindow(self.description, left, top, content_width, scale.px(40), 1);
             let probe_width = scale.px(184);
             MoveWindow(
@@ -503,6 +548,9 @@ impl Ui {
                 SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
             }
             self.schedule.font(font, &scale);
+            if let Some(panel) = self.bars.get() {
+                panel.font(font);
+            }
             DeleteObject(self.font.replace(font));
         }
     }
@@ -516,10 +564,21 @@ impl Ui {
                 SendMessageW(self.tab, TCM_SETCURSEL, index, 0);
                 SetWindowTextW(self.description, UNAVAILABLE[index]);
                 self.schedule.show(index == 0);
-                ShowWindow(
-                    self.description,
-                    if index == 0 { SW_HIDE } else { SW_SHOWNA },
-                );
+                if index == 1 && self.bars.get().is_none() {
+                    let window = self.window as usize;
+                    if let Some(work) = self.worker.bars(move || {
+                        PostMessageW(window as HWND, WORK_COMPLETE, 0, 0);
+                    }) {
+                        let _ =
+                            self.bars
+                                .set(BarsPanel::create(self.window, self.font.get(), work));
+                    }
+                }
+                if let Some(panel) = self.bars.get() {
+                    panel.show(index == 1);
+                }
+                let fallback = index == 2 || (index == 1 && self.bars.get().is_none());
+                ShowWindow(self.description, if fallback { SW_SHOWNA } else { SW_HIDE });
                 ShowWindow(self.probe, if index == 0 { SW_SHOWNA } else { SW_HIDE });
                 self.layout();
                 SetWindowTextW(self.status, w!(""));
@@ -548,9 +607,49 @@ impl Ui {
 
     unsafe fn close(&self) {
         unsafe {
-            if !self.closing.replace(true) && !self.schedule.close() {
+            if !self.closing.replace(true) {
+                if let Some(panel) = self.bars.get() {
+                    if !panel.flush() {
+                        self.report_bars_close_blocked();
+                    }
+                } else {
+                    // After restart, check the durable cleanup intent without
+                    // constructing any BARS controls or HTTPS client.
+                    let window = self.window as usize;
+                    self.worker.check_bars_close(move || {
+                        PostMessageW(window as HWND, WORK_COMPLETE, 0, 0);
+                    });
+                }
+            }
+        }
+    }
+
+    unsafe fn close_schedule(&self) {
+        if !self.schedule.close() {
+            unsafe {
                 self.finish_close();
             }
+        }
+    }
+
+    unsafe fn report_bars_close_blocked(&self) {
+        unsafe {
+            // Do not drain/disable Schedule until BARS has accepted close.
+            self.select(1);
+            if IsIconic(self.window) != 0 {
+                ShowWindow(self.window, SW_RESTORE);
+            }
+            if let Some(panel) = self.bars.get() {
+                panel.report_close_blocked();
+            } else {
+                MessageBoxW(
+                    self.window,
+                    w!("Не удалось подтвердить завершение работы с данными БАРС."),
+                    TITLE,
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+            self.closing.set(false);
         }
     }
 
@@ -570,6 +669,13 @@ impl Ui {
         unsafe {
             if message.message != WM_KEYDOWN {
                 return false;
+            }
+            if self.selected.get() == 1
+                && !self.closing.get()
+                && message.wParam == VK_RETURN as usize
+                && self.bars.get().is_some_and(BarsPanel::enter)
+            {
+                return true;
             }
             if self.selected.get() == 0 && !self.closing.get() {
                 if message.wParam == VK_RETURN as usize && self.schedule.enter() {
@@ -661,6 +767,11 @@ unsafe extern "system" fn window_proc(
                 }
                 WM_TIMER if wparam == STARTUP_TIMER => ui.show_initial(None),
                 WM_TIMER if wparam == MOSCOW_CLOCK_TIMER => ui.schedule.tick_clock(),
+                BARS_BROWSER_CHANGED => {
+                    if let Some(bars) = ui.bars.get() {
+                        bars.browser_changed();
+                    }
+                }
                 WM_TIMECHANGE => ui.schedule.tick_clock(),
                 WM_DPICHANGED => {
                     let rect = &*(lparam as *const RECT);
@@ -694,6 +805,11 @@ unsafe extern "system" fn window_proc(
                     EXIT => ui.close(),
                     SIMULATE => ui.simulate(),
                     id if !ui.closing.get() && ui.schedule.command(id, (wparam >> 16) as u32) => {}
+                    id if !ui.closing.get()
+                        && ui
+                            .bars
+                            .get()
+                            .is_some_and(|panel| panel.command(id, (wparam >> 16) as u32)) => {}
                     _ => return false,
                 },
                 WM_CLOSE => ui.close(),
@@ -758,41 +874,18 @@ impl Ui {
                 return;
             }
             SetWindowTextW(dialog, w!("Настройки"));
-            let build_text = wide(&format!("Версия {}\r\nКоммит {}", VERSION, COMMIT));
-            let build = control(dialog, w!("STATIC"), build_text.as_ptr(), 0, 0);
-            let export = control(
-                dialog,
-                w!("BUTTON"),
-                w!("Сохранить диагностический архив"),
-                WS_TABSTOP,
-                EXPORT,
-            );
-            let path = control(dialog, w!("STATIC"), w!(""), 0, EXPORT_STATUS);
-            let close = control(
-                dialog,
-                w!("BUTTON"),
-                w!("Закрыть"),
-                WS_TABSTOP,
-                IDCANCEL as usize,
-            );
-            let prefs = Preferences {
-                window: dialog,
-                build,
-                export,
-                path,
-                close,
-                font: message_font(&Scale::for_window(dialog)),
-            };
-            if !prefs.font.is_null() {
-                for child in [build, export, path, close] {
-                    SendMessageW(child, WM_SETFONT, prefs.font as WPARAM, 1);
-                }
-            }
+            let mut prefs = Preferences::create(dialog);
+            let scale = Scale::for_window(dialog);
+            prefs.set_font(&scale);
             self.prefs.set(Some(prefs));
-            layout_preferences(prefs);
-            EnableWindow(export, !self.exporting.get() as i32);
+            place_preferences(prefs, &scale, None);
+            EnableWindow(prefs.export, !self.exporting.get() as i32);
             ShowWindow(dialog, SW_SHOW);
-            SetFocus(if self.exporting.get() { close } else { export });
+            SetFocus(if self.exporting.get() {
+                prefs.close
+            } else {
+                prefs.export
+            });
         }
     }
 }
@@ -801,12 +894,12 @@ unsafe extern "system" fn preferences_proc(
     window: HWND,
     message: u32,
     wparam: WPARAM,
-    _lparam: LPARAM,
+    lparam: LPARAM,
 ) -> isize {
     unsafe {
         UI.with(|slot| {
             let Some(ui) = slot.get() else { return 0 };
-            let Some(prefs) = ui.prefs.get() else {
+            let Some(mut prefs) = ui.prefs.get() else {
                 return 0;
             };
             match message {
@@ -814,7 +907,8 @@ unsafe extern "system" fn preferences_proc(
                     if !ui.exporting.replace(true) {
                         SetFocus(prefs.close);
                         EnableWindow(prefs.export, 0);
-                        SetWindowTextW(prefs.path, w!("Сохранение архива…"));
+                        SetWindowTextW(prefs.path, w!(""));
+                        SetWindowTextW(prefs.status, w!("Сохранение архива…"));
                         ui.submit(Command::ExportDiagnostics);
                     }
                 }
@@ -829,7 +923,13 @@ unsafe extern "system" fn preferences_proc(
                     DeleteObject(prefs.font);
                     return 0;
                 }
-                WM_SIZE => layout_preferences(prefs),
+                WM_SIZE => layout_preferences(prefs, &Scale::for_window(window)),
+                WM_DPICHANGED => {
+                    let scale = Scale((wparam & 0xFFFF) as i32);
+                    prefs.set_font(&scale);
+                    ui.prefs.set(Some(prefs));
+                    place_preferences(prefs, &scale, Some(*(lparam as *const RECT)));
+                }
                 _ => return 0,
             }
             1
@@ -837,29 +937,115 @@ unsafe extern "system" fn preferences_proc(
     }
 }
 
-unsafe fn layout_preferences(prefs: Preferences) {
+impl Preferences {
+    unsafe fn create(window: HWND) -> Self {
+        unsafe {
+            let build_text = wide(&format!("Версия {}\r\nКоммит {}", VERSION, COMMIT));
+            Self {
+                window,
+                build: control(window, w!("STATIC"), build_text.as_ptr(), 0, 0),
+                export: control(
+                    window,
+                    w!("BUTTON"),
+                    w!("Сохранить диагностический архив"),
+                    WS_TABSTOP,
+                    EXPORT,
+                ),
+                status: control(
+                    window,
+                    w!("STATIC"),
+                    w!("Путь к диагностическому архиву:"),
+                    0,
+                    EXPORT_STATUS,
+                ),
+                path: control(
+                    window,
+                    w!("EDIT"),
+                    w!(""),
+                    WS_TABSTOP
+                        | WS_BORDER
+                        | WS_VSCROLL
+                        | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+                    EXPORT_PATH,
+                ),
+                close: control(
+                    window,
+                    w!("BUTTON"),
+                    w!("Закрыть"),
+                    WS_TABSTOP,
+                    IDCANCEL as usize,
+                ),
+                font: null_mut(),
+            }
+        }
+    }
+
+    fn controls(self) -> [HWND; 5] {
+        [self.build, self.export, self.status, self.path, self.close]
+    }
+
+    unsafe fn set_font(&mut self, scale: &Scale) {
+        unsafe {
+            let font = message_font(scale);
+            if !font.is_null() {
+                for child in self.controls() {
+                    SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
+                }
+                DeleteObject(std::mem::replace(&mut self.font, font));
+            }
+        }
+    }
+}
+
+unsafe fn place_preferences(prefs: Preferences, scale: &Scale, suggested: Option<RECT>) {
     unsafe {
-        let scale = Scale::for_window(prefs.window);
-        let mut client: RECT = zeroed();
+        timetable_dialogs::size_dialog(
+            prefs.window,
+            scale,
+            scale.px(500),
+            scale.px(230),
+            suggested,
+        );
+        layout_preferences(prefs, scale);
+    }
+}
+
+unsafe fn layout_preferences(prefs: Preferences, scale: &Scale) {
+    unsafe {
+        let mut client = RECT::default();
         GetClientRect(prefs.window, &mut client);
         let gap = scale.px(12);
         let width = (client.right - 2 * gap).max(0);
-        MoveWindow(prefs.build, gap, gap, width, scale.px(44), 1);
+        let button_h = scale.px(30);
+        let export_y = scale.px(60);
+        let status_y = export_y + button_h + gap;
+        let path_y = status_y + scale.px(23);
+        let close_y = (client.bottom - gap - button_h).max(0);
+        MoveWindow(prefs.build, gap, gap, width, scale.px(42), 1);
         MoveWindow(
             prefs.export,
             gap,
-            scale.px(61),
-            scale.px(265),
-            scale.px(28),
+            export_y,
+            width.min(scale.px(300)),
+            button_h,
             1,
         );
-        MoveWindow(prefs.path, gap, scale.px(98), width, scale.px(69), 1);
+        MoveWindow(prefs.status, gap, status_y, width, scale.px(22), 1);
+        MoveWindow(
+            prefs.path,
+            gap,
+            path_y,
+            width,
+            (close_y - gap - path_y).max(0),
+            1,
+        );
+        let close_w = width.min(scale.px(98));
         MoveWindow(
             prefs.close,
-            client.right - scale.px(110),
-            client.bottom - scale.px(40),
-            scale.px(98),
-            scale.px(28),
+            gap + width - close_w,
+            close_y,
+            close_w,
+            button_h,
             1,
         );
     }
@@ -937,5 +1123,79 @@ pub fn show_startup_error() {
             TITLE,
             MB_OK | MB_ICONERROR,
         );
+    }
+}
+
+#[cfg(test)]
+mod preferences_tests {
+    use super::*;
+
+    #[test]
+    fn settings_path_is_selectable_and_never_overlaps_close_at_both_dpis() {
+        unsafe {
+            let window = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                0,
+                0,
+                100,
+                100,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!window.is_null());
+            let mut prefs = Preferences::create(window);
+            let test_path = format!(
+                r"C:\Synthetic\{}\MPEI-Lite-Win-diagnostics.zip",
+                "folded-folder\\".repeat(36)
+            );
+            for dpi in [96, 192, 96] {
+                let scale = Scale(dpi);
+                prefs.set_font(&scale);
+                place_preferences(prefs, &scale, None);
+                SetWindowTextW(prefs.path, wide(&test_path).as_ptr());
+                let styles = GetWindowLongW(prefs.path, GWL_STYLE) as u32;
+                assert_eq!(
+                    styles & (WS_TABSTOP | WS_VSCROLL | (ES_READONLY | ES_MULTILINE) as u32),
+                    WS_TABSTOP | WS_VSCROLL | (ES_READONLY | ES_MULTILINE) as u32,
+                );
+                SendMessageW(prefs.path, EM_SETSEL, 0, -1);
+                let mut start = u32::MAX;
+                let mut end = 0u32;
+                SendMessageW(
+                    prefs.path,
+                    EM_GETSEL,
+                    (&mut start as *mut u32) as WPARAM,
+                    (&mut end as *mut u32) as LPARAM,
+                );
+                assert_eq!((start, end), (0, test_path.encode_utf16().count() as u32));
+                let mut client = RECT::default();
+                let mut origin = POINT::default();
+                assert_ne!(GetClientRect(window, &mut client), 0);
+                assert_ne!(ClientToScreen(window, &mut origin), 0);
+                let mut previous_bottom = 0;
+                for child in prefs.controls() {
+                    let mut rect = RECT::default();
+                    assert_ne!(GetWindowRect(child, &mut rect), 0);
+                    assert!(
+                        rect.left >= origin.x
+                            && rect.right <= origin.x + client.right
+                            && rect.top >= origin.y + previous_bottom
+                            && rect.bottom <= origin.y + client.bottom
+                            && rect.right > rect.left
+                            && rect.bottom > rect.top,
+                        "Settings control {:?} does not fit at {dpi} DPI",
+                        child
+                    );
+                    previous_bottom = rect.bottom - origin.y;
+                }
+            }
+            DestroyWindow(window);
+            DeleteObject(prefs.font);
+        }
     }
 }

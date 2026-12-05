@@ -606,7 +606,7 @@ pub(super) fn lesson_text(lesson: &Lesson, date: &str) -> String {
     text
 }
 
-unsafe fn size_dialog(
+pub(super) unsafe fn size_dialog(
     window: HWND,
     scale: &Scale,
     width: i32,

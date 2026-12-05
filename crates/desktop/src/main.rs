@@ -1,5 +1,12 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(windows)]
+mod bars_browser_profile;
+#[cfg(windows)]
+mod bars_browser_state;
+mod bars_journal;
+mod bars_private;
+mod bars_work;
 mod schedule_work;
 mod ui;
 mod work;

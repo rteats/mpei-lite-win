@@ -3,12 +3,22 @@ name = "mpei-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+bars-transport-diagnostics = ["reqwest/native-tls", "reqwest/http2", "reqwest/gzip"]
+
 [dependencies]
+native-tls = "0.2.18"
+httpdate = "1"
+cookie_store = { version = "0.22.1", default-features = false, features = ["serde"] }
+scraper = { version = "0.29", default-features = false }
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 time = { version = "0.3", default-features = false, features = ["serde-human-readable"] }
-reqwest = { version = "0.13", default-features = false, features = ["native-tls-no-alpn"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls-no-alpn", "form"] }
 tokio = { version = "1", features = ["macros", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 zip = { version = "9", default-features = false }
+
+[dev-dependencies]
+native-tls = { version = "0.2.18", features = ["alpn-accept"] }
