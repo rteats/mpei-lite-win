@@ -3,8 +3,9 @@ use crate::ui::{Scale, control, wide};
 use mpei_core::bars::{
     AcademicSnapshot, ActivityKind, Discipline, GradeChange,
     forecast::{
-        AutoPlan, Forecast, ForecastError, ScenarioKey, assess_scenario, build_auto_plan,
-        calculate_forecast, format_weighted_sum, parse_weight, scenario_key, should_show_forecast,
+        AutoPlan, Forecast, ForecastError, ScenarioKey, activity_mark, assess_scenario,
+        build_auto_plan, calculate_forecast, format_weighted_sum, parse_weight, scenario_key,
+        should_show_forecast,
     },
     reports::{Report, ReportRow, ReportWeek, Section, overview},
 };
@@ -869,14 +870,32 @@ impl Dashboard {
                     .entry(identity.clone())
                     .and_modify(|ordinal| *ordinal += 1)
                     .or_insert(0);
-                let revision = changes
-                    .iter()
-                    .find(|change| {
+                let name = if activity.name.trim().is_empty() {
+                    if activity.kind == ActivityKind::FinalMark {
+                        "Итог"
+                    } else {
+                        "Контрольное мероприятие"
+                    }
+                } else {
+                    activity.name.trim()
+                };
+                let candidates = || {
+                    changes.iter().rev().filter(|change| {
                         change.discipline_name == discipline.name
                             && change.activity_kind == activity.kind
-                            && change.activity_name == activity.name
-                            && change.week.as_deref() == activity.week.as_deref()
+                            && change.activity_name.trim() == name
+                            && change.week.as_deref().map(str::trim)
+                                == activity.week.as_deref().map(str::trim)
                     })
+                };
+                let current = activity_mark(activity);
+                let revision = candidates()
+                    .find(|change| {
+                        current.is_some_and(|mark| {
+                            change.after.parse::<f32>().ok().map(f64::from) == Some(mark)
+                        })
+                    })
+                    .or_else(|| candidates().next())
                     .map_or_else(String::new, |c| match &c.before {
                         Some(before) => format!("● {before} → {}", c.after),
                         None => format!("● Новая: {}", c.after),
