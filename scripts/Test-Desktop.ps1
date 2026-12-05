@@ -521,12 +521,16 @@ function Test-BarsCleanupRecovery {
         Start-Desktop
         Assert ([DesktopSmoke]::GetDlgItem($window, 326) -eq [IntPtr]::Zero) 'Delayed BARS cleanup changed Schedule startup'
         Assert ([DesktopSmoke]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) 'Could not request application exit'
-        $warning = Find-DesktopDialog 1
-        Assert (!$app.HasExited) 'Exit silently accepted unresolved protected deletion'
-        Close-ScheduleDialog $warning 1
-        $retry = [DesktopSmoke]::GetDlgItem($window, 334)
+        $retry = Wait-Until {
+            if ($app.HasExited) { throw 'Exit silently accepted unresolved protected deletion' }
+            $button = [DesktopSmoke]::GetDlgItem($window, 334)
+            $signIn = [DesktopSmoke]::GetDlgItem($window, 326)
+            if ($button -ne [IntPtr]::Zero -and [DesktopSmoke]::IsWindowVisible($button) -and
+                [DesktopSmoke]::IsWindowEnabled($button) -and ![DesktopSmoke]::IsWindowVisible($signIn)) {
+                $button
+            }
+        } 'Exit did not show the BARS cleanup retry'
         $login = [DesktopSmoke]::GetDlgItem($window, 326)
-        [void](Wait-Until { [DesktopSmoke]::IsWindowVisible($retry) -and ![DesktopSmoke]::IsWindowVisible($login) } 'Restart did not offer deletion retry without exposing login')
         [void][DesktopSmoke]::Send($retry, 0x00F5)
         [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($retry) } 'Failed retry did not release its action')
         Assert ((Test-Path -LiteralPath $marker) -and ![DesktopSmoke]::IsWindowVisible($login)) 'A locked retry published the old account'

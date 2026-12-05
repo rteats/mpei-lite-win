@@ -203,6 +203,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cold_close_checks_the_durable_bars_marker_without_opening_a_service() {
+        let scratch = tempfile::tempdir().unwrap();
+        let marker = scratch.path().join("bars.cleanup-pending");
+        std::fs::File::create(&marker).unwrap();
+        let worker = Worker::new(scratch.path().to_path_buf()).unwrap();
+        worker.check_bars_close(|| {});
+        assert!(matches!(
+            worker.events.recv_timeout(Duration::from_secs(3)),
+            Ok(Event::Bars(BarsEvent::Flushed {
+                cleanup_required: true
+            }))
+        ));
+        assert!(!scratch.path().join("bars").exists());
+        std::fs::remove_file(marker).unwrap();
+        worker.check_bars_close(|| {});
+        assert!(matches!(
+            worker.events.recv_timeout(Duration::from_secs(3)),
+            Ok(Event::Bars(BarsEvent::Flushed {
+                cleanup_required: false
+            }))
+        ));
+        worker.shutdown();
+    }
+
+    #[test]
     fn shared_runtime_drives_schedule_network_io() {
         let worker = Worker::new(std::env::temp_dir()).unwrap();
         let (send, received) = mpsc::channel();

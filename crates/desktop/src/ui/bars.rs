@@ -12,6 +12,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 use zeroize::Zeroizing;
 
+const CLOSE_BLOCKED: &str =
+    "Закрытие отменено: удаление данных БАРС не завершено. Повторите удаление.";
 const STATUS: usize = 320;
 const USER_LABEL: usize = 321;
 const USER: usize = 322;
@@ -45,6 +47,7 @@ pub(super) struct BarsPanel {
     phase: Cell<Phase>,
     pending: Cell<bool>,
     finishing: Cell<bool>,
+    close_blocked: Cell<bool>,
     visible: Cell<bool>,
     saved_login: Cell<bool>,
     has_records: Cell<bool>,
@@ -99,6 +102,7 @@ impl BarsPanel {
                 phase: Cell::new(Phase::SignIn),
                 pending: Cell::new(false),
                 finishing: Cell::new(false),
+                close_blocked: Cell::new(false),
                 visible: Cell::new(true),
                 saved_login: Cell::new(false),
                 has_records: Cell::new(false),
@@ -296,6 +300,11 @@ impl BarsPanel {
         self.sync_controls();
     }
 
+    pub(super) fn report_close_blocked(&self) {
+        self.close_blocked.set(true);
+        self.set(STATUS, CLOSE_BLOCKED);
+    }
+
     pub(super) fn flush(&self) -> bool {
         self.work.push(Action::Flush)
     }
@@ -389,6 +398,7 @@ impl BarsPanel {
                 Action::Cancel
             }
             LOGOUT => {
+                self.close_blocked.set(false);
                 self.set(USER, "");
                 self.set(PASSWORD, "");
                 self.set(CODE, "");
@@ -414,7 +424,9 @@ impl BarsPanel {
         }
         self.saved_login.set(view.can_use_password);
         self.storage_warning.set(view.storage_warning);
-        if view.storage_warning && view.phase != Phase::CleanupRequired {
+        if self.close_blocked.get() && view.phase == Phase::CleanupRequired {
+            self.set(STATUS, CLOSE_BLOCKED);
+        } else if view.storage_warning && view.phase != Phase::CleanupRequired {
             self.set(
                 STATUS,
                 &format!("{} Ошибка защищённого хранилища.", view.status),

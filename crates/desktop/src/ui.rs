@@ -619,14 +619,16 @@ impl Ui {
             if IsIconic(self.window) != 0 {
                 ShowWindow(self.window, SW_RESTORE);
             }
-            MessageBoxW(
-                self.window,
-                w!(
-                    "Не удалось подтвердить завершение работы с данными БАРС. Если удаление не завершилось, повторите его на вкладке БАРС, затем закройте приложение."
-                ),
-                TITLE,
-                MB_OK | MB_ICONWARNING,
-            );
+            if let Some(panel) = self.bars.get() {
+                panel.report_close_blocked();
+            } else {
+                MessageBoxW(
+                    self.window,
+                    w!("Не удалось подтвердить завершение работы с данными БАРС."),
+                    TITLE,
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
             self.closing.set(false);
         }
     }
