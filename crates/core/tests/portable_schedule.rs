@@ -115,6 +115,133 @@ fn schedule_wire_preserves_sunday_simultaneous_and_nonstandard_lessons() {
 }
 
 #[test]
+fn timetable_rows_keep_period_numbers_and_all_lessons_across_columns() {
+    let mut snapshot = sample_week(100);
+    let mut unspecified = snapshot.days[6].lessons[0].clone();
+    unspecified.start.clear();
+    snapshot.days[6].lessons.push(unspecified);
+
+    let rows = timetable_rows(&snapshot);
+    assert_eq!(
+        rows.iter().filter_map(|row| row.period).collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6, 7]
+    );
+    assert_eq!(rows[0].start.as_deref(), Some("09:05"));
+    assert_eq!(rows[0].period, None);
+    assert_eq!(rows[0].lessons[0][0].name, "Нестандартное время");
+    assert_eq!(rows[1].lessons[6][0].name, "Воскресный практикум");
+    assert!(rows[1].lessons[0].is_empty());
+    let late = &rows[7];
+    assert_eq!(late.period, Some(7));
+    assert_eq!(late.start.as_deref(), Some("20:30"));
+    assert_eq!(
+        late.lessons[0]
+            .iter()
+            .map(|lesson| lesson.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Алгебра", "Эксперимент"]
+    );
+    assert_eq!(rows[8].start, None);
+    assert_eq!(rows[8].lessons[6][0].name, "Воскресный практикум");
+}
+
+#[test]
+fn subject_aliases_override_android_abbreviations_and_survive_restart() {
+    let temp = Temp::new();
+    let store = ScheduleStore::new(temp.0.clone());
+    fs::write(
+        temp.0.join("profile.json"),
+        br#"{"version":1,"data":{"selected":null,"favorites":[],"recent":[]}}"#,
+    )
+    .unwrap();
+    let mut profile = store.read_profile().unwrap();
+    let name = "Теоретические основы электротехники";
+    assert_eq!(profile.compact_subject(name), "ТОЭ");
+    assert_eq!(
+        profile.compact_subject("Математический анализ"),
+        "Мат. анализ"
+    );
+    assert_eq!(profile.compact_subject("Физика"), "Физика");
+    assert_eq!(
+        profile.compact_subject("Теория и практика электроприводов"),
+        "ТПЭ"
+    );
+    profile.set_subject_alias("  Теоретические  основы электротехники ", "  Электрика  ");
+    profile.set_subject_alias("Ёмкостный анализ １", "Ёмкость");
+    store.write_profile(&profile).unwrap();
+
+    let mut restored = store.read_profile().unwrap();
+    assert_eq!(restored.compact_subject(&name.to_uppercase()), "Электрика");
+    assert_eq!(
+        restored.subject_alias("Е\u{308}мкостный анализ 1"),
+        Some("Ёмкость")
+    );
+    restored.set_subject_alias(name, "  ");
+    store.write_profile(&restored).unwrap();
+    assert_eq!(store.read_profile().unwrap().compact_subject(name), "ТОЭ");
+}
+
+#[test]
+fn lesson_links_match_exact_initials_or_room_codes_without_guessing_an_id() {
+    let target = |id, name: &str, kind| Target {
+        id,
+        name: name.into(),
+        description: String::new(),
+        kind,
+    };
+    let first = target(1, "Иванов Иван Иванович", TargetType::Lecturer);
+    let second = target(2, "Иванов Игорь Ильич", TargetType::Lecturer);
+    let wrong = target(3, "Иванов Пётр Иванович", TargetType::Lecturer);
+    let room = target(1, "В-206", TargetType::Room);
+    let other_room = target(2, "В-206А", TargetType::Room);
+    let candidates = [
+        first.clone(),
+        first.clone(),
+        second.clone(),
+        wrong,
+        room.clone(),
+        other_room,
+    ];
+
+    assert_eq!(
+        related_targets("Иванов И.И.", TargetType::Lecturer, &candidates),
+        [first, second]
+    );
+    assert_eq!(
+        related_targets("B206", TargetType::Room, &candidates),
+        [room]
+    );
+    assert!(related_targets("В-20", TargetType::Room, &candidates).is_empty());
+    assert!(related_targets("  ", TargetType::Lecturer, &candidates).is_empty());
+}
+
+#[test]
+fn calendar_dates_pick_their_moscow_schedule_week() {
+    assert_eq!(
+        WeekStart::from_calendar_date(2027, 1, 3).unwrap().date(),
+        date(2026, 12, 28)
+    );
+    assert_eq!(
+        WeekStart::from_calendar_date(2027, 1, 4).unwrap().date(),
+        date(2027, 1, 4)
+    );
+    assert!(WeekStart::from_calendar_date(2026, 2, 29).is_none());
+    assert!(WeekStart::from_calendar_date(1999, 12, 31).is_none());
+    assert!(WeekStart::from_calendar_date(2101, 1, 1).is_none());
+}
+
+#[test]
+fn cached_snapshot_freshness_uses_moscow_time_and_ignores_invalid_stamps() {
+    let expected = OffsetDateTime::parse("1970-01-02T02:59:59.123+03:00", &Rfc3339).unwrap();
+    let timestamp = sample_week(86_399_123).fetched_at_moscow().unwrap();
+    assert_eq!(timestamp.date(), expected.date());
+    assert_eq!(timestamp.time(), expected.time());
+    assert_eq!(timestamp.offset(), expected.offset());
+    assert!(sample_week(0).fetched_at_moscow().is_none());
+    assert!(sample_week(u64::MAX).fetched_at_moscow().is_none());
+}
+
+#[test]
 fn sunday_utc_rolls_into_moscow_monday_and_retention_is_inclusive() {
     let before = OffsetDateTime::parse("2026-10-04T20:59:59Z", &Rfc3339).unwrap();
     let after = OffsetDateTime::parse("2026-10-04T21:00:00Z", &Rfc3339).unwrap();

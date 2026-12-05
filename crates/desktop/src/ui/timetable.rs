@@ -1,0 +1,663 @@
+//! The weekly grid uses a native report ListView for scrolling, headers and accessibility.
+use super::{Scale, control, wide};
+use mpei_core::schedule::{Lesson, ScheduleProfile, ScheduleWeek, timetable_rows};
+use std::cell::{Cell, RefCell};
+use std::ptr::null;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::w;
+
+const DAYS: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+
+#[derive(Clone)]
+pub(super) struct LessonDetails {
+    pub lesson: Lesson,
+    pub date: String,
+}
+
+struct LessonCell {
+    lesson: Lesson,
+    date: String,
+    subject: Vec<u16>,
+    compact: Vec<u16>,
+    kind_room: Vec<u16>,
+    time: Vec<u16>,
+    accent: Option<COLORREF>,
+}
+
+struct DisplayRow {
+    period: String,
+    cells: [Option<LessonCell>; 7],
+}
+
+fn timetable_display_rows(week: &ScheduleWeek, profile: &ScheduleProfile) -> Vec<DisplayRow> {
+    timetable_rows(week)
+        .into_iter()
+        .flat_map(|row| {
+            let count = row.lessons.iter().map(Vec::len).max().unwrap_or(0).max(1);
+            (0..count).map(move |index| DisplayRow {
+                period: if index > 0 {
+                    String::new()
+                } else {
+                    match (row.period, row.start.as_deref()) {
+                        (Some(period), Some(start)) => format!("{period} · {start}"),
+                        (_, Some(start)) => start.to_owned(),
+                        _ => "Без времени".into(),
+                    }
+                },
+                cells: std::array::from_fn(|day| {
+                    let lesson = *row.lessons[day].get(index)?;
+                    let name = profile.subject_alias(&lesson.name).unwrap_or(&lesson.name);
+                    let (kind, accent) = lesson_type(&lesson.kind);
+                    let kind_room = if lesson.room.is_empty() {
+                        kind.to_owned()
+                    } else {
+                        format!("{kind} · {}", lesson.room)
+                    };
+                    Some(LessonCell {
+                        lesson: lesson.clone(),
+                        date: week.days[day].date.to_string(),
+                        subject: wide(name),
+                        compact: wide(&profile.compact_subject(&lesson.name)),
+                        kind_room: wide(&kind_room),
+                        time: wide(&format!("{}–{}", lesson.start, lesson.end)),
+                        accent,
+                    })
+                }),
+            })
+        })
+        .collect()
+}
+
+fn lesson_type(kind: &str) -> (&str, Option<COLORREF>) {
+    let key = kind.trim().to_lowercase();
+    if key.starts_with("лек") || key == "lecture" {
+        ("Лекция", Some(rgb(56, 117, 184)))
+    } else if key.starts_with("лаб") || matches!(key.as_str(), "лб" | "lab") {
+        ("Лабораторная", Some(rgb(41, 126, 91)))
+    } else if key.starts_with("прак")
+        || key.starts_with("сем")
+        || matches!(key.as_str(), "пр" | "practice")
+    {
+        ("Практика", Some(rgb(155, 103, 37)))
+    } else if kind.trim().is_empty() {
+        ("Занятие", None)
+    } else {
+        (kind, None)
+    }
+}
+
+const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
+    r | (g << 8) | (b << 16)
+}
+
+pub(super) struct Grid {
+    pub window: HWND,
+    rows: RefCell<Vec<DisplayRow>>,
+    columns: Cell<usize>,
+    active_day: Cell<i32>,
+    row_height: Cell<i32>,
+    horizontal_padding: Cell<i32>,
+    high_contrast: Cell<bool>,
+    images: Cell<HIMAGELIST>,
+}
+
+pub(super) struct GridNotice {
+    pub result: LRESULT,
+    pub lesson: Option<LessonDetails>,
+}
+
+impl Grid {
+    pub unsafe fn create(parent: HWND, id: usize) -> Self {
+        unsafe {
+            let window = control(
+                parent,
+                WC_LISTVIEWW,
+                w!("Расписание на неделю"),
+                WS_TABSTOP
+                    | WS_BORDER
+                    | LVS_REPORT
+                    | LVS_SINGLESEL
+                    | LVS_NOSORTHEADER
+                    | LVS_SHOWSELALWAYS
+                    | LVS_SHAREIMAGELISTS
+                    | WS_CLIPSIBLINGS,
+                id,
+            );
+            SendMessageW(
+                window,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                0,
+                (LVS_EX_GRIDLINES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as LPARAM,
+            );
+            Self {
+                window,
+                rows: RefCell::new(Vec::new()),
+                columns: Cell::new(0),
+                active_day: Cell::new(1),
+                row_height: Cell::new(0),
+                horizontal_padding: Cell::new(5),
+                high_contrast: Cell::new(false),
+                images: Cell::new(0),
+            }
+        }
+    }
+
+    pub unsafe fn font(&self, scale: &Scale, text_height: i32) {
+        unsafe {
+            self.horizontal_padding.set(scale.px(5));
+            let height = 4 * text_height + scale.px(8);
+            if self.row_height.get() != height {
+                let images = ImageList_Create(1, height, ILC_COLOR32, 0, 1);
+                if images != 0 {
+                    SendMessageW(
+                        self.window,
+                        LVM_SETIMAGELIST,
+                        LVSIL_SMALL as usize,
+                        images as LPARAM,
+                    );
+                    let old = self.images.replace(images);
+                    if old != 0 {
+                        ImageList_Destroy(old);
+                    }
+                    self.row_height.set(height);
+                }
+            }
+        }
+    }
+
+    pub unsafe fn layout(&self, scale: &Scale, x: i32, y: i32, width: i32, height: i32) {
+        unsafe {
+            MoveWindow(self.window, x, y, width.max(0), height.max(0), 1);
+            self.size_columns(scale, width);
+        }
+    }
+
+    unsafe fn size_columns(&self, scale: &Scale, width: i32) {
+        unsafe {
+            let gutter = scale.px(82);
+            let days = self.columns.get().saturating_sub(1);
+            if days == 0 {
+                return;
+            }
+            let available = (width - gutter - scale.px(22)) / days as i32;
+            let day_width = available.max(scale.px(135));
+            SendMessageW(self.window, LVM_SETCOLUMNWIDTH, 0, gutter as LPARAM);
+            for col in 1..=days {
+                SendMessageW(self.window, LVM_SETCOLUMNWIDTH, col, day_width as LPARAM);
+            }
+        }
+    }
+
+    pub fn render(&self, week: Option<&ScheduleWeek>, profile: &ScheduleProfile) {
+        let rows = week.map_or_else(Vec::new, |week| timetable_display_rows(week, profile));
+        let day_count = if week.is_some_and(|week| !week.days[6].lessons.is_empty()) {
+            7
+        } else {
+            6
+        };
+        let old_selection = self.selected_lesson();
+        unsafe {
+            let visible = GetWindowLongPtrW(self.window, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+            if visible {
+                SendMessageW(self.window, WM_SETREDRAW, 0, 0);
+            }
+            SendMessageW(self.window, LVM_DELETEALLITEMS, 0, 0);
+            let column_count = if week.is_some() { day_count + 1 } else { 0 };
+            let old_columns = self.columns.replace(column_count);
+            for col in (column_count..old_columns).rev() {
+                SendMessageW(self.window, LVM_DELETECOLUMN, col, 0);
+            }
+            if let Some(week) = week {
+                for col in 0..column_count {
+                    let caption = if col == 0 {
+                        "Пара / время".to_owned()
+                    } else {
+                        let date = week.days[col - 1].date;
+                        format!(
+                            "{} {:02}.{:02}",
+                            DAYS[col - 1],
+                            date.day(),
+                            u8::from(date.month())
+                        )
+                    };
+                    let mut text = wide(&caption);
+                    let column = LVCOLUMNW {
+                        mask: LVCF_TEXT,
+                        pszText: text.as_mut_ptr(),
+                        ..LVCOLUMNW::default()
+                    };
+                    let message = if col < old_columns {
+                        LVM_SETCOLUMNW
+                    } else {
+                        LVM_INSERTCOLUMNW
+                    };
+                    SendMessageW(self.window, message, col, &column as *const _ as LPARAM);
+                }
+                for (index, row) in rows.iter().enumerate() {
+                    let mut period = wide(&row.period);
+                    let mut item = LVITEMW {
+                        mask: LVIF_TEXT,
+                        iItem: index as i32,
+                        pszText: period.as_mut_ptr(),
+                        ..LVITEMW::default()
+                    };
+                    if SendMessageW(self.window, LVM_INSERTITEMW, 0, &item as *const _ as LPARAM)
+                        < 0
+                    {
+                        break;
+                    }
+                    for (day, cell) in row.cells.iter().enumerate().take(day_count) {
+                        if let Some(cell) = cell {
+                            let mut label = wide(&format!(
+                                "{} · {} · {} · {}–{}",
+                                cell.lesson.name,
+                                cell.lesson.kind,
+                                cell.lesson.room,
+                                cell.lesson.start,
+                                cell.lesson.end
+                            ));
+                            item.iSubItem = day as i32 + 1;
+                            item.pszText = label.as_mut_ptr();
+                            SendMessageW(
+                                self.window,
+                                LVM_SETITEMTEXTW,
+                                index,
+                                &item as *const _ as LPARAM,
+                            );
+                        }
+                    }
+                }
+            }
+            let selection = old_selection.as_ref().and_then(|old| {
+                rows.iter().enumerate().find_map(|(row, item)| {
+                    item.cells
+                        .iter()
+                        .position(|cell| {
+                            cell.as_ref().is_some_and(|cell| {
+                                cell.date == old.date && cell.lesson == old.lesson
+                            })
+                        })
+                        .map(|day| (row, day))
+                })
+            });
+            self.active_day
+                .set(selection.map_or(1, |(_, day)| day as i32 + 1));
+            self.rows.replace(rows);
+            let mut client = RECT::default();
+            GetClientRect(self.window, &mut client);
+            self.size_columns(&Scale::for_window(self.window), client.right);
+            if let Some((row, _)) = selection {
+                self.select_row(row as i32);
+            }
+            if visible {
+                SendMessageW(self.window, WM_SETREDRAW, 1, 0);
+            }
+            InvalidateRect(self.window, null(), 1);
+        }
+    }
+
+    unsafe fn select_row(&self, row: i32) {
+        let state = LVIS_SELECTED | LVIS_FOCUSED;
+        let item = LVITEMW {
+            state,
+            stateMask: state,
+            ..LVITEMW::default()
+        };
+        unsafe {
+            SendMessageW(
+                self.window,
+                LVM_SETITEMSTATE,
+                row as usize,
+                &item as *const _ as LPARAM,
+            );
+            SendMessageW(self.window, LVM_ENSUREVISIBLE, row as usize, 0);
+        }
+    }
+
+    fn focused_row(&self) -> i32 {
+        unsafe {
+            SendMessageW(
+                self.window,
+                LVM_GETNEXTITEM,
+                usize::MAX,
+                LVNI_FOCUSED as LPARAM,
+            ) as i32
+        }
+    }
+
+    pub fn selected_lesson(&self) -> Option<LessonDetails> {
+        self.lesson(self.focused_row(), self.active_day.get())
+    }
+
+    fn lesson(&self, row: i32, column: i32) -> Option<LessonDetails> {
+        let rows = self.rows.borrow();
+        let cell = rows
+            .get(row as usize)?
+            .cells
+            .get(column.checked_sub(1)? as usize)?
+            .as_ref()?;
+        Some(LessonDetails {
+            lesson: cell.lesson.clone(),
+            date: cell.date.clone(),
+        })
+    }
+
+    pub fn has_focus(&self) -> bool {
+        unsafe { GetFocus() == self.window }
+    }
+
+    pub fn move_day(&self, offset: i32) {
+        let max = self.columns.get().saturating_sub(1) as i32;
+        if max < 1 {
+            return;
+        }
+        let column = (self.active_day.get() + offset).clamp(1, max);
+        self.active_day.set(column);
+        unsafe {
+            let mut row = self.focused_row();
+            if row < 0 && !self.rows.borrow().is_empty() {
+                self.select_row(0);
+                row = 0;
+            }
+            if let Some(rect) = self.cell_rect(row as usize, column) {
+                let mut client = RECT::default();
+                GetClientRect(self.window, &mut client);
+                let dx = if rect.left < 0 {
+                    rect.left
+                } else {
+                    (rect.right - client.right).max(0)
+                };
+                SendMessageW(self.window, LVM_SCROLL, dx as usize, 0);
+            }
+            InvalidateRect(self.window, null(), 0);
+        }
+    }
+
+    unsafe fn cell_rect(&self, row: usize, column: i32) -> Option<RECT> {
+        let mut rect = RECT {
+            top: column,
+            left: LVIR_BOUNDS as i32,
+            ..RECT::default()
+        };
+        let ok = unsafe {
+            SendMessageW(
+                self.window,
+                LVM_GETSUBITEMRECT,
+                row,
+                &mut rect as *mut _ as LPARAM,
+            )
+        };
+        (ok != 0).then_some(rect)
+    }
+
+    pub unsafe fn notice(&self, lparam: LPARAM) -> Option<GridNotice> {
+        unsafe {
+            let header = &*(lparam as *const NMHDR);
+            if header.hwndFrom != self.window {
+                return None;
+            }
+            let mut notice = GridNotice {
+                result: 0,
+                lesson: None,
+            };
+            match header.code {
+                NM_CUSTOMDRAW => notice.result = self.draw(&*(lparam as *const NMLVCUSTOMDRAW)),
+                NM_CLICK | NM_DBLCLK => {
+                    let item = &*(lparam as *const NMITEMACTIVATE);
+                    if item.iItem >= 0 && item.iSubItem > 0 {
+                        self.active_day.set(item.iSubItem);
+                        InvalidateRect(self.window, null(), 0);
+                        if header.code == NM_DBLCLK {
+                            notice.lesson = self.lesson(item.iItem, item.iSubItem);
+                        }
+                    }
+                }
+                _ => return None,
+            }
+            Some(notice)
+        }
+    }
+
+    unsafe fn draw(&self, draw: &NMLVCUSTOMDRAW) -> LRESULT {
+        let custom = &draw.nmcd;
+        match custom.dwDrawStage {
+            CDDS_PREPAINT => {
+                self.high_contrast.set(high_contrast());
+                return CDRF_NOTIFYITEMDRAW as LRESULT;
+            }
+            CDDS_ITEMPREPAINT => return CDRF_NOTIFYSUBITEMDRAW as LRESULT,
+            stage if stage == CDDS_ITEMPREPAINT | CDDS_SUBITEM && draw.iSubItem > 0 => {}
+            _ => return CDRF_DODEFAULT as LRESULT,
+        }
+        unsafe {
+            let rows = self.rows.borrow();
+            let Some(row) = rows.get(custom.dwItemSpec) else {
+                return CDRF_DODEFAULT as LRESULT;
+            };
+            let Some(mut rect) = self.cell_rect(custom.dwItemSpec, draw.iSubItem) else {
+                return CDRF_DODEFAULT as LRESULT;
+            };
+            let cell = row
+                .cells
+                .get(draw.iSubItem as usize - 1)
+                .and_then(Option::as_ref);
+            let active =
+                draw.iSubItem == self.active_day.get() && custom.uItemState & CDIS_SELECTED != 0;
+            let dc = custom.hdc;
+            let saved = SaveDC(dc);
+            if saved == 0 {
+                return CDRF_DODEFAULT as LRESULT;
+            }
+            rect.right -= 1;
+            rect.bottom -= 1;
+            FillRect(
+                dc,
+                &rect,
+                GetSysColorBrush(if active {
+                    COLOR_HIGHLIGHT
+                } else {
+                    COLOR_WINDOW
+                }),
+            );
+            if let Some(cell) = cell {
+                let pad = self.horizontal_padding.get();
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(
+                    dc,
+                    GetSysColor(if active {
+                        COLOR_HIGHLIGHTTEXT
+                    } else {
+                        COLOR_WINDOWTEXT
+                    }),
+                );
+                if let Some(color) = cell.accent.filter(|_| !active && !self.high_contrast.get()) {
+                    let brush = CreateSolidBrush(color);
+                    let stripe = RECT {
+                        right: rect.left + (pad / 2).max(1),
+                        ..rect
+                    };
+                    FillRect(dc, &stripe, brush);
+                    DeleteObject(brush);
+                }
+                let mut text = RECT {
+                    left: rect.left + pad,
+                    right: rect.right - pad,
+                    top: rect.top + pad / 2,
+                    ..rect
+                };
+                let mut metrics = TEXTMETRICW::default();
+                GetTextMetricsW(dc, &mut metrics);
+                let line = metrics.tmHeight.max(1);
+                let mut subject = text;
+                let full_height = DrawTextW(
+                    dc,
+                    cell.subject.as_ptr(),
+                    -1,
+                    &mut subject,
+                    DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+                );
+                let subject = if full_height <= 2 * line && subject.right <= text.right {
+                    &cell.subject
+                } else {
+                    &cell.compact
+                };
+                text.bottom = text.top + 2 * line;
+                DrawTextW(
+                    dc,
+                    subject.as_ptr(),
+                    -1,
+                    &mut text,
+                    DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                text.top += 2 * line;
+                text.bottom += line;
+                DrawTextW(
+                    dc,
+                    cell.kind_room.as_ptr(),
+                    -1,
+                    &mut text,
+                    DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                text.top += line;
+                text.bottom += line;
+                DrawTextW(
+                    dc,
+                    cell.time.as_ptr(),
+                    -1,
+                    &mut text,
+                    DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+            if active && self.has_focus() {
+                DrawFocusRect(dc, &rect);
+            }
+            RestoreDC(dc, saved);
+            CDRF_SKIPDEFAULT as LRESULT
+        }
+    }
+}
+
+impl Drop for Grid {
+    fn drop(&mut self) {
+        let images = self.images.get();
+        if images != 0 {
+            unsafe { ImageList_Destroy(images) };
+        }
+    }
+}
+
+fn high_contrast() -> bool {
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..HIGHCONTRASTW::default()
+    };
+    (unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            &mut contrast as *mut _ as *mut _,
+            0,
+        ) != 0
+    }) && contrast.dwFlags & HCF_HIGHCONTRASTON != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mpei_core::schedule::{ScheduleDay, Target, TargetType, WeekStart};
+
+    fn test_week() -> ScheduleWeek {
+        let week = WeekStart::from_calendar_date(2026, 12, 5).unwrap();
+        let lesson = |name: &str, start: &str| Lesson {
+            name: name.into(),
+            start: start.into(),
+            end: "21:55".into(),
+            kind: "Лекция".into(),
+            room: "А-100".into(),
+            lecturer: String::new(),
+            groups: Vec::new(),
+        };
+        let days = std::iter::successors(Some(week.date()), |date| date.next_day())
+            .take(7)
+            .enumerate()
+            .map(|(day, date)| ScheduleDay {
+                date,
+                lessons: match day {
+                    0 => vec![lesson("Физика", "09:20"), lesson("Оптика", "09:20")],
+                    6 => vec![lesson("Семинар", "20:30")],
+                    _ => Vec::new(),
+                },
+            })
+            .collect();
+        ScheduleWeek {
+            week,
+            days,
+            target: Target {
+                id: 1,
+                kind: TargetType::Group,
+                name: "Группа".into(),
+                description: String::new(),
+            },
+            fetched_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn the_grid_keeps_parallel_lessons_in_their_actual_period() {
+        let rows = timetable_display_rows(&test_week(), &ScheduleProfile::default());
+        assert_eq!(rows.last().unwrap().period, "7 · 20:30");
+        assert_eq!(rows[0].cells[0].as_ref().unwrap().lesson.name, "Физика");
+        assert_eq!(rows[1].cells[0].as_ref().unwrap().lesson.name, "Оптика");
+        assert_eq!(
+            rows.last().unwrap().cells[6].as_ref().unwrap().lesson.name,
+            "Семинар"
+        );
+    }
+
+    #[test]
+    fn a_native_grid_row_can_paint_four_lines_at_both_dpis() {
+        unsafe {
+            let common = INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            };
+            assert_ne!(InitCommonControlsEx(&common), 0);
+            let parent = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1440,
+                1000,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                null(),
+            );
+            assert!(!parent.is_null());
+            let grid = Grid::create(parent, 208);
+            assert!(!grid.window.is_null());
+            grid.render(Some(&test_week()), &ScheduleProfile::default());
+            for dpi in [96, 192, 96] {
+                let scale = Scale(dpi);
+                let line = scale.px(16);
+                grid.font(&scale, line);
+                grid.layout(&scale, 0, 0, scale.px(620), scale.px(240));
+                let rect = grid.cell_rect(0, 1).unwrap();
+                assert!(
+                    rect.bottom - rect.top >= line * 4,
+                    "{dpi} DPI: row was {} px",
+                    rect.bottom - rect.top
+                );
+            }
+            DestroyWindow(parent);
+        }
+    }
+}

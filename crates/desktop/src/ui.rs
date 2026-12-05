@@ -1,6 +1,8 @@
 use crate::work::{COMMIT, Command, Event, VERSION, Worker};
 mod placement;
 mod schedule;
+mod timetable;
+mod timetable_dialogs;
 
 use crate::schedule_work::ScheduleEvent;
 use schedule::SchedulePanel;
@@ -124,7 +126,7 @@ pub fn run() -> bool {
         };
         let common = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_TAB_CLASSES,
+            dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_DATE_CLASSES,
         };
         if InitCommonControlsEx(&common) == 0 {
             return false;
@@ -569,12 +571,15 @@ impl Ui {
             if message.message != WM_KEYDOWN {
                 return false;
             }
-            if self.selected.get() == 0
-                && !self.closing.get()
-                && message.wParam == VK_RETURN as usize
-                && self.schedule.enter()
-            {
-                return true;
+            if self.selected.get() == 0 && !self.closing.get() {
+                if message.wParam == VK_RETURN as usize && self.schedule.enter() {
+                    return true;
+                }
+                if GetKeyState(VK_CONTROL as i32) >= 0
+                    && self.schedule.move_grid_day(message.wParam)
+                {
+                    return true;
+                }
             }
             if GetKeyState(VK_CONTROL as i32) >= 0 {
                 return false;
@@ -633,6 +638,14 @@ unsafe extern "system" fn window_proc(
             SetBkColor(dc, GetSysColor(COLOR_WINDOW));
             SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
             return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
+        }
+        if message == WM_NOTIFY
+            && let Some(result) = UI.with(|slot| {
+                let ui = slot.get()?;
+                ui.schedule.grid_notice(lparam, !ui.closing.get())
+            })
+        {
+            return result;
         }
         let handled = UI.with(|slot| {
             let Some(ui) = slot.get() else { return false };
