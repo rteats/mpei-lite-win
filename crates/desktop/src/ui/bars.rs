@@ -1,10 +1,9 @@
 //! Lazily constructed native sign-in and cached BARS records.
-use super::{BARS_BROWSER_TIMER, Scale, bars_browser::BarsBrowser, control, wide};
+use super::{Scale, bars_browser::BarsBrowser, control, wide};
 use crate::bars_work::{Action, BarsWork, Phase, View};
 use mpei_core::bars::AcademicSnapshot;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
-use std::rc::Rc;
 use windows_sys::Win32::Foundation::{HWND, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, EM_SETLIMITTEXT};
@@ -48,7 +47,7 @@ struct Layout {
 pub(super) struct BarsPanel {
     controls: [HWND; 20],
     window: HWND,
-    browser: RefCell<Option<Rc<BarsBrowser>>>,
+    browser: RefCell<Option<BarsBrowser>>,
     browser_records: Cell<bool>,
     work: BarsWork,
     phase: Cell<Phase>,
@@ -184,15 +183,9 @@ impl BarsPanel {
         };
         place(STATUS, 0, 0, width, status_h);
         let top = status_h;
-        if let Some(browser) = self.browser.borrow().as_ref() {
+        if self.browser.borrow().is_some() {
             place(CLOSE_BROWSER, 0, top, scale.px(160), row);
             place(IMPORT_BROWSER, scale.px(168), top, scale.px(168), row);
-            browser.layout(windows::Win32::Foundation::RECT {
-                left: x,
-                top: y + top + row + gap,
-                right: x + width,
-                bottom: y + height.max(top + row + gap),
-            });
             return;
         }
         let mut next;
@@ -359,59 +352,38 @@ impl BarsPanel {
     }
 
     fn close_browser(&self) {
-        let browser = self.browser.borrow_mut().take();
-        if let Some(browser) = browser {
-            browser.cancel();
-            unsafe { KillTimer(self.window, BARS_BROWSER_TIMER) };
+        if self.browser.borrow_mut().take().is_some() {
             self.set(STATUS, "WebView2 закрыт. Для нового сеанса войдите снова.");
             self.position();
         }
     }
 
-    pub(super) fn browser_input(&self, hwnd: HWND) -> bool {
-        if self.browser.borrow().is_none()
-            || hwnd.is_null()
-            || hwnd == self.window
-            || self.controls.contains(&hwnd)
-        {
-            return false;
-        }
-        // Let WebView2 own default editing and keyboard navigation in its
-        // own child windows rather than the shell's IsDialogMessage handler.
-        unsafe { IsChild(self.window, hwnd) != 0 }
-    }
-
     pub(super) fn browser_changed(&self) {
-        let browser = self.browser.borrow().clone();
-        if let Some(browser) = browser {
-            browser.poll();
-            if let Some(snapshot) = browser.take_snapshot() {
+        let (snapshot, status, stopped) = match self.browser.borrow().as_ref() {
+            Some(browser) => browser.update(),
+            None => return,
+        };
+        if let Some(snapshot) = snapshot {
+            self.close_browser();
+            self.browser_records.set(true);
+            self.has_records.set(true);
+            self.set(RECORDS, &presentation(&snapshot));
+            self.set(
+                FRESHNESS,
+                &format!("Получено: {}", snapshot.fetched_moscow()),
+            );
+            self.set(
+                STATUS,
+                "Данные проверены. Копия доступна до закрытия приложения или выхода.",
+            );
+            self.position();
+        } else {
+            if stopped {
                 self.close_browser();
-                self.browser_records.set(true);
-                self.has_records.set(true);
-                self.set(RECORDS, &presentation(&snapshot));
-                self.set(
-                    FRESHNESS,
-                    &format!("Получено: {}", snapshot.fetched_moscow()),
-                );
-                self.set(
-                    STATUS,
-                    "Данные проверены. Копия доступна до закрытия приложения или выхода.",
-                );
-                self.position();
-            } else {
-                self.set(STATUS, browser.status());
             }
-            unsafe {
-                KillTimer(self.window, BARS_BROWSER_TIMER);
-                if self.browser.borrow().is_some()
-                    && let Some(wait) = browser.wait_ms()
-                {
-                    SetTimer(self.window, BARS_BROWSER_TIMER, wait, None);
-                }
-            }
-            self.sync_controls();
+            self.set(STATUS, status);
         }
+        self.sync_controls();
     }
 
     pub(super) fn enter(&self) -> bool {
@@ -457,11 +429,10 @@ impl BarsPanel {
             if id == CLOSE_BROWSER {
                 self.close_browser();
                 self.sync_controls();
-            } else if id == IMPORT_BROWSER {
-                let browser = self.browser.borrow().clone();
-                if let Some(browser) = browser {
-                    browser.capture();
-                }
+            } else if id == IMPORT_BROWSER
+                && let Some(browser) = self.browser.borrow().as_ref()
+            {
+                browser.capture();
             }
             return true;
         }

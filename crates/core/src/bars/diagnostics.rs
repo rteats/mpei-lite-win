@@ -16,6 +16,22 @@ pub enum DiagnosticStage {
     MainExtraction,
     SummaryExtraction,
     ProtectedStorage,
+    BrowserSta,
+    BrowserProfile,
+    BrowserWindow,
+    BrowserRuntime,
+    BrowserEnvironmentRequest,
+    BrowserEnvironmentCallback,
+    BrowserControllerOptions,
+    BrowserControllerRequest,
+    BrowserControllerCallback,
+    BrowserConfigure,
+    BrowserPolicy,
+    BrowserBounds,
+    BrowserInitialNavigate,
+    BrowserProcess,
+    BrowserClose,
+    BrowserCleanup,
     BrowserNavigation,
     BrowserExtraction,
 }
@@ -60,6 +76,8 @@ pub enum NetworkFailure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
+    Started,
+    TimedOut,
     Ok,
     Verified,
     EmptyPeriod,
@@ -166,6 +184,8 @@ pub struct DiagnosticEvent {
     pub network: Option<NetworkFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<HttpContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hresult: Option<i32>,
     pub elapsed_ms: u64,
 }
 
@@ -175,6 +195,32 @@ pub struct Trace(Option<Arc<dyn Fn(DiagnosticEvent) + Send + Sync>>);
 impl Trace {
     pub fn new(report: impl Fn(DiagnosticEvent) + Send + Sync + 'static) -> Self {
         Self(Some(Arc::new(report)))
+    }
+
+    pub fn report_stage(&self, stage: DiagnosticStage, outcome: Outcome, started: Instant) {
+        self.report_browser_stage(stage, outcome, started, None);
+    }
+
+    pub fn report_browser_stage(
+        &self,
+        stage: DiagnosticStage,
+        outcome: Outcome,
+        started: Instant,
+        hresult: Option<i32>,
+    ) {
+        if let Some(report) = &self.0 {
+            report(DiagnosticEvent {
+                stage,
+                kind: DiagnosticKind::Operation,
+                outcome,
+                route: None,
+                http_status: None,
+                network: None,
+                transport: None,
+                hresult,
+                elapsed_ms: crate::millis(started.elapsed()),
+            });
+        }
     }
 
     pub fn measure(
@@ -239,6 +285,7 @@ impl Measurement {
                 http_status: http_status.filter(|code| (100..=599).contains(code)),
                 network,
                 transport,
+                hresult: None,
                 elapsed_ms: crate::millis(self.started.elapsed()),
             });
         }

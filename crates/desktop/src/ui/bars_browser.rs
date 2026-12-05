@@ -1,24 +1,35 @@
-//! Single-use, explicitly selected WebView2 controller. All COM objects are
-//! confined to the UI's STA; the portable parser runs without COM or cookies.
+//! Single-use WebView2 session on its own pumped STA.
+mod host;
+pub(super) use host::BarsBrowser;
+
 use super::{BARS_BROWSER_CHANGED, wide};
+use host::{CLEANUP, CLOSED, Fixture, INITIALIZING, Profile, Shared};
 use mpei_core::bars::{
-    AcademicSnapshot, BROWSER_START, BrowserCapture, BrowserNext, DiagnosticKind, DiagnosticStage,
-    Failure, Outcome, Trace, browser_can_capture, browser_navigation_allowed,
-    browser_origin_allowed, browser_route,
+    BROWSER_START, BrowserCapture, BrowserNext, DiagnosticKind, DiagnosticStage, Failure, Outcome,
+    browser_can_capture, browser_navigation_allowed, browser_origin_allowed, browser_route,
 };
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::{Rc, Weak};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver},
+};
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
-use windows::Win32::Foundation::{HWND as ComWindow, RECT};
+use windows::Win32::Foundation::{HWND as ComWindow, RECT as ComRect};
 use windows::core::{Error, Interface, PCWSTR, PWSTR, Result};
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HWND, LPARAM, LRESULT, RECT, WAIT_FAILED, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::w;
 
 const INIT_FAILED: &str =
     "Не удалось открыть WebView2. Установите актуальную версию Microsoft Edge WebView2 Runtime.";
@@ -31,8 +42,14 @@ const BAD_PAGE: &str = "Не удалось открыть страницу БА
 const PARSE_FAILED: &str = "Не удалось подтвердить оценки. Сохранённые данные не изменены.";
 const EXPIRED: &str = "Сессия не подтверждена. Завершите вход на сайте.";
 const FIXTURE_URL: &str = "https://mpei-bars-smoke.invalid/";
-const FIXTURE_HTML: &[u8] =
-    b"<!doctype html><title>BARS synthetic offline fixture</title><p>BARS synthetic offline fixture</p>";
+const FIXTURE_HTML: &[u8] = br#"<!doctype html><title>BARS synthetic offline fixture</title>
+<input aria-label="Synthetic browser keyboard input">
+<script>
+let w = innerWidth, h = innerHeight;
+addEventListener('resize', () => {
+    if (innerWidth > w + 35 && innerHeight > h + 35) document.title = 'BARS synthetic resized';
+});
+</script>"#;
 const SNAPSHOT_JS: &str = r#"(() => {
   if (!document.documentElement ||
       document.querySelector('input[type="password"],input[name="AF2_Code"]')) return null;
@@ -47,23 +64,12 @@ impl Drop for Apartment {
     }
 }
 
-thread_local! {
-    static STA: OnceCell<Apartment> = const { OnceCell::new() };
-    static LIMITED_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
-    static ACTIVE: RefCell<Weak<BarsBrowser>> = const { RefCell::new(Weak::new()) };
-    static PROFILE_CLEANUP: RefCell<Option<std::thread::JoinHandle<Option<PathBuf>>>> = const { RefCell::new(None) };
-}
+const CLASS: *const u16 = w!("MPEI.Lite.Win.BarsBrowser");
+const PROCESS_FAILED: &str =
+    "Процесс WebView2 завершился или не отвечает. Откройте новый сеанс после очистки профиля.";
 
-fn ensure_sta() -> bool {
-    STA.with(|slot| {
-        if slot.get().is_none() {
-            if unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } < 0 {
-                return false;
-            }
-            let _ = slot.set(Apartment);
-        }
-        true
-    })
+thread_local! {
+    static SESSION: RefCell<Weak<BrowserSession>> = const { RefCell::new(Weak::new()) };
 }
 
 type Parse = (
@@ -72,38 +78,55 @@ type Parse = (
     std::result::Result<BrowserNext, Failure>,
 );
 
-pub(super) struct BarsBrowser {
-    parent: HWND,
-    profile: Option<tempfile::TempDir>,
+enum Completion {
+    Environment(Result<ICoreWebView2Environment>),
+    Controller(Result<ICoreWebView2Controller>, ICoreWebView2Environment),
+}
+
+struct BrowserSession {
+    window: HWND,
+    label: HWND,
+    shared: Arc<Shared>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
-    rect: Cell<RECT>,
+    completion: RefCell<Option<Completion>>,
+    pending: Cell<bool>,
+    resize: Cell<bool>,
+    focus: Cell<bool>,
     status: Cell<&'static str>,
     ready: Cell<bool>,
-    terminal: Cell<bool>,
     nav_id: Cell<u64>,
     generation: Cell<u64>,
     capture: RefCell<Option<BrowserCapture>>,
     parser: RefCell<Option<Receiver<Parse>>>,
-    result: RefCell<Option<Box<AcademicSnapshot>>>,
     requested: RefCell<Option<String>>,
+    read_next: RefCell<Option<String>>,
     deadline: Cell<Option<Instant>>,
-    fixture: bool,
-    trace: Trace,
+    fixture: Fixture,
+    defer_cleanup: Cell<bool>,
 }
 
-impl BarsBrowser {
-    pub(super) fn open(parent: HWND, trace: Trace) -> std::result::Result<Rc<Self>, &'static str> {
-        if LIMITED_UNTIL.with(|until| until.get().is_some_and(|until| until > Instant::now())) {
-            return Err(LIMITED);
+impl BrowserSession {
+    fn run(shared: Arc<Shared>, fixture: Fixture) {
+        use DiagnosticStage::*;
+        if shared.stopping() {
+            return;
         }
-        if ACTIVE.with(|active| active.borrow().upgrade().is_some()) || !profile_is_clean() {
-            return Err("WebView2 завершает очистку изолированного профиля. Повторите позже.");
+        let began = shared.stage(BrowserSta);
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        if hr < 0 {
+            shared
+                .trace
+                .report_browser_stage(BrowserSta, Outcome::InvalidState, began, Some(hr));
+            shared.fail(INIT_FAILED);
+            return;
         }
-        if !ensure_sta() {
-            return Err(INIT_FAILED);
+        let _apartment = Apartment;
+        shared.trace.report_stage(BrowserSta, Outcome::Ok, began);
+        if shared.stopping() {
+            return;
         }
-        // The loader can otherwise replace the requested user-data folder,
-        // executable or command line. Do not start a changed configuration.
+        let began = shared.stage(BrowserProfile);
+        // Reject overrides before creating any browser profile.
         if [
             "WEBVIEW2_USER_DATA_FOLDER",
             "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
@@ -112,101 +135,406 @@ impl BarsBrowser {
         .iter()
         .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
         {
-            return Err(ISOLATION_FAILED);
+            shared
+                .trace
+                .report_stage(BrowserProfile, Outcome::InvalidState, began);
+            shared.fail(ISOLATION_FAILED);
+            return;
         }
-        let profile = tempfile::Builder::new()
-            .prefix("mpei-bars-view-")
-            .tempdir()
-            .map_err(|_| ISOLATION_FAILED)?;
+        let profile = match Profile::open() {
+            Ok(profile) => profile,
+            Err(_) => {
+                shared
+                    .trace
+                    .report_stage(BrowserProfile, Outcome::CleanupRequired, began);
+                shared.fail(CLEANUP);
+                return;
+            }
+        };
+        shared
+            .trace
+            .report_stage(BrowserProfile, Outcome::Ok, began);
+        let mut defer_cleanup = false;
+        if !shared.stopping() {
+            let began = shared.stage(BrowserWindow);
+            match Self::new(shared.clone(), fixture) {
+                Some(view) => {
+                    shared.trace.report_stage(BrowserWindow, Outcome::Ok, began);
+                    SESSION.with(|slot| slot.replace(Rc::downgrade(&view)));
+                    if view.start_environment(&profile).is_err() {
+                        view.halt(INIT_FAILED);
+                    }
+                    view.pump(&profile);
+                    defer_cleanup = view.defer_cleanup.get();
+                    SESSION.with(|slot| slot.replace(Weak::new()));
+                }
+                None => {
+                    shared
+                        .trace
+                        .report_stage(BrowserWindow, Outcome::InvalidState, began);
+                    shared.fail(INIT_FAILED);
+                }
+            }
+        }
+        let began = shared.stage(BrowserCleanup);
+        shared.trace.report_stage(
+            BrowserCleanup,
+            if !defer_cleanup && profile.clean().is_ok() {
+                Outcome::Ok
+            } else {
+                Outcome::CleanupRequired
+            },
+            began,
+        );
+    }
+
+    fn new(shared: Arc<Shared>, fixture: Fixture) -> Option<Rc<Self>> {
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(browser_window_proc),
+                hInstance: instance,
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                hbrBackground: (COLOR_WINDOW + 1) as HBRUSH,
+                lpszClassName: CLASS,
+                ..std::mem::zeroed()
+            };
+            // Only one session at a time; the class persists across attempts.
+            if RegisterClassW(&class) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410
+            {
+                return None;
+            }
+            // Deliberately no owner HWND: Win32 must not attach the browser
+            // input queue to the main STA via a cross-thread parent/owner.
+            let window = CreateWindowExW(
+                0,
+                CLASS,
+                w!("БАРС — Вход"),
+                WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                840,
+                650,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            if window.is_null() {
+                return None;
+            }
+            let label = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("Запускается WebView2…"),
+                WS_CHILD | WS_VISIBLE,
+                12,
+                12,
+                350,
+                28,
+                window,
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            ShowWindow(window, SW_SHOWNORMAL);
+            windows_sys::Win32::Graphics::Gdi::UpdateWindow(window);
+            Some(Rc::new(Self {
+                window,
+                label,
+                shared,
+                fixture,
+                controller: RefCell::new(None),
+                completion: RefCell::new(None),
+                pending: Cell::new(false),
+                resize: Cell::new(false),
+                focus: Cell::new(true),
+                status: Cell::new(INITIALIZING),
+                ready: Cell::new(false),
+                nav_id: Cell::new(0),
+                generation: Cell::new(0),
+                capture: RefCell::new(None),
+                parser: RefCell::new(None),
+                requested: RefCell::new(None),
+                read_next: RefCell::new(None),
+                deadline: Cell::new(None),
+                defer_cleanup: Cell::new(false),
+            }))
+        }
+    }
+
+    fn start_environment(self: &Rc<Self>, profile: &Profile) -> Result<()> {
+        use DiagnosticStage::*;
+        if self.shared.stopping() {
+            return Ok(());
+        }
+        unsafe {
+            self.step(BrowserRuntime, || {
+                let mut version = PWSTR::null();
+                GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version)?;
+                drop(take_pwstr(version));
+                Ok(())
+            })?;
+        }
+        if self.shared.stopping() {
+            return Ok(());
+        }
         let folder: Vec<u16> = profile
-            .path()
+            .directory
             .as_os_str()
             .encode_wide()
             .chain([0])
             .collect();
-        let view = Rc::new(Self {
-            parent,
-            profile: Some(profile),
-            controller: RefCell::new(None),
-            rect: Cell::new(RECT::default()),
-            status: Cell::new("Запускается WebView2…"),
-            ready: Cell::new(false),
-            terminal: Cell::new(false),
-            nav_id: Cell::new(0),
-            generation: Cell::new(0),
-            capture: RefCell::new(None),
-            parser: RefCell::new(None),
-            result: RefCell::new(None),
-            requested: RefCell::new(None),
-            deadline: Cell::new(Some(Instant::now() + Duration::from_secs(30))),
-            trace,
-            fixture: cfg!(feature = "bars-transport-diagnostics")
-                && std::env::var_os("MPEI_WEBVIEW_SYNTHETIC").as_deref() == Some("1".as_ref()),
-        });
-        ACTIVE.with(|slot| slot.replace(Rc::downgrade(&view)));
-        let pending = view.clone();
+        let pending = Rc::downgrade(self);
+        let began = Instant::now();
         let done =
             CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
-                if !pending.terminal.get()
-                    && hr
-                        .and_then(|_| pending.create_controller(env.ok_or_else(Error::empty)?))
-                        .is_err()
-                {
-                    pending.halt(INIT_FAILED);
+                if let Some(view) = pending.upgrade() {
+                    let result = hr.and_then(|_| env.ok_or_else(Error::empty));
+                    view.report_call(BrowserEnvironmentCallback, &result, began);
+                    view.completion
+                        .replace(Some(Completion::Environment(result)));
+                    view.shared.wake();
                 }
                 Ok(())
             }));
-        unsafe {
+        self.pending.set(true);
+        let result = self.step(BrowserEnvironmentRequest, || unsafe {
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
                 PCWSTR(folder.as_ptr()),
                 None,
                 &done,
             )
-            .map_err(|_| INIT_FAILED)?;
+        });
+        if result.is_err() {
+            self.pending.set(false);
+        } else if self.completion.borrow().is_none() {
+            self.shared.stage(BrowserEnvironmentCallback);
         }
-        Ok(view)
+        result
     }
 
-    fn create_controller(self: &Rc<Self>, env: ICoreWebView2Environment) -> Result<()> {
-        if self.terminal.get() {
-            return Ok(());
-        }
+    fn step<T>(&self, stage: DiagnosticStage, call: impl FnOnce() -> Result<T>) -> Result<T> {
+        let began = self.shared.stage(stage);
+        let result = call();
+        self.report_call(stage, &result, began);
+        result
+    }
+
+    fn report_call<T>(&self, stage: DiagnosticStage, result: &Result<T>, began: Instant) {
+        self.shared.trace.report_browser_stage(
+            stage,
+            result_outcome(result),
+            began,
+            result.as_ref().err().map(|error| error.code().0),
+        );
+    }
+
+    fn create_controller(
+        self: &Rc<Self>,
+        env: ICoreWebView2Environment,
+        profile: &Profile,
+    ) -> Result<()> {
+        use DiagnosticStage::*;
         unsafe {
-            let env7 = env.cast::<ICoreWebView2Environment7>()?;
-            let mut active = PWSTR::null();
-            env7.UserDataFolder(&mut active)?;
-            let active = take_pwstr(active);
-            if self
-                .profile
-                .as_ref()
-                .is_none_or(|p| p.path() != Path::new(&active))
-            {
-                self.halt(ISOLATION_FAILED);
+            let Some((env10, options)) = self.step(BrowserControllerOptions, || {
+                let env7 = env.cast::<ICoreWebView2Environment7>()?;
+                let mut active = PWSTR::null();
+                env7.UserDataFolder(&mut active)?;
+                let active = take_pwstr(active);
+                if profile.directory != Path::new(&active) {
+                    self.halt(ISOLATION_FAILED);
+                    return Ok(None);
+                }
+                let env10 = env.cast::<ICoreWebView2Environment10>()?;
+                let options = env10.CreateCoreWebView2ControllerOptions()?;
+                options.SetIsInPrivateModeEnabled(true)?;
+                Ok(Some((env10, options)))
+            })?
+            else {
+                return Ok(());
+            };
+            let began = self.shared.stage(BrowserControllerRequest);
+            if matches!(self.fixture, Fixture::ControllerDelay | Fixture::Watchdog) {
+                self.set_status("WebView2 synthetic controller delay.");
+                if self.fixture == Fixture::Watchdog {
+                    self.shared.arm_synthetic_watchdog();
+                }
+                // Model an SDK call blocking this apartment before a controller
+                // exists; there is deliberately no message pump in this wait.
+                std::thread::sleep(Duration::from_secs(if self.fixture == Fixture::Watchdog {
+                    12
+                } else {
+                    5
+                }));
+            }
+            if self.shared.stopping() {
+                self.shared
+                    .trace
+                    .report_stage(BrowserControllerRequest, Outcome::Cancelled, began);
                 return Ok(());
             }
-            let env10 = env.cast::<ICoreWebView2Environment10>()?;
-            let options = env10.CreateCoreWebView2ControllerOptions()?;
-            options.SetIsInPrivateModeEnabled(true)?;
-            // Keep the disposable directory alive until the asynchronous
-            // callback. Closing the pane marks it terminal; a controller
-            // delivered after cancellation is never attached or navigated.
-            let pending = self.clone();
+            let pending = Rc::downgrade(self);
+            let callback_started = Instant::now();
             let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                 move |hr, controller| {
-                    if pending.terminal.get() {
-                        pending.controller.replace(controller);
-                    } else if hr
-                        .and_then(|_| pending.attach(controller.ok_or_else(Error::empty)?, &env))
-                        .is_err()
-                    {
-                        pending.halt(INIT_FAILED);
+                    if let Some(view) = pending.upgrade() {
+                        let result = hr.and_then(|_| controller.ok_or_else(Error::empty));
+                        view.report_call(BrowserControllerCallback, &result, callback_started);
+                        view.completion
+                            .replace(Some(Completion::Controller(result, env)));
+                        view.shared.wake();
                     }
                     Ok(())
                 },
             ));
-            env10.CreateCoreWebView2ControllerWithOptions(ComWindow(self.parent), &options, &done)
+            self.pending.set(true);
+            let result = env10.CreateCoreWebView2ControllerWithOptions(
+                ComWindow(self.window),
+                &options,
+                &done,
+            );
+            self.report_call(BrowserControllerRequest, &result, began);
+            if result.is_err() {
+                self.pending.set(false);
+            } else if self.completion.borrow().is_none() {
+                self.shared.stage(BrowserControllerCallback);
+            }
+            result
         }
+    }
+
+    fn pump(self: &Rc<Self>, profile: &Profile) {
+        let mut hidden = false;
+        loop {
+            let completion = self.completion.borrow_mut().take();
+            if let Some(completion) = completion {
+                self.pending.set(false);
+                let result = match completion {
+                    Completion::Environment(env) if !self.shared.stopping() => {
+                        env.and_then(|env| self.create_controller(env, profile))
+                    }
+                    Completion::Controller(ctrl, env) => ctrl.and_then(|ctrl| {
+                        // Retain a late controller only to close it on this STA.
+                        self.controller.replace(Some(ctrl.clone()));
+                        if self.shared.stopping() {
+                            return Ok(());
+                        }
+                        self.step(DiagnosticStage::BrowserConfigure, || {
+                            self.attach(ctrl.clone(), &env)
+                        })?;
+                        if !self.shared.stopping() {
+                            self.step(DiagnosticStage::BrowserInitialNavigate, || {
+                                let wv = unsafe { ctrl.CoreWebView2()? };
+                                self.deadline
+                                    .set(Some(Instant::now() + Duration::from_secs(25)));
+                                let url = if self.synthetic() {
+                                    FIXTURE_URL
+                                } else {
+                                    BROWSER_START
+                                };
+                                unsafe { wv.Navigate(PCWSTR(wide(url).as_ptr())) }
+                            })?;
+                            self.shared.started();
+                        }
+                        Ok(())
+                    }),
+                    _ => Ok(()),
+                };
+                if result.is_err() {
+                    self.halt(INIT_FAILED);
+                }
+            }
+            if self.shared.stopping() {
+                if !hidden {
+                    unsafe { ShowWindow(self.window, SW_HIDE) };
+                    hidden = true;
+                }
+                // Do not tear down the apartment with the loader/controller
+                // callback outstanding. Main shutdown does not wait on this STA.
+                if !self.pending.get() {
+                    break;
+                }
+            } else {
+                if self.resize.replace(false) && self.resize_controller().is_err() {
+                    self.halt(BAD_PAGE);
+                    continue;
+                }
+                if self.focus.replace(false) && unsafe { GetForegroundWindow() == self.window } {
+                    let ctrl = self.controller.borrow().clone();
+                    if let Some(ctrl) = ctrl {
+                        let _ =
+                            unsafe { ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+                    }
+                }
+                if self.shared.take_capture() {
+                    self.capture();
+                }
+                let next = self.read_next.borrow_mut().take();
+                if let Some(uri) = next
+                    && !self.webview().is_some_and(|wv| self.read(&wv, uri).is_ok())
+                {
+                    self.halt(PARSE_FAILED);
+                }
+                self.poll();
+            }
+            let timeout = if self.shared.stopping() {
+                u32::MAX
+            } else {
+                self.deadline.get().map_or(u32::MAX, |at| {
+                    (at.saturating_duration_since(Instant::now()).as_millis() as u32).max(1)
+                })
+            };
+            let wake = self.shared.wake_handle();
+            unsafe {
+                let wait = MsgWaitForMultipleObjectsEx(
+                    1,
+                    &wake,
+                    timeout,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+                if wait == WAIT_FAILED {
+                    self.halt(BAD_PAGE);
+                    break;
+                }
+                let mut message: MSG = std::mem::zeroed();
+                // Bound each batch so flooded window messages can't starve cancel.
+                for _ in 0..64 {
+                    if PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
+                        break;
+                    }
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+        self.close();
+    }
+
+    fn synthetic(&self) -> bool {
+        self.fixture != Fixture::Off
+    }
+
+    fn resize_controller(&self) -> Result<()> {
+        let ctrl = self.controller.borrow().clone();
+        if let Some(ctrl) = ctrl {
+            let mut r = RECT::default();
+            if unsafe { GetClientRect(self.window, &mut r) } == 0 {
+                return Err(Error::from_thread());
+            }
+            unsafe {
+                ctrl.NotifyParentWindowPositionChanged()?;
+                ctrl.SetBounds(ComRect {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                })?;
+            }
+        }
+        Ok(())
     }
 
     fn attach(
@@ -215,15 +543,17 @@ impl BarsBrowser {
         env: &ICoreWebView2Environment,
     ) -> Result<()> {
         unsafe {
-            if self.terminal.get() {
-                return ctrl.Close();
+            if self.shared.stopping() {
+                return Ok(());
             }
-            self.controller.replace(Some(ctrl.clone()));
             let wv = ctrl.CoreWebView2()?;
             let mut in_private = false.into();
             wv.cast::<ICoreWebView2_13>()?
                 .Profile()?
                 .IsInPrivateModeEnabled(&mut in_private)?;
+            if self.shared.stopping() {
+                return Ok(());
+            }
             if !in_private.as_bool() {
                 self.halt(ISOLATION_FAILED);
                 return Ok(());
@@ -239,6 +569,7 @@ impl BarsBrowser {
             let settings4 = settings.cast::<ICoreWebView2Settings4>()?;
             settings4.SetIsPasswordAutosaveEnabled(false)?;
             settings4.SetIsGeneralAutofillEnabled(false)?;
+            let configuring_policy = self.shared.stage(DiagnosticStage::BrowserPolicy);
             let mut token = 0;
             wv.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
@@ -297,7 +628,7 @@ impl BarsBrowser {
                     let args = args.ok_or_else(Error::empty)?;
                     let uri = request_uri(&args.Request()?)?;
                     let view = policy.upgrade();
-                    if view.as_ref().is_some_and(|view| view.fixture && !view.terminal.get())
+                    if view.as_ref().is_some_and(|view| view.synthetic() && !view.shared.stopping())
                         && uri == FIXTURE_URL
                     {
                         let stream = windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal(
@@ -310,8 +641,8 @@ impl BarsBrowser {
                         args.SetResponse(&response)?;
                         return Ok(());
                     }
-                    let allowed = view.is_some_and(|view| !view.terminal.get()
-                        && !view.fixture && browser_origin_allowed(&uri));
+                    let allowed = view.is_some_and(|view| !view.shared.stopping()
+                        && !view.synthetic() && browser_origin_allowed(&uri));
                     if !allowed {
                         let response = env.CreateWebResourceResponse(
                             None,
@@ -333,23 +664,25 @@ impl BarsBrowser {
                         return args.SetCancel(true);
                     };
                     let uri = event_uri(&args)?;
-                    let fixture = view.fixture && uri == FIXTURE_URL;
-                    if view.terminal.get()
-                        || (!fixture && (view.fixture || !browser_navigation_allowed(&uri)))
+                    let fixture = view.synthetic() && uri == FIXTURE_URL;
+                    if view.shared.stopping()
+                        || (!fixture && (view.synthetic() || !browser_navigation_allowed(&uri)))
                     {
                         return args.SetCancel(true);
                     }
-                    let capture = view.capture.borrow();
-                    let requested = view.requested.borrow();
-                    let allowed = if let (Some(capture), Some(requested)) =
-                        (capture.as_ref(), requested.as_ref())
-                    {
-                        capture.allows_navigation(requested, &uri)
-                    } else {
-                        fixture
-                            || (capture.is_none()
-                                && view.parser.borrow().is_none()
-                                && BrowserCapture::is_passive_navigation(&uri))
+                    let allowed = {
+                        let capture = view.capture.borrow();
+                        let requested = view.requested.borrow();
+                        if let (Some(capture), Some(requested)) =
+                            (capture.as_ref(), requested.as_ref())
+                        {
+                            capture.allows_navigation(requested, &uri)
+                        } else {
+                            fixture
+                                || (capture.is_none()
+                                    && view.parser.borrow().is_none()
+                                    && BrowserCapture::is_passive_navigation(&uri))
+                        }
                     };
                     if !allowed {
                         return args.SetCancel(true);
@@ -402,9 +735,46 @@ impl BarsBrowser {
                     })),
                     &mut token,
                 )?;
-            ctrl.SetBounds(self.rect.get())?;
+            let weak = Rc::downgrade(self);
+            wv.add_ProcessFailed(
+                &ProcessFailedEventHandler::create(Box::new(move |_, _| {
+                    if let Some(view) = weak.upgrade() {
+                        view.shared.trace.report_stage(
+                            DiagnosticStage::BrowserProcess,
+                            Outcome::InvalidState,
+                            Instant::now(),
+                        );
+                        view.halt(PROCESS_FAILED);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            self.shared.trace.report_stage(
+                DiagnosticStage::BrowserPolicy,
+                Outcome::Ok,
+                configuring_policy,
+            );
+            self.step(DiagnosticStage::BrowserBounds, || self.resize_controller())?;
+            if !self.label.is_null() {
+                ShowWindow(self.label, SW_HIDE);
+            }
             ctrl.SetIsVisible(true)?;
-            if self.fixture {
+            if self.synthetic() {
+                let view = Rc::downgrade(self);
+                wv.add_DocumentTitleChanged(
+                    &DocumentTitleChangedEventHandler::create(Box::new(move |sender, _| {
+                        if let (Some(view), Some(wv)) = (view.upgrade(), sender) {
+                            let mut title = PWSTR::null();
+                            wv.DocumentTitle(&mut title)?;
+                            if take_pwstr(title) == "BARS synthetic resized" {
+                                view.set_status("WebView2 synthetic fixture resized.");
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
                 self.set_status("WebView2 controller ready; rendering offline fixture.");
                 let view = Rc::downgrade(self);
                 wv.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(
@@ -414,7 +784,7 @@ impl BarsBrowser {
                             let done = ExecuteScriptCompletedHandler::create(Box::new(
                                 move |hr, result| {
                                     if let Some(view) = view.upgrade()
-                                        && !view.terminal.get()
+                                        && !view.shared.stopping()
                                         && hr.is_ok()
                                         && result == "true"
                                     {
@@ -436,10 +806,10 @@ impl BarsBrowser {
                     })),
                     &mut token,
                 )?;
-                wv.Navigate(PCWSTR(wide(FIXTURE_URL).as_ptr()))
-            } else {
-                wv.Navigate(PCWSTR(wide(BROWSER_START).as_ptr()))
             }
+            self.focus.set(true);
+            self.shared.wake();
+            Ok(())
         }
     }
 
@@ -451,10 +821,10 @@ impl BarsBrowser {
         unsafe {
             let mut id = 0;
             args.NavigationId(&mut id)?;
-            if self.terminal.get() || id != self.nav_id.get() {
+            if self.shared.stopping() || id != self.nav_id.get() {
                 return Ok(());
             }
-            if self.fixture {
+            if self.synthetic() {
                 return Ok(());
             }
             self.deadline.set(None);
@@ -464,7 +834,8 @@ impl BarsBrowser {
             let mut success = false.into();
             args.IsSuccess(&mut success)?;
             let uri = source(wv)?;
-            self.trace
+            self.shared
+                .trace
                 .measure(
                     DiagnosticStage::BrowserNavigation,
                     DiagnosticKind::Http,
@@ -500,7 +871,8 @@ impl BarsBrowser {
                 BrowserCapture::is_entry_document(&uri)
             });
             if continuing && self.ready.get() {
-                self.read(wv, uri)?;
+                self.read_next.replace(Some(uri));
+                self.shared.wake();
             } else {
                 if continuing {
                     self.capture.borrow_mut().take();
@@ -546,7 +918,7 @@ impl BarsBrowser {
             let Some(view) = weak.upgrade() else {
                 return Ok(());
             };
-            if view.terminal.get()
+            if view.shared.stopping()
                 || view.generation.get() != generation
                 || view.webview().and_then(|wv| source(&wv).ok()).as_ref() != Some(&uri)
             {
@@ -558,8 +930,8 @@ impl BarsBrowser {
                 && body.len() <= 6_000_000
             {
                 let (send, receive) = mpsc::channel();
-                let parent = view.parent as usize;
-                let observation = view.trace.measure(
+                let wake = view.shared.clone();
+                let observation = view.shared.trace.measure(
                     DiagnosticStage::BrowserExtraction,
                     DiagnosticKind::Verification,
                     Some(browser_route(&uri)),
@@ -571,7 +943,7 @@ impl BarsBrowser {
                         .and_then(|body| capture.accept(&uri, body));
                     observation.result(&result, Outcome::Verified);
                     let _ = send.send((generation, capture, result));
-                    unsafe { PostMessageW(parent as HWND, BARS_BROWSER_CHANGED, 0, 0) };
+                    wake.wake();
                 });
             } else {
                 view.set_status(PARSE_FAILED);
@@ -596,12 +968,12 @@ impl BarsBrowser {
             .and_then(|r| r.try_recv().ok());
         if let Some((generation, capture, result)) = parsed {
             self.parser.borrow_mut().take();
-            if self.terminal.get() || generation != self.generation.get() {
+            if self.shared.stopping() || generation != self.generation.get() {
                 return;
             }
             match result {
                 Ok(BrowserNext::Complete(records)) => {
-                    self.result.replace(Some(records));
+                    self.shared.publish(self.status.get(), false, Some(records));
                 }
                 Ok(BrowserNext::Navigate(url)) => {
                     self.capture.replace(Some(capture));
@@ -619,62 +991,24 @@ impl BarsBrowser {
         }
     }
 
-    pub(super) fn cancel(&self) {
-        self.terminal.set(true);
-        self.deadline.set(None);
-    }
-
-    pub(super) fn take_snapshot(&self) -> Option<Box<AcademicSnapshot>> {
-        self.result.borrow_mut().take()
-    }
-
-    pub(super) fn can_capture(&self) -> bool {
+    fn can_capture(&self) -> bool {
         self.ready.get()
-            && !self.terminal.get()
+            && !self.shared.stopping()
             && self.capture.borrow().is_none()
             && self.parser.borrow().is_none()
     }
 
-    pub(super) fn layout(&self, rect: RECT) {
-        self.rect.set(rect);
-        if let Some(ctrl) = self.controller.borrow().as_ref() {
-            let _ = unsafe { ctrl.SetBounds(rect) };
-        }
-    }
-
-    pub(super) fn wait_ms(&self) -> Option<u32> {
-        self.deadline.get().map(|deadline| {
-            (deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u32)
-                .max(15)
-        })
-    }
-
-    pub(super) fn status(&self) -> &'static str {
-        self.status.get()
-    }
-
     fn webview(&self) -> Option<ICoreWebView2> {
-        self.controller
-            .borrow()
-            .as_ref()
-            .and_then(|ctrl| unsafe { ctrl.CoreWebView2().ok() })
+        let ctrl = self.controller.borrow().clone()?;
+        unsafe { ctrl.CoreWebView2().ok() }
     }
 
     fn halt(&self, status: &'static str) {
-        self.terminal.set(true);
         if status == LIMITED {
-            LIMITED_UNTIL.with(|until| until.set(Some(Instant::now() + Duration::from_secs(300))));
+            self.shared.limit();
         }
-        self.deadline.set(None);
         self.ready.set(false);
-        self.capture.borrow_mut().take();
-        self.requested.borrow_mut().take();
-        if let Some(wv) = self.webview() {
-            let _ = unsafe { wv.Stop() };
-        }
-        self.set_status(status);
+        self.shared.fail(status);
     }
 
     fn set_status(&self, status: &'static str) {
@@ -683,75 +1017,97 @@ impl BarsBrowser {
     }
 
     fn notify(&self) {
-        unsafe { PostMessageW(self.parent, BARS_BROWSER_CHANGED, 0, 0) };
+        self.shared
+            .publish(self.status.get(), self.can_capture(), None);
     }
-}
 
-impl Drop for BarsBrowser {
-    fn drop(&mut self) {
-        let Some(ctrl) = self.controller.get_mut().take() else {
-            return;
-        };
+    fn close(&self) {
+        let began = self.shared.stage(DiagnosticStage::BrowserClose);
+        let ctrl = self.controller.borrow_mut().take();
+        let mut handle = std::ptr::null_mut();
+        let mut close_result = Ok(());
         unsafe {
-            let mut pid = 0;
-            if let Ok(wv) = ctrl.CoreWebView2() {
-                let _ = wv.BrowserProcessId(&mut pid);
-                let _ = wv.Stop();
-            }
-            // Obtain the process handle before Close to prevent PID reuse.
-            let handle = if pid > 0 {
-                windows_sys::Win32::System::Threading::OpenProcess(0x0010_0000, 0, pid)
-            } else {
-                std::ptr::null_mut()
-            };
-            let _ = ctrl.Close();
-            if let Some(profile) = self.profile.take() {
-                let handle = handle as usize;
-                let cleanup = std::thread::spawn(move || {
-                    if handle != 0 {
-                        let _ = windows_sys::Win32::System::Threading::WaitForSingleObject(
-                            handle as _,
-                            20_000,
-                        );
-                        let _ = windows_sys::Win32::Foundation::CloseHandle(handle as _);
+            if let Some(ctrl) = ctrl {
+                if let Ok(wv) = ctrl.CoreWebView2() {
+                    let mut pid = 0;
+                    if wv.BrowserProcessId(&mut pid).is_ok() && pid != 0 {
+                        handle = OpenProcess(0x0010_0000, 0, pid);
                     }
-                    let directory = profile.path().to_path_buf();
-                    profile.close().err().map(|_| directory)
-                });
-                PROFILE_CLEANUP.with(|slot| {
-                    slot.replace(Some(cleanup));
-                });
+                }
+                close_result = ctrl.Close();
+            }
+            DestroyWindow(self.window);
+            if !handle.is_null() {
+                // Off the main thread. A runtime that cannot release the profile
+                // is not safe to reuse; restart recovery owns the durable directory.
+                if WaitForSingleObject(handle, u32::MAX) != 0 {
+                    self.defer_cleanup.set(true);
+                }
+                CloseHandle(handle);
             }
         }
+        self.defer_cleanup
+            .set(self.defer_cleanup.get() || close_result.is_err());
+        self.report_call(DiagnosticStage::BrowserClose, &close_result, began);
     }
 }
 
-fn profile_is_clean() -> bool {
-    PROFILE_CLEANUP.with(|slot| {
-        let mut job = slot.borrow_mut();
-        if job.as_ref().is_some_and(|job| !job.is_finished()) {
-            return false;
-        }
-        if let Some(directory) = job.take().and_then(|job| job.join().ok().flatten()) {
-            job.replace(std::thread::spawn(move || {
-                match std::fs::remove_dir_all(&directory) {
-                    Ok(()) => None,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(_) => Some(directory),
-                }
-            }));
-            return false;
-        }
-        true
-    })
+fn result_outcome<T>(result: &Result<T>) -> Outcome {
+    if result.is_ok() {
+        Outcome::Ok
+    } else {
+        Outcome::InvalidState
+    }
 }
 
-pub(super) fn finish_cleanup() {
-    PROFILE_CLEANUP.with(|slot| {
-        if let Some(job) = slot.borrow_mut().take() {
-            let _ = job.join();
+unsafe extern "system" fn browser_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    let view = SESSION.with(|slot| slot.borrow().upgrade());
+    if let Some(view) = view {
+        match message {
+            WM_CLOSE => {
+                view.halt(CLOSED);
+                return 0;
+            }
+            WM_SIZE | WM_MOVE => {
+                view.resize.set(true);
+                view.shared.wake();
+            }
+            WM_ACTIVATE if (wp & 0xFFFF) != WA_INACTIVE as usize => {
+                view.focus.set(true);
+                view.shared.wake();
+            }
+            WM_DPICHANGED => unsafe {
+                let r = &*(lp as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                view.resize.set(true);
+                view.shared.wake();
+                return 0;
+            },
+            WM_GETMINMAXINFO => unsafe {
+                use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+                let scale = GetDpiForWindow(hwnd).max(96) as i32;
+                let info = &mut *(lp as *mut MINMAXINFO);
+                info.ptMinTrackSize.x = 420 * scale / 96;
+                info.ptMinTrackSize.y = 320 * scale / 96;
+                return 0;
+            },
+            _ => {}
         }
-    });
+    }
+    unsafe { DefWindowProcW(hwnd, message, wp, lp) }
 }
 
 fn source(wv: &ICoreWebView2) -> Result<String> {

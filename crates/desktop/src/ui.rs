@@ -36,7 +36,6 @@ const READY: PCWSTR = w!("Local\\MPEI.Lite.Win.Ready");
 const WORK_COMPLETE: u32 = WM_APP + 1;
 const ACTIVATE: u32 = WM_APP + 2;
 const BARS_BROWSER_CHANGED: u32 = WM_APP + 3;
-const BARS_BROWSER_TIMER: usize = 6;
 const STARTUP_TIMER: usize = 1;
 const SETTINGS_WAIT_MS: u32 = 200;
 const OPEN_SETTINGS: usize = 100;
@@ -176,7 +175,6 @@ pub fn run() -> bool {
                     ui.worker.shutdown();
                     DeleteObject(ui.font.get());
                 });
-                bars_browser::finish_cleanup();
                 return result == 0;
             }
             let handled = UI.with(|slot| {
@@ -194,14 +192,8 @@ pub fn run() -> bool {
                     }
                     return IsDialogMessageW(prefs.window, &message) != 0;
                 }
-                if ui
-                    .bars
-                    .get()
-                    .is_some_and(|bars| bars.browser_input(message.hwnd))
-                {
-                    return false;
-                }
-                ui.shortcut(&message) || IsDialogMessageW(ui.window, &message) != 0
+                (message.hwnd == ui.window || IsChild(ui.window, message.hwnd) != 0)
+                    && (ui.shortcut(&message) || IsDialogMessageW(ui.window, &message) != 0)
             });
             if !handled {
                 TranslateMessage(&message);
@@ -775,11 +767,6 @@ unsafe extern "system" fn window_proc(
                 }
                 WM_TIMER if wparam == STARTUP_TIMER => ui.show_initial(None),
                 WM_TIMER if wparam == MOSCOW_CLOCK_TIMER => ui.schedule.tick_clock(),
-                WM_TIMER if wparam == BARS_BROWSER_TIMER => {
-                    if let Some(bars) = ui.bars.get() {
-                        bars.browser_changed();
-                    }
-                }
                 BARS_BROWSER_CHANGED => {
                     if let Some(bars) = ui.bars.get() {
                         bars.browser_changed();
