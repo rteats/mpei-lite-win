@@ -181,12 +181,12 @@ impl BrowserSession {
         // Neither the main window nor WebView2 callbacks depend on this wait.
         drop(apartment);
         let began = shared.stage(BrowserCleanup);
-        let exited = process.is_none_or(|handle| {
-            (unsafe { WaitForSingleObject(handle.0, u32::MAX) }) == WAIT_OBJECT_0
+        let exited = process.as_ref().is_some_and(|handle| {
+            (unsafe { WaitForSingleObject(handle.0, 10_000) }) == WAIT_OBJECT_0
         });
         shared.trace.report_stage(
             BrowserCleanup,
-            if exited && !defer_cleanup && profile.clean().is_ok() {
+            if (exited || (process.is_none() && !defer_cleanup)) && profile.clean().is_ok() {
                 Outcome::Ok
             } else {
                 Outcome::CleanupRequired

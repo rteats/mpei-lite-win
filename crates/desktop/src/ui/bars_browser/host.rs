@@ -338,9 +338,24 @@ impl Profile {
 }
 
 fn remove_profile(path: &std::path::Path) -> io::Result<()> {
-    // remove_dir_all does not follow directory symlinks or junctions on Windows.
-    match std::fs::remove_dir_all(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+    // WebView2 utility processes and NTFS can briefly retain handles after the
+    // browser exits. Allow those to drain, but don't treat a locked file as
+    // absent. This is only called on the browser worker, while holding the lease.
+    let mut pause = Duration::from_millis(40);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // remove_dir_all does not follow directory symlinks or junctions on Windows.
+        match std::fs::remove_dir_all(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err)
+                if (err.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(32 | 33 | 145)))
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(250));
+            }
+            result => return result,
+        }
     }
 }

@@ -880,8 +880,12 @@ function Test-BarsWebViewEarlyLifecycle {
         Assert (!(Test-Path -LiteralPath $dir)) 'Abandoned profile survived successful recovery'
         [void][DesktopSmoke]::PostMessage((Find-BarsBrowser), 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
         [void](Wait-Until { (Find-BarsBrowser) -eq [IntPtr]::Zero } 'Closing browser with its window chrome did not work')
-        Wait-BarsBrowserClean
+        try { Wait-BarsBrowserClean } catch {
+            Write-WebViewStages (Read-ExportedBarsJournal)
+            throw
+        }
         Stop-Desktop
+        Write-Host 'WebView2 delayed start, watchdog, and restart cleanup passed.'
 
         $env:MPEI_WEBVIEW_TEST_DELAY = 'missing'
         Start-Desktop
@@ -897,6 +901,7 @@ function Test-BarsWebViewEarlyLifecycle {
             })
         if ($missing.Count -eq 0) { Write-WebViewStages $journal }
         Assert ($missing.Count -eq 1) 'Missing-runtime diagnostics did not include the numeric failure'
+        Write-Host 'WebView2 missing-runtime case passed.'
         Wait-BarsBrowserClean
         Stop-Desktop
     } finally {
@@ -957,6 +962,7 @@ function Test-BarsWebView {
         [void](Wait-Until {
             [DesktopSmoke]::ReadText($status) -eq 'WebView2 synthetic fixture resized.'
         } 'The WebView2 content did not resize with the Win32 window')
+        Write-Host 'WebView2 native viewport resize passed.'
         $active = Snapshot-WebViewTree
         Assert ($active.webview_processes -gt 0) 'Fixture did not use a WebView2 process'
         $close = [DesktopSmoke]::GetDlgItem($window, 338)
@@ -987,6 +993,7 @@ function Test-BarsWebView {
         } 'Browser-process failure did not restore native sign-in' -TimeoutMs 10000)
         $journal = Read-ExportedBarsJournal
         Assert ($journal -match '"stage":"browser_process".*"outcome":"invalid_state"') 'Missing browser-process failure diagnostic'
+        Write-Host 'WebView2 browser-process failure case passed.'
         Stop-Desktop
     } finally {
         $env:MPEI_WEBVIEW_SYNTHETIC = $originalFixture
@@ -1166,6 +1173,10 @@ try {
     Test-BarsCleanupRecovery
     Test-NativeSchedule
     'Windows desktop smoke passed.'
+} catch {
+    # Never let a secondary scratch cleanup failure hide the failed assertion.
+    Write-Host ('Desktop smoke failed: ' + $_.Exception.Message)
+    throw
 } finally {
     if ($app -and !$app.HasExited) {
         $app.Kill()
@@ -1175,7 +1186,16 @@ try {
     if (Test-Path -LiteralPath $scratch) {
         $verifiedScratch = (Resolve-Path -LiteralPath $scratch).Path
         if ($verifiedScratch -eq $scratch -and (Split-Path -Leaf $verifiedScratch) -match '^mpei-win-smoke-[0-9a-f-]{36}$') {
-            Remove-Item -LiteralPath $verifiedScratch -Recurse -Force
+            $removed = $false
+            for ($attempt = 0; !$removed -and $attempt -lt 12; $attempt++) {
+                try {
+                    Remove-Item -LiteralPath $verifiedScratch -Recurse -Force
+                    $removed = $true
+                } catch {
+                    Start-Sleep -Milliseconds 250
+                }
+            }
+            if (!$removed) { Write-Warning 'Synthetic scratch files remain locked; the ephemeral runner owns them.' }
         }
     }
 }
