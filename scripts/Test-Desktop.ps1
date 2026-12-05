@@ -2,6 +2,7 @@ param(
     [string]$Executable = 'target/release/mpei-lite-win.exe',
     [switch]$Profile,
     [switch]$ScheduleProfile,
+    [switch]$WebViewProfile,
     [ValidateRange(1, 600)][int]$ScheduleIdleSeconds = 5
 )
 
@@ -757,6 +758,65 @@ function Test-NativeSchedule {
     }
 }
 
+function Test-BarsWebView {
+    # Diagnostic build only. about:blank holds an in-app synthetic fixture;
+    # neither WebView2 nor the native client accesses BARS in this test.
+    $originalFixture = $env:MPEI_WEBVIEW_SYNTHETIC
+    $env:MPEI_WEBVIEW_SYNTHETIC = '1'
+    try {
+        Start-Desktop
+        function Snapshot-WebViewTree {
+            $processTree = @(Get-CimInstance Win32_Process)
+            $ids = @($app.Id)
+            do {
+                $next = @($processTree | Where-Object { $_.ParentProcessId -in $ids -and $_.ProcessId -notin $ids } | ForEach-Object { [int]$_.ProcessId })
+                $ids += $next
+            } while ($next.Count -gt 0)
+            $processes = @(Get-Process -Id $ids -ErrorAction SilentlyContinue)
+            $app.Refresh()
+            [pscustomobject]@{
+                app_private_bytes = [DesktopSmoke]::PrivateWorkingSet($app.Handle)
+                webview_processes = @($processes | Where-Object { $_.ProcessName -eq 'msedgewebview2' }).Count
+                webview_working_set_bytes = [long](($processes | Where-Object { $_.ProcessName -eq 'msedgewebview2' } | Measure-Object -Property WorkingSet64 -Sum).Sum)
+                webview_ids = @($processes | Where-Object { $_.ProcessName -eq 'msedgewebview2' } | ForEach-Object { $_.Id })
+            }
+        }
+        $schedule = Snapshot-WebViewTree
+        Assert ($schedule.webview_processes -eq 0) 'WebView2 started during Schedule startup'
+        $tab = [DesktopSmoke]::FindClass($window, [IntPtr]::Zero, 'SysTabControl32')
+        [void][DesktopSmoke]::Send($tab, 0x0100, 0x27)
+        $open = [DesktopSmoke]::GetDlgItem($window, 337)
+        [void](Wait-Until { [DesktopSmoke]::IsWindowVisible($open) -and [DesktopSmoke]::IsWindowEnabled($open) } 'The explicit WebView2 option did not become available')
+        Assert ((Snapshot-WebViewTree).webview_processes -eq 0) 'Opening native BARS initialized WebView2 before selection'
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        [void][DesktopSmoke]::Send($open, 0x00F5)
+        $status = [DesktopSmoke]::GetDlgItem($window, 320)
+        [void](Wait-Until {
+            [DesktopSmoke]::ReadText($status) -eq 'WebView2 synthetic fixture loaded.'
+        } 'WebView2 did not load the offline fixture' -TimeoutMs 32000)
+        $timer.Stop()
+        $active = Snapshot-WebViewTree
+        Assert ($active.webview_processes -gt 0) 'Fixture did not use a WebView2 process'
+        $close = [DesktopSmoke]::GetDlgItem($window, 338)
+        [void][DesktopSmoke]::Send($close, 0x00F5)
+        [void](Wait-Until {
+            @(Get-Process -Id $active.webview_ids -ErrorAction SilentlyContinue).Count -eq 0
+        } 'The WebView2 process tree did not terminate after close' -TimeoutMs 25000)
+        $closed = Snapshot-WebViewTree
+        [pscustomobject]@{
+            webview_fixture_ready_ms = $timer.ElapsedMilliseconds
+            executable_bytes = (Get-Item -LiteralPath $executablePath).Length
+            dpi = [DesktopSmoke]::GetDpiForWindow($window)
+            schedule = $schedule
+            browser_open = $active
+            browser_closed = $closed
+        } | ConvertTo-Json -Depth 4 -Compress
+        Stop-Desktop
+    } finally {
+        $env:MPEI_WEBVIEW_SYNTHETIC = $originalFixture
+    }
+}
+
 Assert ((Find-Main) -eq [IntPtr]::Zero) 'Close the existing MPEI Lite Win instance before the smoke test'
 $originalData = $env:LOCALAPPDATA
 $scratch = Join-Path ([IO.Path]::GetTempPath()) "mpei-win-smoke-$([guid]::NewGuid())"
@@ -926,6 +986,7 @@ try {
     Remove-Item -LiteralPath $diagnosticsDirectory
     Move-Item -LiteralPath (Join-Path $data 'diagnostics-before-failure') -Destination $diagnosticsDirectory
     Test-NativeBars
+    if ($WebViewProfile) { Test-BarsWebView }
     Test-BarsCleanupRecovery
     Test-NativeSchedule
     'Windows desktop smoke passed.'

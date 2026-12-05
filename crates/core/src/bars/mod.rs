@@ -1,4 +1,9 @@
 //! Direct BARS login and validated academic extraction. Sensitive types deliberately lack Debug.
+mod browser;
+pub use browser::{
+    BROWSER_START, BrowserCapture, BrowserNext, browser_can_capture, browser_navigation_allowed,
+    browser_origin_allowed,
+};
 mod diagnostics;
 mod html;
 mod http;
@@ -747,4 +752,9 @@ fn unique(mut ids: BTreeSet<String>) -> Result<String, Failure> {
         return Err(Failure::AmbiguousStudent);
     }
     ids.pop_first().ok_or(Failure::StudentUnavailable)
+}
+
+/// Export only a category for a WebView document, never its URL.
+pub fn browser_route(uri: &str) -> Route {
+    Url::parse(uri).map_or(Route::Untrusted, |url| route(&url))
 }

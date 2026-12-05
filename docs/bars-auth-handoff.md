@@ -134,3 +134,65 @@ of a status/protocol means no HTTP response was observed. Origin, TLS
 certificate/hostname checks, limits and terminal 403 handling are all
 unchanged. A status difference across authorized runs is evidence, not proof
 of a particular access policy or permission to work around one.
+
+## Explicit WebView2 sign-in
+
+Authorized Windows testing saw HTTP/1.0 403 before native credentials even
+with the HTTP/2 candidate; Chromium authenticated over HTTP/1.1 and Windows
+proxy settings were off. The successful official browser sequence started
+at `/bars_web/Auth/Menu` and redirected to the login form with ReturnURL.
+The browser option starts at that official URL without building or editing
+ReturnURL, setting request headers or transferring cookies. It does not
+replace native login or launch after a native 403. No automated test touches
+the live service.
+
+On an authorized Windows computer, download the **bars-webview-diagnostic**
+artifact from this draft's Windows Actions run and check its SHA-256 sums.
+Use the normal/baseline executable for live testing (or the diagnostic
+executable with `MPEI_WEBVIEW_SYNTHETIC` unset); it is an unsigned dev build.
+Open the БАРС tab and choose **Вход через WebView2**. If the existing native
+account is still present, first use its normal logout if you want to clear it.
+The app requires an up-to-date Microsoft Edge WebView2 Runtime. It does
+not install the runtime automatically.
+
+1. **First check the page without signing in.** Confirm the official login
+   form is visible, or export the sanitized diagnostic result if it fails.
+   Stop on 403 or 429. Use your normal browser separately if needed.
+2. If the expected form loads, manually enter your own authorized account
+   and complete MAX through the official page. Do not send a HAR or any
+   personal data to this project.
+3. When the site's authenticated page or role menu is shown, use
+   **Загрузить оценки**. WebView2 navigates the official student flow and
+   Summary in the same authenticated context. A deputy student's list must
+   resolve to exactly one student and any redirect to Main must match.
+   Main and Summary must validate for the same student and semester before
+   the native record view is updated. Official navigation, form submission,
+   MAX delivery and rate limiting remain site-controlled. No native script
+   fills forms, reads authentication cookies or sends a code.
+4. Closing the browser, changing tabs, or completing an import closes the
+   browser session. Imported records are intentionally **memory-only**,
+   separate from the native DPAPI cache. Use **Выйти** in the native pane
+   to clear the copy before another account or login method. Each new
+   browser connection uses a new private profile. No personal Edge profile
+   is used. Missing/old runtime and failed initialization are reported
+   without silently switching transports.
+
+The Android reference's deferred interactive access and verified student
+routes are retained. Unlike its WebView, this control does not tweak its
+User-Agent, open external schemes or bridge JavaScript messages into Rust.
+The host restricts navigation and requested resources to official HTTPS
+scope, denies certificate exceptions, downloads, popups and permissions,
+uses a unique user-data directory plus InPrivate mode, disables autofill
+and password saving, and closes the controller before directory cleanup.
+A navigation generation and current-source check discard stale DOM results.
+HTTP 403 and 429 stop the session rather than replaying requests. The
+five-minute local guard on reopening after a 429 supplements, not
+overrides, the site's limits. The existing journal only records allowlisted
+browser stage/route, status and outcome; it does not export HTML, script
+payloads, codes, URLs, credentials or profile paths.
+
+CI's synthetic WebView uses only an in-app offline HTML fixture. Startup
+on Schedule, idle native BARS, WebView process startup, and browser
+process teardown are measured separately. Local live login-page, MAX,
+ordinary/deputy and real-data rendering are not claimed verified until
+tested on Windows.

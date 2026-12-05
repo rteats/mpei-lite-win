@@ -71,7 +71,7 @@ jobs:
           cargo build --release --locked --features $feature
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:MPEI_BARS_HTTP_PROFILE = 'standard'
-          ./scripts/Test-Desktop.ps1 -ScheduleProfile
+          ./scripts/Test-Desktop.ps1 -ScheduleProfile -WebViewProfile
           Copy-Item target/release/mpei-lite-win.exe bars-transport-artifact/MPEI-Lite-Win-diagnostic.exe
           Get-ChildItem bars-transport-artifact/*.exe | ForEach-Object {
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
@@ -80,7 +80,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: github.event_name == 'pull_request' && github.event.pull_request.number == 15 && github.event.pull_request.head.repo.full_name == github.repository
         with:
-          name: bars-transport-diagnostic
+          name: bars-webview-diagnostic
           path: bars-transport-artifact/
           if-no-files-found: error
       - uses: actions/upload-artifact@v6

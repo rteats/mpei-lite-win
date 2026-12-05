@@ -77,6 +77,7 @@ pub(crate) struct BarsWork {
     queue: mpsc::UnboundedSender<Job>,
     cancel: RefCell<Option<oneshot::Sender<()>>>,
     generation: Cell<u64>,
+    pub browser_trace: Trace,
 }
 
 impl BarsWork {
@@ -86,6 +87,10 @@ impl BarsWork {
         journal: Option<Arc<BarsJournal>>,
         sink: impl Fn(BarsEvent) + Send + Sync + 'static,
     ) -> Self {
+        let browser_trace = journal
+            .as_ref()
+            .map(|journal| journal.observer())
+            .unwrap_or_default();
         let (queue, receiver) = mpsc::unbounded_channel();
         runtime.spawn(run(
             receiver,
@@ -97,6 +102,7 @@ impl BarsWork {
             queue,
             cancel: RefCell::new(None),
             generation: Cell::new(0),
+            browser_trace,
         }
     }
 

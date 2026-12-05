@@ -16,6 +16,8 @@ pub enum DiagnosticStage {
     MainExtraction,
     SummaryExtraction,
     ProtectedStorage,
+    BrowserNavigation,
+    BrowserExtraction,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
