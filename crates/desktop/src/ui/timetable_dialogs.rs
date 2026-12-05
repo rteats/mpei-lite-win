@@ -224,11 +224,14 @@ impl<'a> Dialog<'a> {
     }
 
     unsafe fn layout(&self, window: HWND, suggested: Option<RECT>) -> bool {
+        unsafe { self.layout_at(window, &Scale::for_window(window), suggested) }
+    }
+
+    unsafe fn layout_at(&self, window: HWND, scale: &Scale, suggested: Option<RECT>) -> bool {
         unsafe {
-            let scale = Scale::for_window(window);
             let gap = scale.px(10);
             let button_h = scale.px(30);
-            let font = message_font(&scale);
+            let font = message_font(scale);
             let place = |id, x, y, width, height| {
                 MoveWindow(GetDlgItem(window, id), x, y, width, height, 1)
             };
@@ -332,7 +335,7 @@ impl<'a> Dialog<'a> {
                     (width + 2 * gap, action_y + button_h + gap)
                 }
             };
-            size_dialog(window, &scale, width, height, suggested);
+            size_dialog(window, scale, width, height, suggested);
             true
         }
     }
@@ -514,6 +517,8 @@ unsafe fn size_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::Controls::{
         ICC_DATE_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, MCN_SELCHANGE, NMHDR,
         NMSELCHANGE,
@@ -544,6 +549,112 @@ mod tests {
             unreachable!();
         };
         assert_eq!(chosen.get(), WeekStart::from_calendar_date(2026, 12, 28));
+    }
+
+    #[test]
+    fn both_dialogs_fit_without_overlapping_at_96_and_192_dpi() {
+        let week = WeekStart::from_calendar_date(2026, 12, 21).unwrap();
+        let lesson = Lesson {
+            name: "Длинное название занятия по теоретическим основам электротехники".repeat(4),
+            kind: "Лабораторная работа".into(),
+            start: "09:20".into(),
+            end: "10:55".into(),
+            room: "А-200".into(),
+            lecturer: "Имя Преподавателя".into(),
+            groups: vec!["Группа".into()],
+        };
+        let calendar = Dialog::new(Input::Calendar {
+            initial: week,
+            chosen: Cell::new(None),
+        });
+        let details = Dialog::new(Input::Lesson {
+            lesson: &lesson,
+            date: "2026-12-21",
+            alias: Some("Электротехника"),
+            action: RefCell::new(None),
+        });
+        unsafe {
+            let classes = INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_DATE_CLASSES,
+            };
+            assert_ne!(InitCommonControlsEx(&classes), 0);
+            for dialog in [&calendar, &details] {
+                assert_eq!(
+                    DialogBoxIndirectParamW(
+                        GetModuleHandleW(null()),
+                        &TEMPLATE.header,
+                        null_mut(),
+                        Some(check_geometry),
+                        dialog as *const _ as LPARAM,
+                    ),
+                    1,
+                    "dialog control geometry failed",
+                );
+            }
+        }
+    }
+
+    unsafe extern "system" fn check_geometry(
+        window: HWND,
+        message: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> isize {
+        unsafe {
+            let result = dialog_proc(window, message, wp, lp);
+            if message != WM_INITDIALOG {
+                return result;
+            }
+            let dialog = &*(lp as *const Dialog<'_>);
+            let ids: &[i32] = match dialog.input {
+                Input::Calendar { .. } => &[CALENDAR, IDOK, IDCANCEL],
+                Input::Lesson { .. } => &[
+                    DETAILS,
+                    ALIAS_LABEL,
+                    ALIAS,
+                    SAVE_ALIAS,
+                    RESET_ALIAS,
+                    LECTURER,
+                    ROOM,
+                    IDCANCEL,
+                ],
+            };
+            for dpi in [96, 192, 96] {
+                if !dialog.layout_at(window, &Scale(dpi), None) {
+                    EndDialog(window, -(dpi as isize));
+                    return result;
+                }
+                let mut client = RECT::default();
+                let mut origin = POINT::default();
+                GetClientRect(window, &mut client);
+                ClientToScreen(window, &mut origin);
+                let mut rects: Vec<RECT> = Vec::new();
+                for &id in ids {
+                    let mut r = RECT::default();
+                    let ok = GetWindowRect(GetDlgItem(window, id), &mut r) != 0
+                        && r.right > r.left
+                        && r.bottom > r.top
+                        && r.left >= origin.x
+                        && r.top >= origin.y
+                        && r.right <= origin.x + client.right
+                        && r.bottom <= origin.y + client.bottom
+                        && rects.iter().all(|other| {
+                            r.right <= other.left
+                                || other.right <= r.left
+                                || r.bottom <= other.top
+                                || other.bottom <= r.top
+                        });
+                    if !ok {
+                        EndDialog(window, -((dpi * 1000 + id) as isize));
+                        return result;
+                    }
+                    rects.push(r);
+                }
+            }
+            EndDialog(window, 1);
+            result
+        }
     }
 
     unsafe extern "system" fn browse_then_confirm(

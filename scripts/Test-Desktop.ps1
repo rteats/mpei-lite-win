@@ -301,6 +301,9 @@ function Write-ScheduleFixture([string]$Root, [string]$NorthDescription) {
                     $items += @{ name = 'Off-slot consultation'; kind = ''; start = '10:30'; end = '10:50'; room = ''; lecturer = ''; groups = @() }
                 }
             }
+            if ($offset -eq 0 -and $day -eq 1) {
+                $items = @(@{ name = 'Tuesday exercise'; kind = 'practice'; start = '09:20'; end = '10:55'; room = ''; lecturer = ''; groups = @() })
+            }
             if ($offset -eq 0 -and $day -eq 6) {
                 $items = @(@{ name = 'Sunday seminar'; kind = 'practice'; start = '20:30'; end = '22:05'; room = ''; lecturer = ''; groups = @() })
             }
@@ -325,7 +328,8 @@ function Assert-Timetable([int]$Rows, [int]$Columns) {
         $actualRows = [DesktopSmoke]::Send($grid, 0x1004)
         $actualColumns = [DesktopSmoke]::Send($header, 0x1200)
         $status = [DesktopSmoke]::ReadText((Schedule-Control 214))
-        throw "$_. Observed $actualRows rows, $actualColumns columns. Status $status"
+        $active = [DesktopSmoke]::ReadText((Schedule-Control 213))
+        throw "$_. Observed $actualRows rows, $actualColumns columns. Target/week: $active. Status: $status. Call site: $($_.ScriptStackTrace)"
     }
 }
 
@@ -339,9 +343,10 @@ function Close-ScheduleDialog([IntPtr]$Dialog, [int]$Action) {
     [void](Wait-Until { ![DesktopSmoke]::IsWindowVisible($Dialog) } 'The Schedule dialog did not close')
 }
 
-function Open-FirstLesson {
+function Open-FirstLesson([ValidateSet("Monday", "Parallel", "Tuesday")][string]$Cell = "Monday") {
     # Select the first Monday cell by its header boundary, then activate it using Enter.
     $grid = Schedule-Control 208
+    [void][DesktopSmoke]::Send($grid, 0x1014, -4096, -4096) # LVM_SCROLL back to the first cell.
     $header = [IntPtr][DesktopSmoke]::Send($grid, 0x101F)
     $gridRect = New-Object DesktopSmoke+Rect
     $headerRect = New-Object DesktopSmoke+Rect
@@ -358,6 +363,12 @@ function Open-FirstLesson {
     Assert ([DesktopSmoke]::PostMessage($grid, 0x0201, [IntPtr]1, $point)) 'Could not select the first lesson'
     Assert ([DesktopSmoke]::PostMessage($grid, 0x0202, [IntPtr]::Zero, $point)) 'Could not release the timetable click'
     [void](Wait-Until { [DesktopSmoke]::Send($grid, 0x100C, -1, 1) -eq 0 } 'The first row did not get focus')
+    if ($Cell -eq 'Parallel') {
+        Assert ([DesktopSmoke]::PostMessage($grid, 0x0100, [IntPtr]0x28, [IntPtr]::Zero)) 'Could not move down to the parallel lesson'
+        [void](Wait-Until { [DesktopSmoke]::Send($grid, 0x100C, -1, 1) -eq 1 } 'Down did not focus the parallel row')
+    } elseif ($Cell -eq 'Tuesday') {
+        Assert ([DesktopSmoke]::PostMessage($grid, 0x0100, [IntPtr]0x27, [IntPtr]::Zero)) 'Could not move right to Tuesday'
+    }
     Assert ([DesktopSmoke]::PostMessage($grid, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)) 'Could not activate the selected lesson'
     Find-DesktopDialog 302
 }
@@ -497,6 +508,11 @@ function Test-NativeSchedule {
         [DesktopSmoke]::WriteText([DesktopSmoke]::GetDlgItem($details, 303), 'Algebra alias')
         Close-ScheduleDialog $details 304
         Assert-Timetable 9 8
+        foreach ($choice in @(@{ Cell = 'Parallel'; Name = 'Parallel optics' }, @{ Cell = 'Tuesday'; Name = 'Tuesday exercise' })) {
+            $details = Open-FirstLesson $choice.Cell
+            Assert (([DesktopSmoke]::ReadText([DesktopSmoke]::GetDlgItem($details, 302))).Contains($choice.Name)) "Keyboard did not open $($choice.Name)"
+            Close-ScheduleDialog $details 2
+        }
 
         [DesktopSmoke]::WriteText((Schedule-Control 200), 'Duplicate room')
         Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 2) 'Same-name targets should remain distinct'

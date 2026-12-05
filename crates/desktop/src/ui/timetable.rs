@@ -801,6 +801,61 @@ mod tests {
     }
 
     #[test]
+    fn long_cells_paint_inside_their_column_and_high_contrast_uses_system_colors() {
+        unsafe {
+            let (parent, grid) = native_grid();
+            let mut week = test_week();
+            week.days[0].lessons[0].name = "Теоретические основы электротехники ".repeat(20);
+            week.days[0].lessons[0].room = "Длинное название аудитории ".repeat(10);
+            grid.render(Some(&week), &ScheduleProfile::default());
+            let screen = GetDC(parent);
+            assert!(!screen.is_null());
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 800, 360);
+            assert!(!dc.is_null() && !bitmap.is_null());
+            let old_bitmap = SelectObject(dc, bitmap);
+            for dpi in [96, 192] {
+                let scale = Scale(dpi);
+                let font = super::super::message_font(&scale);
+                assert!(!font.is_null());
+                let old_font = SelectObject(dc, font);
+                grid.font(&scale, scale.px(16));
+                grid.layout(&scale, 0, 0, scale.px(400), scale.px(160));
+                let cell = grid.cell_rect(0, 1).unwrap();
+                let draw = NMLVCUSTOMDRAW {
+                    nmcd: NMCUSTOMDRAW {
+                        dwDrawStage: CDDS_ITEMPREPAINT | CDDS_SUBITEM,
+                        hdc: dc,
+                        dwItemSpec: 0,
+                        ..NMCUSTOMDRAW::default()
+                    },
+                    iSubItem: 1,
+                    ..NMLVCUSTOMDRAW::default()
+                };
+                let x = cell.left;
+                let y = cell.top + 1;
+                let outside = cell.right + 1;
+                let sentinel = rgb(255, 0, 255);
+                SetPixel(dc, outside, y, sentinel);
+                grid.high_contrast.set(false);
+                assert_eq!(grid.draw(&draw), CDRF_SKIPDEFAULT as LRESULT);
+                assert_eq!(GetPixel(dc, x, y), rgb(56, 117, 184));
+                grid.high_contrast.set(true);
+                assert_eq!(grid.draw(&draw), CDRF_SKIPDEFAULT as LRESULT);
+                assert_eq!(GetPixel(dc, x, y), GetSysColor(COLOR_WINDOW));
+                assert_eq!(GetPixel(dc, outside, y), sentinel);
+                SelectObject(dc, old_font);
+                DeleteObject(font);
+            }
+            SelectObject(dc, old_bitmap);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(parent, screen);
+            DestroyWindow(parent);
+        }
+    }
+
+    #[test]
     fn a_native_grid_row_can_paint_four_lines_at_both_dpis() {
         unsafe {
             let (parent, grid) = native_grid();
