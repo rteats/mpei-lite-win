@@ -2,7 +2,7 @@
 mod host;
 pub(super) use host::BarsBrowser;
 
-use super::{BARS_BROWSER_CHANGED, KernelHandle, wide};
+use super::{BARS_BROWSER_CHANGED, wide};
 use host::{CLEANUP, CLOSED, Fixture, INITIALIZING, Profile, Shared};
 use mpei_core::bars::{
     BROWSER_START, BrowserCapture, BrowserNext, DiagnosticKind, DiagnosticStage, Failure, Outcome,
@@ -21,13 +21,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::Win32::Foundation::{HWND as ComWindow, RECT as ComRect};
 use windows::core::{Error, Interface, PCWSTR, PWSTR, Result};
-use windows_sys::Win32::Foundation::{
-    HWND, LPARAM, LRESULT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
-};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WAIT_FAILED, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
@@ -103,6 +100,8 @@ struct BrowserSession {
     deadline: Cell<Option<Instant>>,
     fixture: Fixture,
     defer_cleanup: Cell<bool>,
+    process_exit_subscription: RefCell<Option<(ICoreWebView2Environment5, i64)>>,
+    browser_process_exited: Cell<bool>,
 }
 
 impl BrowserSession {
@@ -155,7 +154,6 @@ impl BrowserSession {
             .trace
             .report_stage(BrowserProfile, Outcome::Ok, began);
         let mut defer_cleanup = false;
-        let mut process = None;
         if !shared.stopping() {
             let began = shared.stage(BrowserWindow);
             match Self::new(shared.clone(), fixture) {
@@ -165,7 +163,7 @@ impl BrowserSession {
                     if view.start_environment(&profile).is_err() {
                         view.halt(INIT_FAILED);
                     }
-                    process = view.pump(&profile);
+                    view.pump(&profile);
                     defer_cleanup = view.defer_cleanup.get();
                     SESSION.with(|slot| slot.replace(Weak::new()));
                 }
@@ -177,16 +175,12 @@ impl BrowserSession {
                 }
             }
         }
-        // Release all COM objects and leave the apartment before a kernel wait.
-        // Neither the main window nor WebView2 callbacks depend on this wait.
+        // Release COM on its owner before any profile filesystem work.
         drop(apartment);
         let began = shared.stage(BrowserCleanup);
-        let exited = process.as_ref().is_some_and(|handle| {
-            (unsafe { WaitForSingleObject(handle.0, 10_000) }) == WAIT_OBJECT_0
-        });
         shared.trace.report_stage(
             BrowserCleanup,
-            if (exited || (process.is_none() && !defer_cleanup)) && profile.clean().is_ok() {
+            if !defer_cleanup && profile.clean().is_ok() {
                 Outcome::Ok
             } else {
                 Outcome::CleanupRequired
@@ -266,6 +260,8 @@ impl BrowserSession {
                 read_next: RefCell::new(None),
                 deadline: Cell::new(None),
                 defer_cleanup: Cell::new(false),
+                process_exit_subscription: RefCell::new(None),
+                browser_process_exited: Cell::new(false),
             }))
         }
     }
@@ -364,6 +360,7 @@ impl BrowserSession {
                     self.halt(ISOLATION_FAILED);
                     return Ok(None);
                 }
+                self.subscribe_process_exit(&env)?;
                 let env10 = env.cast::<ICoreWebView2Environment10>()?;
                 let options = env10.CreateCoreWebView2ControllerOptions()?;
                 options.SetIsInPrivateModeEnabled(true)?;
@@ -422,7 +419,7 @@ impl BrowserSession {
         }
     }
 
-    fn pump(self: &Rc<Self>, profile: &Profile) -> Option<KernelHandle> {
+    fn pump(self: &Rc<Self>, profile: &Profile) {
         let mut hidden = false;
         loop {
             let completion = self.completion.borrow_mut().take();
@@ -520,18 +517,10 @@ impl BrowserSession {
                     self.halt(BAD_PAGE);
                     break;
                 }
-                let mut message: MSG = std::mem::zeroed();
-                // Bound each batch so flooded window messages can't starve cancel.
-                for _ in 0..64 {
-                    if PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
-                        break;
-                    }
-                    TranslateMessage(&message);
-                    DispatchMessageW(&message);
-                }
+                dispatch_browser_messages();
             }
         }
-        self.close()
+        self.close();
     }
 
     fn synthetic(&self) -> bool {
@@ -760,12 +749,7 @@ impl BrowserSession {
             wv.add_ProcessFailed(
                 &ProcessFailedEventHandler::create(Box::new(move |_, _| {
                     if let Some(view) = weak.upgrade() {
-                        view.shared.trace.report_stage(
-                            DiagnosticStage::BrowserProcess,
-                            Outcome::InvalidState,
-                            Instant::now(),
-                        );
-                        view.halt(PROCESS_FAILED);
+                        view.process_failed();
                     }
                     Ok(())
                 })),
@@ -1042,27 +1026,89 @@ impl BrowserSession {
             .publish(self.status.get(), self.can_capture(), None);
     }
 
-    fn close(&self) -> Option<KernelHandle> {
+    fn process_failed(&self) {
+        if !self.shared.stopping() {
+            self.shared.trace.report_stage(
+                DiagnosticStage::BrowserProcess,
+                Outcome::InvalidState,
+                Instant::now(),
+            );
+            self.halt(PROCESS_FAILED);
+        }
+    }
+
+    fn subscribe_process_exit(self: &Rc<Self>, env: &ICoreWebView2Environment) -> Result<()> {
+        let env = env.cast::<ICoreWebView2Environment5>()?;
+        let weak = Rc::downgrade(self);
+        let mut token = 0;
+        unsafe {
+            env.add_BrowserProcessExited(
+                &BrowserProcessExitedEventHandler::create(Box::new(move |_, _| {
+                    if let Some(view) = weak.upgrade() {
+                        view.browser_process_exited.set(true);
+                        view.process_failed();
+                        view.shared.wake();
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+        self.process_exit_subscription.replace(Some((env, token)));
+        Ok(())
+    }
+
+    fn close(&self) {
         let began = self.shared.stage(DiagnosticStage::BrowserClose);
         let ctrl = self.controller.borrow_mut().take();
-        let mut handle = std::ptr::null_mut();
-        let mut close_result = Ok(());
-        unsafe {
-            if let Some(ctrl) = ctrl {
-                if let Ok(wv) = ctrl.CoreWebView2() {
-                    let mut pid = 0;
-                    if wv.BrowserProcessId(&mut pid).is_ok() && pid != 0 {
-                        handle = OpenProcess(0x0010_0000, 0, pid);
+        let had_controller = ctrl.is_some();
+        let close_result = ctrl.map_or(Ok(()), |ctrl| unsafe { ctrl.Close() });
+        unsafe { DestroyWindow(self.window) };
+        let subscription = self.process_exit_subscription.borrow_mut().take();
+        if let Some((env, token)) = subscription {
+            // The documented environment event includes the runtime's child
+            // processes and release of its user data folder, not merely the
+            // browser PID. Keep dispatching COM on this STA until it arrives.
+            let watchdog = Instant::now() + Duration::from_secs(10);
+            while had_controller && !self.browser_process_exited.get() && Instant::now() < watchdog
+            {
+                let ms = watchdog
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u32;
+                unsafe {
+                    if MsgWaitForMultipleObjectsEx(
+                        0,
+                        std::ptr::null(),
+                        ms.max(1),
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    ) == WAIT_FAILED
+                    {
+                        break;
                     }
+                    dispatch_browser_messages();
                 }
-                close_result = ctrl.Close();
             }
-            DestroyWindow(self.window);
+            let _ = unsafe { env.remove_BrowserProcessExited(token) };
         }
-        self.defer_cleanup
-            .set(self.defer_cleanup.get() || close_result.is_err());
+        self.defer_cleanup.set(
+            self.defer_cleanup.get() || (had_controller && !self.browser_process_exited.get()),
+        );
         self.report_call(DiagnosticStage::BrowserClose, &close_result, began);
-        (!handle.is_null()).then_some(handle).map(KernelHandle)
+    }
+}
+
+unsafe fn dispatch_browser_messages() {
+    unsafe {
+        let mut message: MSG = std::mem::zeroed();
+        // Bound each batch so flooded window messages can't starve cancel.
+        for _ in 0..64 {
+            if PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
+                break;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
     }
 }
 

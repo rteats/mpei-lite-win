@@ -232,8 +232,11 @@ There is no automatic browser relaunch.
 
 Unique per-session profile directories under the app's per-user
 `browser-private-v1` directory are durable cleanup intent, not reusable
-profiles. Cleanup waits for browser-process exit off the main thread.
-On restart or retry, browser open takes a file lease and removes known
+profiles. When a controller existed, cleanup waits on the browser STA for
+WebView2's [BrowserProcessExited event](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-related-events#handle-main-browser-process-exited),
+which covers release of child processes and the data folder. It retries
+briefly on transient Windows file locks and leaves unconfirmed cleanup
+for recovery rather than reusing the profile. On restart or retry, browser open takes a file lease and removes known
 leftovers before a fresh profile can open. Locked leftovers block a
 new browser and remain for retry; restarting never restores a browser
 session. The app does not search arbitrary temporary directories for the
