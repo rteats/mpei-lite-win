@@ -638,8 +638,12 @@ name = "mpei-lite-win"
 version = "0.1.0"
 dependencies = [
  "mpei-core",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "windows-sys",
+ "zeroize",
 ]
 
 [[package]]

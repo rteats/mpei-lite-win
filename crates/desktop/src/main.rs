@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod bars_private;
+mod bars_work;
 mod schedule_work;
 mod ui;
 mod work;

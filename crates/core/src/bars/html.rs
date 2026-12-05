@@ -16,6 +16,20 @@ pub struct AcademicSnapshot {
 }
 
 impl AcademicSnapshot {
+    pub fn fetched_moscow(&self) -> String {
+        time::OffsetDateTime::from_unix_timestamp((self.fetched_at_ms / 1000) as i64)
+            .map(|instant| {
+                let local = instant.to_offset(time::UtcOffset::from_hms(3, 0, 0).unwrap());
+                format!(
+                    "{} {:02}:{:02} МСК",
+                    local.date(),
+                    local.hour(),
+                    local.minute()
+                )
+            })
+            .unwrap_or_default()
+    }
+
     pub fn same_student(&self, other: &Self) -> bool {
         self.student == other.student
     }

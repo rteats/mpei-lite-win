@@ -1,3 +1,4 @@
+use crate::bars_work::{BarsEvent, BarsWork};
 use crate::schedule_work::{ScheduleEvent, ScheduleWork};
 use mpei_core::{Settings, SettingsStatus, Stage, Storage, millis};
 use std::cell::RefCell;
@@ -18,6 +19,7 @@ pub enum Command {
 }
 
 pub enum Event {
+    Bars(BarsEvent),
     Schedule(ScheduleEvent),
     Loaded(Settings, SettingsStatus),
     ProbeFinished(bool),
@@ -74,6 +76,20 @@ impl Worker {
             self.schedule_root.clone(),
             move |event| {
                 if send.send(Event::Schedule(event)).is_ok() {
+                    notify();
+                }
+            },
+        ))
+    }
+
+    pub fn bars(&self, notify: impl Fn() + Send + Sync + 'static) -> Option<BarsWork> {
+        let handle = self.runtime.borrow().as_ref()?.handle().clone();
+        let send = self.send.clone();
+        Some(BarsWork::new(
+            &handle,
+            self.schedule_root.with_file_name("bars"),
+            move |event| {
+                if send.send(Event::Bars(event)).is_ok() {
                     notify();
                 }
             },

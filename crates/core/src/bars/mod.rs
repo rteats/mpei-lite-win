@@ -20,6 +20,7 @@ const SUMMARY: &str = "/bars_web/ST_Study/Main/Summary";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
+    Cancelled,
     Network,
     AccessDenied,
     Http(u16),
@@ -303,10 +304,10 @@ impl<T: Transport> Client<T> {
         }
         let mut observed = html::scoped_ids(&page, &[MAIN, SUMMARY])?;
         observed.extend(student_id(&page.url)?);
-        if let Some(student) = &expected {
-            if student_id(&page.url)?.as_ref() != Some(student) {
-                return Err(Failure::StudentMismatch);
-            }
+        if let Some(student) = &expected
+            && student_id(&page.url)?.as_ref() != Some(student)
+        {
+            return Err(Failure::StudentMismatch);
         }
         self.extract(page, unique(observed)?).await
     }
@@ -450,7 +451,7 @@ impl<T: Transport> Client<T> {
                 return Err(Failure::Oversize);
             }
             match response.status {
-                301 | 302 | 303 => {
+                301..=303 => {
                     let location = response.location.ok_or(Failure::BadRedirect)?;
                     url = url.join(&location).map_err(|_| Failure::BadRedirect)?;
                 }

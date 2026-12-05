@@ -456,6 +456,57 @@ function Measure-ResizeRoundTrips {
     }
 }
 
+function Test-NativeBars {
+    $oldProxy = $env:HTTPS_PROXY
+    $oldNoProxy = $env:NO_PROXY
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $socket = $null
+    try {
+        $listener.Start()
+        $env:HTTPS_PROXY = "http://127.0.0.1:$($listener.LocalEndpoint.Port)"
+        $env:NO_PROXY = ''
+        Start-Desktop
+        $signIn = 326
+        Assert ([DesktopSmoke]::GetDlgItem($window, $signIn) -eq [IntPtr]::Zero) 'BARS created controls during Schedule startup'
+        Assert (!(Test-Path -LiteralPath (Join-Path $data 'bars'))) 'BARS touched the vault during Schedule startup'
+        $tab = [DesktopSmoke]::FindClass($window, [IntPtr]::Zero, 'SysTabControl32')
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        [void][DesktopSmoke]::Send($tab, 0x0100, 0x27)
+        $login = [DesktopSmoke]::GetDlgItem($window, $signIn)
+        [void](Wait-Until { $login -ne [IntPtr]::Zero -and [DesktopSmoke]::IsWindowEnabled($login) } 'The lazy native BARS login did not become ready')
+        $timer.Stop()
+        Assert (!$listener.Pending()) 'Opening an empty BARS vault should not make a network request'
+        Assert ([DesktopSmoke]::Send([DesktopSmoke]::GetDlgItem($window, 325), 0x00F0) -eq 0) 'Password storage was checked by default'
+        [void][DesktopSmoke]::Send($login, 0x00F5)
+        Assert (!$listener.Pending()) 'An empty form attempted sign-in'
+        [DesktopSmoke]::WriteText([DesktopSmoke]::GetDlgItem($window, 322), 'synthetic-smoke-user')
+        [DesktopSmoke]::WriteText([DesktopSmoke]::GetDlgItem($window, 324), 'synthetic-smoke-password')
+        [void][DesktopSmoke]::Send($login, 0x00F5)
+        [void](Wait-Until { $listener.Pending() } 'The synthetic sign-in did not reach the isolated HTTPS proxy')
+        $socket = $listener.AcceptTcpClient()
+        Assert (![DesktopSmoke]::IsWindowEnabled($login)) 'A duplicate sign-in could be submitted'
+        [void][DesktopSmoke]::Send($window, 0x0111, $signIn)
+        Assert (!$listener.Pending()) 'Duplicate sign-in made a second request'
+        [void][DesktopSmoke]::Send([DesktopSmoke]::GetDlgItem($window, 333), 0x00F5)
+        [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($login) } 'Cancel did not release the native login form')
+        Assert (!(Test-Path -LiteralPath (Join-Path $data 'bars'))) 'An unverified login touched the private vault'
+        [void][DesktopSmoke]::Send($tab, 0x0100, 0x25)
+        Assert ([DesktopSmoke]::Send($tab, 0x130B) -eq 0 -and ![DesktopSmoke]::IsWindowVisible($login)) 'Could not return from BARS to Schedule'
+        $barsDpi = [DesktopSmoke]::GetDpiForWindow($window)
+        Stop-Desktop
+        [pscustomobject]@{
+            bars_empty_vault_login_ready_ms = $timer.ElapsedMilliseconds
+            bars_controls_on_schedule_start = 0
+            dpi = $barsDpi
+        } | ConvertTo-Json
+    } finally {
+        if ($socket) { $socket.Dispose() }
+        $listener.Stop()
+        $env:HTTPS_PROXY = $oldProxy
+        $env:NO_PROXY = $oldNoProxy
+    }
+}
+
 function Test-NativeSchedule {
     $root = Join-Path $data 'schedule'
     $northDescription = 'North building, laboratory for electrical machines and industrial power systems. Use the entrance near the central stairs and follow the signs to the second floor.'
@@ -807,6 +858,7 @@ try {
     Assert ((Get-Item -LiteralPath $diagnosticsDirectory) -is [IO.FileInfo]) 'The failure fixture was replaced'
     [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($probe) } 'Failed simulation did not re-enable its action')
     Stop-Desktop
+    Test-NativeBars
     Test-NativeSchedule
     'Windows desktop smoke passed.'
 } finally {

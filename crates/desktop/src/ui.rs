@@ -1,10 +1,13 @@
 use crate::work::{COMMIT, Command, Event, VERSION, Worker};
+mod bars;
 mod placement;
 mod schedule;
 mod timetable;
 mod timetable_dialogs;
 
+use crate::bars_work::BarsEvent;
 use crate::schedule_work::ScheduleEvent;
+use bars::BarsPanel;
 use schedule::{MOSCOW_CLOCK_TIMER, SchedulePanel};
 
 use mpei_core::{Settings, SettingsStatus, Stage, WindowPlacement, millis};
@@ -77,6 +80,9 @@ struct Ui {
     probe: HWND,
     status: HWND,
     schedule: SchedulePanel,
+    bars: OnceCell<BarsPanel>,
+    bars_closed: Cell<bool>,
+    schedule_closed: Cell<bool>,
     font: Cell<HFONT>,
     prefs: Cell<Option<Preferences>>,
     worker: Worker,
@@ -277,6 +283,9 @@ impl Ui {
                 probe,
                 status,
                 schedule,
+                bars: OnceCell::new(),
+                bars_closed: Cell::new(true),
+                schedule_closed: Cell::new(true),
                 font: Cell::new(null_mut()),
                 prefs: Cell::new(None),
                 worker,
@@ -341,12 +350,26 @@ impl Ui {
         unsafe {
             for event in self.worker.events.try_iter() {
                 match event {
+                    Event::Bars(BarsEvent::Flushed) => {
+                        self.bars_closed.set(true);
+                        self.maybe_finish_close();
+                    }
+                    Event::Bars(BarsEvent::View {
+                        generation,
+                        pending,
+                        view,
+                    }) => {
+                        if let Some(panel) = self.bars.get() {
+                            panel.receive(generation, pending, *view);
+                        }
+                    }
                     Event::Schedule(ScheduleEvent::Flushed { preferences_saved })
                         if self.closing.get() =>
                     {
                         if self.schedule.confirm_close(preferences_saved) {
-                            self.finish_close();
-                            break;
+                            self.schedule_closed.set(true);
+                            self.maybe_finish_close();
+                            continue;
                         }
                         self.closing.set(false);
                         self.select(0);
@@ -457,6 +480,9 @@ impl Ui {
             let strip = scale.px(34);
             self.schedule
                 .layout(&scale, left, top, content_width, content_height - strip);
+            if let Some(panel) = self.bars.get() {
+                panel.layout(&scale, left, top, content_width, content_height);
+            }
             MoveWindow(self.description, left, top, content_width, scale.px(40), 1);
             let probe_width = scale.px(184);
             MoveWindow(
@@ -503,6 +529,9 @@ impl Ui {
                 SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
             }
             self.schedule.font(font, &scale);
+            if let Some(panel) = self.bars.get() {
+                panel.font(font);
+            }
             DeleteObject(self.font.replace(font));
         }
     }
@@ -516,10 +545,21 @@ impl Ui {
                 SendMessageW(self.tab, TCM_SETCURSEL, index, 0);
                 SetWindowTextW(self.description, UNAVAILABLE[index]);
                 self.schedule.show(index == 0);
-                ShowWindow(
-                    self.description,
-                    if index == 0 { SW_HIDE } else { SW_SHOWNA },
-                );
+                if index == 1 && self.bars.get().is_none() {
+                    let window = self.window as usize;
+                    if let Some(work) = self.worker.bars(move || {
+                        PostMessageW(window as HWND, WORK_COMPLETE, 0, 0);
+                    }) {
+                        let _ =
+                            self.bars
+                                .set(BarsPanel::create(self.window, self.font.get(), work));
+                    }
+                }
+                if let Some(panel) = self.bars.get() {
+                    panel.show(index == 1);
+                }
+                let fallback = index == 2 || (index == 1 && self.bars.get().is_none());
+                ShowWindow(self.description, if fallback { SW_SHOWNA } else { SW_HIDE });
                 ShowWindow(self.probe, if index == 0 { SW_SHOWNA } else { SW_HIDE });
                 self.layout();
                 SetWindowTextW(self.status, w!(""));
@@ -548,9 +588,22 @@ impl Ui {
 
     unsafe fn close(&self) {
         unsafe {
-            if !self.closing.replace(true) && !self.schedule.close() {
+            if !self.closing.replace(true) {
+                self.schedule_closed.set(!self.schedule.close());
+                self.bars_closed
+                    .set(self.bars.get().is_none_or(|panel| !panel.flush()));
+                self.maybe_finish_close();
+            }
+        }
+    }
+
+    unsafe fn maybe_finish_close(&self) {
+        if self.closing.get() && self.schedule_closed.get() && self.bars_closed.get() {
+            unsafe {
                 self.finish_close();
             }
+            // Prevent a late flush from submitting the settings write twice.
+            self.schedule_closed.set(false);
         }
     }
 
@@ -570,6 +623,13 @@ impl Ui {
         unsafe {
             if message.message != WM_KEYDOWN {
                 return false;
+            }
+            if self.selected.get() == 1
+                && !self.closing.get()
+                && message.wParam == VK_RETURN as usize
+                && self.bars.get().is_some_and(BarsPanel::enter)
+            {
+                return true;
             }
             if self.selected.get() == 0 && !self.closing.get() {
                 if message.wParam == VK_RETURN as usize && self.schedule.enter() {
@@ -694,6 +754,11 @@ unsafe extern "system" fn window_proc(
                     EXIT => ui.close(),
                     SIMULATE => ui.simulate(),
                     id if !ui.closing.get() && ui.schedule.command(id, (wparam >> 16) as u32) => {}
+                    id if !ui.closing.get()
+                        && ui
+                            .bars
+                            .get()
+                            .is_some_and(|panel| panel.command(id, (wparam >> 16) as u32)) => {}
                     _ => return false,
                 },
                 WM_CLOSE => ui.close(),
