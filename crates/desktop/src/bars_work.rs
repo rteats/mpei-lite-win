@@ -8,8 +8,8 @@ use DiagnosticStage::{
     CodeConfirmation, Credentials, LoginForm, MaxDelivery, ProtectedStorage, SessionRestoration,
 };
 use mpei_core::bars::{
-    AcademicSnapshot, Auth, Client, DiagnosticKind, DiagnosticStage, Failure, Https,
-    NetworkFailure, Outcome, Trace, Transport, Verified,
+    AcademicSnapshot, Auth, Client, DiagnosticKind, DiagnosticStage, Failure, GradeChange,
+    GradeChangeTracker, Https, NetworkFailure, Outcome, Trace, Transport, Verified,
 };
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -33,6 +33,7 @@ pub(crate) enum Action {
     Refresh,
     BrowserImport(Box<AcademicSnapshot>, Option<BrowserCookies>),
     BrowserExpired,
+    AcknowledgeGrades(Vec<GradeChange>),
     Cancel,
     Logout,
     Flush,
@@ -55,6 +56,7 @@ pub(crate) struct View {
     pub phase: Phase,
     pub status: &'static str,
     pub cached: Option<AcademicSnapshot>,
+    pub grade_changes: Vec<GradeChange>,
     pub browser_cookies: Option<BrowserCookies>,
     pub can_use_password: bool,
     pub storage_warning: bool,
@@ -84,6 +86,7 @@ pub(crate) struct BarsWork {
     cancel: RefCell<Option<oneshot::Sender<()>>>,
     generation: Cell<u64>,
     pub browser_trace: Trace,
+    pub runtime: Handle,
 }
 
 impl BarsWork {
@@ -109,6 +112,7 @@ impl BarsWork {
             cancel: RefCell::new(None),
             generation: Cell::new(0),
             browser_trace,
+            runtime: runtime.clone(),
         }
     }
 
@@ -198,6 +202,10 @@ impl<T: Transport> Model<T> {
                 phase: self.phase,
                 status: self.status,
                 cached: self.record.as_ref().map(|record| record.snapshot.clone()),
+                grade_changes: self
+                    .record
+                    .as_ref()
+                    .map_or_else(Vec::new, |record| record.grade_changes.pending().to_vec()),
                 browser_cookies: self
                     .record
                     .as_ref()
@@ -342,10 +350,12 @@ impl<T: Transport> Model<T> {
         {
             change = PasswordChange::Forget;
         }
+        let grade_changes = self.grade_changes_for(&account, &verified.academics);
         self.record = Some(Record {
             browser: None,
             account,
             snapshot: verified.academics,
+            grade_changes,
             session: Some(verified.session),
         });
         self.phase = Phase::Ready;
@@ -379,13 +389,41 @@ impl<T: Transport> Model<T> {
             },
         };
         (self.phase, self.status) = browser_status(&browser, true);
+        let grade_changes = self.grade_changes_for("webview2", &snapshot);
         self.record = Some(Record {
             browser: Some(browser),
             account: "webview2".into(),
             snapshot,
+            grade_changes,
             session: None,
         });
         self.persist(vault, PasswordChange::Keep).await;
+    }
+
+    fn grade_changes_for(&self, account: &str, snapshot: &AcademicSnapshot) -> GradeChangeTracker {
+        let old = self.record.as_ref().filter(|old| old.account == account);
+        let mut changes =
+            old.map_or_else(GradeChangeTracker::default, |old| old.grade_changes.clone());
+        changes.observe(old.map(|old| &old.snapshot), snapshot);
+        changes
+    }
+
+    async fn acknowledge_grades(&mut self, vault: &Arc<Vault>, reviewed: &[GradeChange]) {
+        let Some(record) = self.record.as_mut() else {
+            return;
+        };
+        let prior = record.grade_changes.clone();
+        if !record.grade_changes.acknowledge(reviewed) {
+            return;
+        }
+        self.persist(vault, PasswordChange::Keep).await;
+        // Don't show an acknowledgement as complete when its durable write
+        // failed; leaving the highlight visible makes a later retry possible.
+        if self.storage_warning
+            && let Some(record) = self.record.as_mut()
+        {
+            record.grade_changes = prior;
+        }
     }
 
     async fn expire_browser(&mut self, vault: &Arc<Vault>) {
@@ -650,6 +688,9 @@ async fn run(
                 model.import_browser(&vault, *snapshot, cookies).await;
             }
             Action::BrowserExpired => model.expire_browser(&vault).await,
+            Action::AcknowledgeGrades(reviewed) => {
+                model.acknowledge_grades(&vault, &reviewed).await
+            }
             Action::Refresh
                 if model
                     .record
@@ -842,6 +883,97 @@ mod tests {
         assert!(next().cached.is_none());
         assert!(worker.push(import("synthetic-student-b")));
         assert_eq!(next().cached.unwrap().name, "synthetic-student-b");
+    }
+
+    #[test]
+    fn protected_grade_alerts_survive_restart_and_failed_import_then_acknowledge() {
+        use crate::bars_private::tests::record;
+        use mpei_core::bars::ActivityKind;
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("bars");
+        let (send, receive) = completed::channel();
+        let new_worker = || {
+            let send = send.clone();
+            BarsWork::new(runtime.handle(), path.clone(), None, move |event| {
+                let _ = send.send(event);
+            })
+        };
+        let next = || match receive.recv_timeout(Duration::from_secs(5)).unwrap() {
+            BarsEvent::View {
+                view,
+                pending: false,
+                ..
+            } => view,
+            _ => panic!("browser account should not use native HTTP"),
+        };
+        let import = |student, grade: Option<&str>| {
+            let mut snapshot = record("webview2", student).snapshot;
+            let activity = &mut snapshot.disciplines[0].activities[0];
+            activity.kind = ActivityKind::Assessment;
+            activity.mark_and_date = grade.map(str::to_owned);
+            Action::BrowserImport(Box::new(snapshot), None)
+        };
+        let worker = new_worker();
+        assert!(worker.push(Action::Load));
+        assert!(next().cached.is_none());
+        assert!(worker.push(import("synthetic-student-a", Some("3 (01.10)"))));
+        assert!(next().grade_changes.is_empty());
+        assert!(worker.push(import("synthetic-student-a", Some("4 (11.10)"))));
+        assert_eq!(next().grade_changes[0].after, "4");
+        let mut incomplete = record("webview2", "synthetic-student-a").snapshot;
+        incomplete.semester.clear();
+        assert!(worker.push(Action::BrowserImport(Box::new(incomplete), None)));
+        let failed = next();
+        assert_eq!(failed.grade_changes.len(), 1);
+        assert_eq!(
+            failed.cached.unwrap().disciplines[0].activities[0]
+                .mark_and_date
+                .as_deref(),
+            Some("4 (11.10)")
+        );
+        assert!(worker.push(import("synthetic-student-b", Some("5"))));
+        assert_eq!(next().cached.unwrap().name, "synthetic-student-a");
+        drop(worker);
+
+        let worker = new_worker();
+        assert!(worker.push(Action::Load));
+        let cached = next();
+        assert_eq!(cached.grade_changes[0].before.as_deref(), Some("3"));
+        let protected = fs::read_dir(&path)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join("records.bin"))
+            .find(|candidate| candidate.is_file())
+            .unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(protected)
+            .unwrap();
+        assert!(worker.push(Action::AcknowledgeGrades(cached.grade_changes.clone())));
+        let failed_ack = next();
+        assert!(failed_ack.storage_warning && failed_ack.grade_changes.len() == 1);
+        drop(lock);
+        assert!(worker.push(Action::AcknowledgeGrades(cached.grade_changes)));
+        assert!(next().grade_changes.is_empty());
+        drop(worker);
+
+        let worker = new_worker();
+        assert!(worker.push(Action::Load));
+        assert!(next().grade_changes.is_empty());
+        assert!(worker.push(import("synthetic-student-a", Some("5"))));
+        assert_eq!(next().grade_changes.len(), 1);
+        assert!(worker.push(Action::Logout));
+        let cleared = next();
+        assert!(cleared.cached.is_none() && cleared.grade_changes.is_empty());
+        assert!(worker.push(import("synthetic-student-b", Some("4"))));
+        assert!(next().grade_changes.is_empty());
     }
 
     #[tokio::test]
@@ -1046,6 +1178,7 @@ mod tests {
                     browser: None,
                     account: "fixture".into(),
                     snapshot: first.academics,
+                    grade_changes: GradeChangeTracker::default(),
                     session: Some(first.session),
                 },
                 &PasswordChange::Keep,

@@ -1,6 +1,6 @@
 //! Current-user DPAPI vault. Only ciphertext reaches a temporary or final file.
 use crate::bars_browser_state::BrowserState;
-use mpei_core::bars::{AcademicSnapshot, Session};
+use mpei_core::bars::{AcademicSnapshot, GradeChangeTracker, Session};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -13,7 +13,8 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-const RECORD_LIMIT: usize = 2_000_000;
+// Reserve protected record space for persistent, unacknowledged observations.
+const RECORD_LIMIT: usize = 2_262_144;
 const SMALL_LIMIT: usize = 32_768;
 const VERSION: u8 = 1;
 
@@ -23,6 +24,8 @@ pub(crate) struct Record {
     pub browser: Option<BrowserState>,
     pub account: String,
     pub snapshot: AcademicSnapshot,
+    #[serde(default)]
+    pub grade_changes: GradeChangeTracker,
     pub session: Option<Session>,
 }
 
@@ -161,6 +164,10 @@ impl Vault {
             }
         };
         let mut damaged = false;
+        if !record.grade_changes.valid_for(&record.snapshot) {
+            record.grade_changes = GradeChangeTracker::default();
+            damaged = true;
+        }
         if record
             .session
             .as_ref()
@@ -214,6 +221,7 @@ impl Vault {
         if record.account.is_empty()
             || record.account.len() > 512
             || !record.snapshot.valid()
+            || !record.grade_changes.valid_for(&record.snapshot)
             || record.browser.as_ref().is_some_and(|browser| {
                 record.session.is_some()
                     || matches!(password, PasswordChange::Save(_))
@@ -481,6 +489,7 @@ pub(crate) mod tests {
             browser: None,
             account: account.into(),
             snapshot,
+            grade_changes: GradeChangeTracker::default(),
             session: None,
         }
     }

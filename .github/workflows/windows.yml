@@ -45,8 +45,8 @@ jobs:
       - name: Smoke test native release
         shell: powershell
         run: ./scripts/Test-Desktop.ps1 -ScheduleProfile
-      - name: Compare and test the BARS transport diagnostic build
-        if: github.event_name == 'pull_request' && github.event.pull_request.number == 15 && github.event.pull_request.head.repo.full_name == github.repository
+      - name: Build and verify the BARS diagnostic executable
+        if: github.event_name == 'pull_request' && (github.event.pull_request.number == 15 || github.head_ref == 'feat/5-bars-dashboard') && github.event.pull_request.head.repo.full_name == github.repository
         shell: powershell
         run: |
           $feature = 'bars-transport-diagnostics'
@@ -78,13 +78,13 @@ jobs:
             "$hash  $($_.Name)"
           } | Tee-Object -FilePath bars-transport-artifact/SHA256SUMS.txt
       - uses: actions/upload-artifact@v6
-        if: github.event_name == 'pull_request' && github.event.pull_request.number == 15 && github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name == 'pull_request' && (github.event.pull_request.number == 15 || github.head_ref == 'feat/5-bars-dashboard') && github.event.pull_request.head.repo.full_name == github.repository
         with:
           name: bars-webview-diagnostic
           path: bars-transport-artifact/
           if-no-files-found: error
       - name: Validate isolated WebView2 runtime lifecycle
-        if: github.event_name == 'pull_request' && github.event.pull_request.number == 15 && github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name == 'pull_request' && (github.event.pull_request.number == 15 || github.head_ref == 'feat/5-bars-dashboard') && github.event.pull_request.head.repo.full_name == github.repository
         shell: powershell
         run: |
           $id = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
@@ -106,6 +106,23 @@ jobs:
             "Hosted WebView2 runtime version: $pv"
           }
           ./scripts/Test-Desktop.ps1 -WebViewProfile
+      - name: Check out the accepted issue 4 baseline for profiling
+        if: github.event_name == 'pull_request' && github.head_ref == 'feat/5-bars-dashboard' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/checkout@v6
+        with:
+          ref: 56eda3821fbc68424be1e2c6419f5ef812058915
+          path: accepted-baseline
+          persist-credentials: false
+      - name: Profile protected BARS cache, issue 4 and issue 5 on the same host
+        if: github.event_name == 'pull_request' && github.head_ref == 'feat/5-bars-dashboard' && github.event.pull_request.head.repo.full_name == github.repository
+        shell: powershell
+        run: |
+          cargo build --manifest-path accepted-baseline/Cargo.toml --release --locked --features bars-transport-diagnostics --target-dir target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Issue 4 cache (56eda38)"
+          ./scripts/Test-Desktop.ps1 -BarsCachedProfile -Executable target/release/mpei-lite-win.exe
+          Write-Host "Issue 5 cache"
+          ./scripts/Test-Desktop.ps1 -BarsCachedProfile -Executable bars-transport-artifact/MPEI-Lite-Win-diagnostic.exe
       - uses: actions/upload-artifact@v6
         if: github.event_name == 'push'
         with:
