@@ -5,7 +5,7 @@ mod timetable;
 mod timetable_dialogs;
 
 use crate::schedule_work::ScheduleEvent;
-use schedule::SchedulePanel;
+use schedule::{MOSCOW_CLOCK_TIMER, SchedulePanel};
 
 use mpei_core::{Settings, SettingsStatus, Stage, WindowPlacement, millis};
 use placement::{capture_placement, restore_placement};
@@ -650,8 +650,15 @@ unsafe extern "system" fn window_proc(
         let handled = UI.with(|slot| {
             let Some(ui) = slot.get() else { return false };
             match message {
-                WM_SIZE => ui.layout(),
+                WM_SIZE => {
+                    if wparam != SIZE_MINIMIZED as WPARAM {
+                        ui.layout();
+                    }
+                    ui.schedule.update_clock_timer();
+                }
                 WM_TIMER if wparam == STARTUP_TIMER => ui.show_initial(None),
+                WM_TIMER if wparam == MOSCOW_CLOCK_TIMER => ui.schedule.tick_clock(),
+                WM_TIMECHANGE => ui.schedule.tick_clock(),
                 WM_DPICHANGED => {
                     let rect = &*(lparam as *const RECT);
                     ui.update_font();

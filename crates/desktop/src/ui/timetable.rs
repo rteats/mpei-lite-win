@@ -1,6 +1,8 @@
 //! The weekly grid uses a native report ListView for scrolling, headers and accessibility.
 use super::{Scale, control, wide};
-use mpei_core::schedule::{Lesson, ScheduleProfile, ScheduleWeek, timetable_rows};
+use mpei_core::schedule::{
+    Lesson, MoscowScheduleTime, ScheduleProfile, ScheduleWeek, WeekKey, timetable_rows,
+};
 use std::cell::{Cell, RefCell};
 use std::ptr::null;
 use windows_sys::Win32::Foundation::*;
@@ -99,6 +101,8 @@ pub(super) struct Grid {
     pub window: HWND,
     rows: RefCell<Vec<DisplayRow>>,
     columns: Cell<usize>,
+    week: Cell<Option<WeekKey>>,
+    clock: Cell<Option<MoscowScheduleTime>>,
     active_day: Cell<i32>,
     row_height: Cell<i32>,
     horizontal_padding: Cell<i32>,
@@ -138,6 +142,8 @@ impl Grid {
                 window,
                 rows: RefCell::new(Vec::new()),
                 columns: Cell::new(0),
+                week: Cell::new(None),
+                clock: Cell::new(None),
                 active_day: Cell::new(1),
                 row_height: Cell::new(0),
                 horizontal_padding: Cell::new(5),
@@ -200,7 +206,16 @@ impl Grid {
         } else {
             6
         };
-        let old_selection = self.selected_lesson();
+        let key = week.map(ScheduleWeek::key);
+        let same_week = key.is_some() && self.week.get() == key;
+        let old_selection = same_week.then(|| self.selected_lesson()).flatten();
+        let scroll = if same_week {
+            self.scroll_position()
+        } else {
+            (0, 0)
+        };
+        self.week.set(key);
+        self.clock.set(key.map(|_| MoscowScheduleTime::now()));
         unsafe {
             let visible = GetWindowLongPtrW(self.window, GWL_STYLE) as u32 & WS_VISIBLE != 0;
             if visible {
@@ -213,31 +228,7 @@ impl Grid {
                 SendMessageW(self.window, LVM_DELETECOLUMN, col, 0);
             }
             if let Some(week) = week {
-                for col in 0..column_count {
-                    let caption = if col == 0 {
-                        "Пара / время".to_owned()
-                    } else {
-                        let date = week.days[col - 1].date;
-                        format!(
-                            "{} {:02}.{:02}",
-                            DAYS[col - 1],
-                            date.day(),
-                            u8::from(date.month())
-                        )
-                    };
-                    let mut text = wide(&caption);
-                    let column = LVCOLUMNW {
-                        mask: LVCF_TEXT,
-                        pszText: text.as_mut_ptr(),
-                        ..LVCOLUMNW::default()
-                    };
-                    let message = if col < old_columns {
-                        LVM_SETCOLUMNW
-                    } else {
-                        LVM_INSERTCOLUMNW
-                    };
-                    SendMessageW(self.window, message, col, &column as *const _ as LPARAM);
-                }
+                self.write_headers(week.week, old_columns);
                 for (index, row) in rows.iter().enumerate() {
                     let mut period = wide(&row.period);
                     let mut item = LVITEMW {
@@ -255,7 +246,9 @@ impl Grid {
                         if let Some(cell) = cell {
                             let mut label = wide(&format!(
                                 "{} · {} · {} · {}–{}",
-                                cell.lesson.name,
+                                profile
+                                    .subject_alias(&cell.lesson.name)
+                                    .unwrap_or(&cell.lesson.name),
                                 cell.lesson.kind,
                                 cell.lesson.room,
                                 cell.lesson.start,
@@ -294,10 +287,100 @@ impl Grid {
             if let Some((row, _)) = selection {
                 self.select_row(row as i32);
             }
+            self.restore_scroll(scroll);
             if visible {
                 SendMessageW(self.window, WM_SETREDRAW, 1, 0);
             }
             InvalidateRect(self.window, null(), 1);
+        }
+    }
+
+    pub fn has_week(&self) -> bool {
+        self.week.get().is_some()
+    }
+
+    pub fn tick(&self) {
+        let Some(key) = self.week.get() else { return };
+        let now = MoscowScheduleTime::now();
+        let day = now.day_in(key.week);
+        let before = self
+            .clock
+            .replace(Some(now))
+            .and_then(|clock| clock.day_in(key.week));
+        unsafe {
+            if day != before {
+                self.write_headers(key.week, self.columns.get());
+            }
+            if day != before || day.is_some() {
+                InvalidateRect(self.window, null(), 0);
+            }
+        }
+    }
+
+    unsafe fn write_headers(&self, week: mpei_core::schedule::WeekStart, old_columns: usize) {
+        let today = self.clock.get().and_then(|clock| clock.day_in(week));
+        let dates = std::iter::successors(Some(week.date()), |date| date.next_day());
+        let days = DAYS
+            .into_iter()
+            .zip(dates)
+            .enumerate()
+            .map(|(day, (name, date))| {
+                let today = if Some(day) == today {
+                    " · Сегодня"
+                } else {
+                    ""
+                };
+                format!(
+                    "{name} {:02}.{:02}{today}",
+                    date.day(),
+                    u8::from(date.month())
+                )
+            });
+        let titles = std::iter::once("Пара / время".to_owned()).chain(days);
+        for (col, caption) in titles.take(self.columns.get()).enumerate() {
+            let mut text = wide(&caption);
+            let column = LVCOLUMNW {
+                mask: LVCF_TEXT,
+                pszText: text.as_mut_ptr(),
+                ..LVCOLUMNW::default()
+            };
+            let message = if col < old_columns {
+                LVM_SETCOLUMNW
+            } else {
+                LVM_INSERTCOLUMNW
+            };
+            unsafe { SendMessageW(self.window, message, col, &column as *const _ as LPARAM) };
+        }
+    }
+
+    fn scroll_position(&self) -> (i32, i32) {
+        unsafe {
+            let mut info = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_POS,
+                ..SCROLLINFO::default()
+            };
+            GetScrollInfo(self.window, SB_HORZ, &mut info);
+            (
+                SendMessageW(self.window, LVM_GETTOPINDEX, 0, 0) as i32,
+                info.nPos,
+            )
+        }
+    }
+
+    fn restore_scroll(&self, (top, horizontal): (i32, i32)) {
+        let (current_top, current_x) = self.scroll_position();
+        if (top, horizontal) == (current_top, current_x) {
+            return;
+        }
+        let row_height = unsafe { self.cell_rect(0, 1) }.map_or(0, |rect| rect.bottom - rect.top);
+        unsafe {
+            SendMessageW(
+                self.window,
+                LVM_SCROLL,
+                (horizontal - current_x) as usize,
+                ((top - current_top) * row_height) as LPARAM,
+            );
         }
     }
 
@@ -484,6 +567,30 @@ impl Grid {
                     FillRect(dc, &stripe, brush);
                     DeleteObject(brush);
                 }
+                let progress = self
+                    .week
+                    .get()
+                    .zip(self.clock.get())
+                    .and_then(|(key, clock)| {
+                        clock.lesson_progress(key.week, draw.iSubItem as usize - 1, &cell.lesson)
+                    });
+                if let Some(progress) = progress {
+                    let width = ((rect.right - rect.left) as f32 * progress).round() as i32;
+                    let bar = RECT {
+                        top: rect.bottom - pad.max(3) / 2,
+                        right: rect.left + width,
+                        ..rect
+                    };
+                    FillRect(
+                        dc,
+                        &bar,
+                        GetSysColorBrush(if active {
+                            COLOR_HIGHLIGHTTEXT
+                        } else {
+                            COLOR_HOTLIGHT
+                        }),
+                    );
+                }
                 let mut text = RECT {
                     left: rect.left + pad,
                     right: rect.right - pad,
@@ -525,9 +632,19 @@ impl Grid {
                 );
                 text.top += line;
                 text.bottom += line;
+                let current_time;
+                let time = if progress.is_some() {
+                    current_time = wide(&format!(
+                        "Сейчас · {}–{}",
+                        cell.lesson.start, cell.lesson.end
+                    ));
+                    current_time.as_ptr()
+                } else {
+                    cell.time.as_ptr()
+                };
                 DrawTextW(
                     dc,
-                    cell.time.as_ptr(),
+                    time,
                     -1,
                     &mut text,
                     DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,

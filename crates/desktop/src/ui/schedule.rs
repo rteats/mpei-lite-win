@@ -21,6 +21,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
+pub(super) const MOSCOW_CLOCK_TIMER: usize = 2;
+
 const QUERY: usize = 200;
 const CATEGORY: usize = 201;
 const SEARCH: usize = 202;
@@ -82,6 +84,7 @@ pub struct SchedulePanel {
     work: ScheduleWork,
     model: RefCell<Model>,
     visible: Cell<bool>,
+    clock_running: Cell<bool>,
     search_open: Cell<bool>,
     page: Cell<Option<[i32; 5]>>,
     text_height: Cell<i32>,
@@ -125,6 +128,7 @@ impl SchedulePanel {
                 work,
                 model: RefCell::new(Model::default()),
                 visible: Cell::new(true),
+                clock_running: Cell::new(false),
                 search_open: Cell::new(true),
                 page: Cell::new(None),
                 text_height: Cell::new(0),
@@ -284,6 +288,26 @@ impl SchedulePanel {
             unsafe { ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE }) };
         }
         self.show_search();
+        self.update_clock_timer();
+    }
+
+    pub fn update_clock_timer(&self) {
+        unsafe {
+            let needed = self.visible.get() && self.grid.has_week() && IsIconic(self.window) == 0;
+            if needed && !self.clock_running.get() {
+                self.grid.tick();
+                self.clock_running
+                    .set(SetTimer(self.window, MOSCOW_CLOCK_TIMER, 30_000, None) != 0);
+            } else if !needed && self.clock_running.replace(false) {
+                KillTimer(self.window, MOSCOW_CLOCK_TIMER);
+            }
+        }
+    }
+
+    pub fn tick_clock(&self) {
+        if self.clock_running.get() {
+            self.grid.tick();
+        }
     }
 
     fn show_search(&self) {
@@ -1068,6 +1092,7 @@ impl SchedulePanel {
         if update_grid {
             self.grid
                 .render(visible.map(|visible| &visible.week), &model.profile);
+            self.update_clock_timer();
         }
     }
 }

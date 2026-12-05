@@ -1,7 +1,7 @@
-use super::{Lesson, ScheduleWeek, local_time};
+use super::{Lesson, MOSCOW_OFFSET, ScheduleWeek, WeekStart, local_time};
 use icu_normalizer::ComposingNormalizer;
 use std::collections::BTreeMap;
-use time::Time;
+use time::{OffsetDateTime, Time};
 
 const PERIOD_STARTS: [(u8, u8); 7] = [
     (9, 20),
@@ -117,4 +117,35 @@ pub fn timetable_rows(week: &ScheduleWeek) -> Vec<TimetableRow<'_>> {
         });
     }
     rows
+}
+
+/// Clock for modern MPEI schedules; the host time zone never affects the grid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MoscowScheduleTime(OffsetDateTime);
+
+impl MoscowScheduleTime {
+    pub fn from_instant(instant: OffsetDateTime) -> Self {
+        Self(instant.to_offset(MOSCOW_OFFSET))
+    }
+
+    pub fn now() -> Self {
+        Self::from_instant(OffsetDateTime::now_utc())
+    }
+
+    pub fn day_in(self, week: WeekStart) -> Option<usize> {
+        let day = (self.0.date() - week.date()).whole_days();
+        (0..7).contains(&day).then_some(day as usize)
+    }
+
+    /// The start is inclusive; the end is exclusive, including for off-slot lessons.
+    pub fn lesson_progress(self, week: WeekStart, day: usize, lesson: &Lesson) -> Option<f32> {
+        if self.day_in(week) != Some(day) {
+            return None;
+        }
+        let start = local_time(&lesson.start)?;
+        let end = local_time(&lesson.end)?;
+        let now = self.0.time();
+        (start <= now && now < end)
+            .then(|| ((now - start).as_seconds_f64() / (end - start).as_seconds_f64()) as f32)
+    }
 }

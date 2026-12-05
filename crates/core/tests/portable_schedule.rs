@@ -555,3 +555,35 @@ fn former_week_snapshot_date_strings_are_still_compatible() {
     json["week"] = serde_json::json!("2026-10-06");
     assert!(serde_json::from_value::<ScheduleWeek>(json).is_err());
 }
+
+#[test]
+fn current_day_and_progress_follow_moscow_instead_of_the_supplied_offset() {
+    use mpei_core::schedule::{Lesson, MoscowScheduleTime};
+    let week = WeekStart::from_calendar_date(2026, 12, 21).unwrap();
+    let lesson = Lesson {
+        name: "Synthetic consultation".into(),
+        start: "00:05".into(),
+        end: "00:25".into(),
+        kind: String::new(),
+        room: String::new(),
+        lecturer: String::new(),
+        groups: Vec::new(),
+    };
+    let sunday = week.date().previous_day().unwrap();
+    let at = |minute| {
+        MoscowScheduleTime::from_instant(sunday.with_hms(21, minute, 0).unwrap().assume_utc())
+    };
+    assert_eq!(at(15).day_in(week), Some(0));
+    assert_eq!(at(15).day_in(week.offset(-1).unwrap()), None);
+    assert_eq!(at(4).lesson_progress(week, 0, &lesson), None);
+    assert_eq!(at(5).lesson_progress(week, 0, &lesson), Some(0.0));
+    assert_eq!(at(15).lesson_progress(week, 0, &lesson), Some(0.5));
+    assert_eq!(at(25).lesson_progress(week, 0, &lesson), None);
+    assert_eq!(at(15).lesson_progress(week, 1, &lesson), None);
+    let midnight = sunday.with_hms(21, 15, 0).unwrap().assume_utc();
+    let across_date_line = midnight.to_offset(time::UtcOffset::from_hms(-8, 0, 0).unwrap());
+    assert_eq!(MoscowScheduleTime::from_instant(across_date_line), at(15));
+    let mut invalid = lesson;
+    invalid.end = invalid.start.clone();
+    assert_eq!(at(15).lesson_progress(week, 0, &invalid), None);
+}
