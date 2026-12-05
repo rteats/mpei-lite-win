@@ -287,10 +287,11 @@ impl Grid {
             if let Some((row, _)) = selection {
                 self.select_row(row as i32);
             }
-            self.restore_scroll(scroll);
             if visible {
                 SendMessageW(self.window, WM_SETREDRAW, 1, 0);
             }
+            // Let the ListView recalculate its scroll range after replacing the rows.
+            self.restore_scroll(scroll);
             InvalidateRect(self.window, null(), 1);
         }
     }

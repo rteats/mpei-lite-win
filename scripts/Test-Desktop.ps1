@@ -551,7 +551,10 @@ function Test-NativeSchedule {
         } 'Uncached offline target did not expose a retry')
         Assert (([DesktopSmoke]::Send((Schedule-Control 208), 0x1004)) -eq 0) 'Uncached target displayed the old target week'
         Show-ScheduleSearch
+        [void][DesktopSmoke]::Send((Schedule-Control 201), 0x014E, 1) # Switch from rooms back to groups.
+        [void][DesktopSmoke]::Send($window, 0x0111, (201 + 65536)) # CBN_SELCHANGE.
         [DesktopSmoke]::WriteText((Schedule-Control 200), 'Alias B')
+        Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 1) 'Group favorite was not found after leaving a room schedule'
         [void][DesktopSmoke]::Send((Schedule-Control 203), 0x0186, 0) # LB_SETCURSEL.
         Schedule-Click 204
         Assert-Timetable 9 8
