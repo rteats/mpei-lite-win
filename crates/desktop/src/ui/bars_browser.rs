@@ -2,7 +2,7 @@
 mod host;
 pub(super) use host::BarsBrowser;
 
-use super::{BARS_BROWSER_CHANGED, wide};
+use super::{BARS_BROWSER_CHANGED, KernelHandle, wide};
 use host::{CLEANUP, CLOSED, Fixture, INITIALIZING, Profile, Shared};
 use mpei_core::bars::{
     BROWSER_START, BrowserCapture, BrowserNext, DiagnosticKind, DiagnosticStage, Failure, Outcome,
@@ -22,7 +22,7 @@ use webview2_com::*;
 use windows::Win32::Foundation::{HWND as ComWindow, RECT as ComRect};
 use windows::core::{Error, Interface, PCWSTR, PWSTR, Result};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HWND, LPARAM, LRESULT, RECT, WAIT_FAILED, WPARAM,
+    HWND, LPARAM, LRESULT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -99,7 +99,7 @@ struct BrowserSession {
     capture: RefCell<Option<BrowserCapture>>,
     parser: RefCell<Option<Receiver<Parse>>>,
     requested: RefCell<Option<String>>,
-    read_next: RefCell<Option<String>>,
+    read_next: RefCell<Option<(u64, String)>>,
     deadline: Cell<Option<Instant>>,
     fixture: Fixture,
     defer_cleanup: Cell<bool>,
@@ -120,7 +120,7 @@ impl BrowserSession {
             shared.fail(INIT_FAILED);
             return;
         }
-        let _apartment = Apartment;
+        let apartment = Apartment;
         shared.trace.report_stage(BrowserSta, Outcome::Ok, began);
         if shared.stopping() {
             return;
@@ -155,6 +155,7 @@ impl BrowserSession {
             .trace
             .report_stage(BrowserProfile, Outcome::Ok, began);
         let mut defer_cleanup = false;
+        let mut process = None;
         if !shared.stopping() {
             let began = shared.stage(BrowserWindow);
             match Self::new(shared.clone(), fixture) {
@@ -164,7 +165,7 @@ impl BrowserSession {
                     if view.start_environment(&profile).is_err() {
                         view.halt(INIT_FAILED);
                     }
-                    view.pump(&profile);
+                    process = view.pump(&profile);
                     defer_cleanup = view.defer_cleanup.get();
                     SESSION.with(|slot| slot.replace(Weak::new()));
                 }
@@ -176,10 +177,16 @@ impl BrowserSession {
                 }
             }
         }
+        // Release all COM objects and leave the apartment before a kernel wait.
+        // Neither the main window nor WebView2 callbacks depend on this wait.
+        drop(apartment);
         let began = shared.stage(BrowserCleanup);
+        let exited = process.is_none_or(|handle| {
+            (unsafe { WaitForSingleObject(handle.0, u32::MAX) }) == WAIT_OBJECT_0
+        });
         shared.trace.report_stage(
             BrowserCleanup,
-            if !defer_cleanup && profile.clean().is_ok() {
+            if exited && !defer_cleanup && profile.clean().is_ok() {
                 Outcome::Ok
             } else {
                 Outcome::CleanupRequired
@@ -415,7 +422,7 @@ impl BrowserSession {
         }
     }
 
-    fn pump(self: &Rc<Self>, profile: &Profile) {
+    fn pump(self: &Rc<Self>, profile: &Profile) -> Option<KernelHandle> {
         let mut hidden = false;
         loop {
             let completion = self.completion.borrow_mut().take();
@@ -482,8 +489,11 @@ impl BrowserSession {
                     self.capture();
                 }
                 let next = self.read_next.borrow_mut().take();
-                if let Some(uri) = next
-                    && !self.webview().is_some_and(|wv| self.read(&wv, uri).is_ok())
+                if let Some((generation, uri)) = next
+                    && self.generation.get() == generation
+                    && !self.webview().is_some_and(|wv| {
+                        source(&wv).as_deref() == Ok(uri.as_str()) && self.read(&wv, uri).is_ok()
+                    })
                 {
                     self.halt(PARSE_FAILED);
                 }
@@ -506,6 +516,7 @@ impl BrowserSession {
                     MWMO_INPUTAVAILABLE,
                 );
                 if wait == WAIT_FAILED {
+                    self.defer_cleanup.set(self.pending.get());
                     self.halt(BAD_PAGE);
                     break;
                 }
@@ -520,7 +531,7 @@ impl BrowserSession {
                 }
             }
         }
-        self.close();
+        self.close()
     }
 
     fn synthetic(&self) -> bool {
@@ -881,7 +892,7 @@ impl BrowserSession {
                 BrowserCapture::is_entry_document(&uri)
             });
             if continuing && self.ready.get() {
-                self.read_next.replace(Some(uri));
+                self.read_next.replace(Some((self.generation.get(), uri)));
                 self.shared.wake();
             } else {
                 if continuing {
@@ -1031,7 +1042,7 @@ impl BrowserSession {
             .publish(self.status.get(), self.can_capture(), None);
     }
 
-    fn close(&self) {
+    fn close(&self) -> Option<KernelHandle> {
         let began = self.shared.stage(DiagnosticStage::BrowserClose);
         let ctrl = self.controller.borrow_mut().take();
         let mut handle = std::ptr::null_mut();
@@ -1047,18 +1058,11 @@ impl BrowserSession {
                 close_result = ctrl.Close();
             }
             DestroyWindow(self.window);
-            if !handle.is_null() {
-                // Off the main thread. A runtime that cannot release the profile
-                // is not safe to reuse; restart recovery owns the durable directory.
-                if WaitForSingleObject(handle, u32::MAX) != 0 {
-                    self.defer_cleanup.set(true);
-                }
-                CloseHandle(handle);
-            }
         }
         self.defer_cleanup
             .set(self.defer_cleanup.get() || close_result.is_err());
         self.report_call(DiagnosticStage::BrowserClose, &close_result, began);
+        (!handle.is_null()).then_some(handle).map(KernelHandle)
     }
 }
 
