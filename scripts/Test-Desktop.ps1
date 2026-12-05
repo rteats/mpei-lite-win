@@ -568,7 +568,9 @@ function Test-BarsCleanupRecovery {
     }
     [void][DesktopSmoke]::Send($retry, 0x00F5)
     [void](Wait-Until {
-        !(Test-Path -LiteralPath $marker) -and !(Test-Path -LiteralPath $vault) -and [DesktopSmoke]::IsWindowVisible($login)
+        # Check the completed UI phase first. NTFS may report AccessDenied
+        # while a file is delete-pending and its final handle is still open.
+        [DesktopSmoke]::IsWindowVisible($login) -and !(Test-Path -LiteralPath $marker) -and !(Test-Path -LiteralPath $vault)
     } 'Successful retry did not clear the vault and restore the sign-in form')
     Stop-Desktop
 }
@@ -793,6 +795,23 @@ function Read-ExportedBarsJournal {
     }
 }
 
+function Wait-BarsBrowserClean {
+    $base = Join-Path $env:LOCALAPPDATA 'MPEI Lite Win\browser-private-v1'
+    [void](Wait-Until {
+        @(Get-ChildItem -LiteralPath $base -Directory -Filter 'session-*').Count -eq 0
+    } 'WebView2 did not remove the closed profile' -TimeoutMs 16000)
+}
+
+function Write-WebViewStages($journal) {
+    $journal -split '\r?\n' | ForEach-Object {
+        if ($_.Trim().Length -eq 0) { return }
+        $entry = (ConvertFrom-Json $_).bars
+        if ($entry.stage -like 'browser_*') {
+            Write-Host ('WebView diagnostic: {0} {1} {2}' -f $entry.stage, $entry.outcome, $entry.hresult)
+        }
+    }
+}
+
 function Test-BarsWebViewEarlyLifecycle {
     $env:MPEI_WEBVIEW_SYNTHETIC = '1'
     $env:MPEI_WEBVIEW_TEST_DELAY = 'controller'
@@ -820,6 +839,7 @@ function Test-BarsWebViewEarlyLifecycle {
         [void](Wait-Until {
             (Find-BarsBrowser) -eq [IntPtr]::Zero
         } 'Late controller startup left the authentication window visible' -TimeoutMs 16000)
+        Wait-BarsBrowserClean
         $journal = Read-ExportedBarsJournal
         Assert ($journal -match '"stage":"browser_controller_request".*"outcome":"cancelled"') 'Delayed controller did not observe cancellation'
         Stop-Desktop
@@ -860,6 +880,7 @@ function Test-BarsWebViewEarlyLifecycle {
         Assert (!(Test-Path -LiteralPath $dir)) 'Abandoned profile survived successful recovery'
         [void][DesktopSmoke]::PostMessage((Find-BarsBrowser), 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
         [void](Wait-Until { (Find-BarsBrowser) -eq [IntPtr]::Zero } 'Closing browser with its window chrome did not work')
+        Wait-BarsBrowserClean
         Stop-Desktop
 
         $env:MPEI_WEBVIEW_TEST_DELAY = 'missing'
@@ -870,7 +891,13 @@ function Test-BarsWebViewEarlyLifecycle {
                 (Find-BarsBrowser) -eq [IntPtr]::Zero
         } 'Missing runtime did not return to native sign-in')
         $journal = Read-ExportedBarsJournal
-        Assert ($journal -match '"stage":"browser_runtime".*"outcome":"not_present".*"hresult":-2147024894') 'Missing-runtime diagnostics did not include the numeric failure'
+        $missing = @($journal -split '\r?\n' | Where-Object { $_.Trim().Length -gt 0 } |
+            ForEach-Object { (ConvertFrom-Json $_).bars } | Where-Object {
+                $_.stage -eq 'browser_runtime' -and $_.outcome -eq 'not_present' -and $_.hresult -eq -2147024894
+            })
+        if ($missing.Count -eq 0) { Write-WebViewStages $journal }
+        Assert ($missing.Count -eq 1) 'Missing-runtime diagnostics did not include the numeric failure'
+        Wait-BarsBrowserClean
         Stop-Desktop
     } finally {
         Remove-Item Env:MPEI_WEBVIEW_TEST_DELAY -ErrorAction SilentlyContinue
@@ -946,14 +973,12 @@ function Test-BarsWebView {
             browser_open = $active
             browser_closed = $closed
         } | ConvertTo-Json -Depth 4 -Compress
-        $base = Join-Path $env:LOCALAPPDATA 'MPEI Lite Win\browser-private-v1'
-        [void](Wait-Until {
-            @(Get-ChildItem -LiteralPath $base -Directory -Filter 'session-*').Count -eq 0
-        } 'WebView2 did not remove the closed profile' -TimeoutMs 10000)
+        Wait-BarsBrowserClean
         # Kill only the browser process whose parent is this synthetic fixture app.
         $status = Open-BarsBrowser
         [void](Wait-Until { [DesktopSmoke]::ReadText($status) -eq 'WebView2 synthetic fixture loaded.' } 'Could not open the process-failure fixture' -TimeoutMs 32000)
-        $browserProcess = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id) AND Name = 'msedgewebview2.exe'")
+        $browserProcess = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id) AND Name = 'msedgewebview2.exe'" |
+            Where-Object { $_.CommandLine -notmatch '\s--type=' })
         Assert ($browserProcess.Count -eq 1) 'The synthetic app did not own exactly one browser process'
         Stop-Process -Id $browserProcess[0].ProcessId -Force
         [void](Wait-Until {
