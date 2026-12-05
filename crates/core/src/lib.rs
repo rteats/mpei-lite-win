@@ -316,3 +316,5 @@ mod tests {
         assert!(info.contains("Commit: test-commit"));
     }
 }
+
+pub mod bars;
