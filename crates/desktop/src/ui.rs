@@ -576,7 +576,7 @@ impl Ui {
                     return true;
                 }
                 if GetKeyState(VK_CONTROL as i32) >= 0
-                    && self.schedule.move_grid_day(message.wParam)
+                    && self.schedule.navigate_grid(message.wParam)
                 {
                     return true;
                 }

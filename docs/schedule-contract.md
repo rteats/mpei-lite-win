@@ -2,9 +2,10 @@
 
 Reference: Android revision [70d3683](https://github.com/rteats/mpei-lite/tree/70d3683f5f12125f6272311ecbbef29a86c3e62c). See ScheduleRepository, ScheduleSearchRanking, ScheduleCacheRetention, TimetableData, LessonPeriods and MainViewModel.
 
-- Weekly timetable, days as columns, periods as rows; include Sunday when populated. Standard periods start at 09:20, 11:10, 13:45, 15:35, 17:20, 18:55 and 20:30 Moscow time. Preserve simultaneous lessons; do not silently discard nonstandard times.
+- Weekly timetable, days as columns, periods as rows; include Sunday when populated. Standard periods start at 09:20, 11:10, 13:45, 15:35, 17:20, 18:55 and 20:30 Moscow time. Use one cell per day and actual start time; do not silently discard nonstandard times. Show the first lesson with a +N count, and open a list when the slot has multiple lessons. Single lessons open details directly.
 - Start with subject, lesson type, room and time in each cell. Tune density by human testing.
-- Details show full subject, lecturer, room, time and groups; selectable text and links to lecturer/room schedules. No campus map.
+- Details show full subject, lecturer, room, time and groups; selectable text and links to lecturer/room schedules. From grouped details, return to the same selection in the list. Ctrl+C on the grid copies the whole selected slot, with full details separated by lesson. No campus map.
+- Arrow keys move among populated slots and wrap within the week. Prefer the current row or column; otherwise move to the next populated day or period in that direction, selecting the closest cell on the other axis (earlier coordinate breaks ties). Bring the selected cell into view.
 - Port existing search normalization, fuzzy ranking, Cyrillic/Latin code equivalents, type filters, favorites, recent history and cached results. Local search immediate, remote debounced, old responses ignored.
 - Restore last selected schedule on launch; first run shows unauthenticated schedule search. Support custom favorite names and subject aliases.
 - Previous/next week, Today and direct date selection; do not fetch while merely browsing the date picker.

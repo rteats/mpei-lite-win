@@ -2,7 +2,8 @@
 use super::timetable_dialogs::lesson_text;
 use super::{Scale, control, wide};
 use mpei_core::schedule::{
-    Lesson, MoscowScheduleTime, ScheduleProfile, ScheduleWeek, WeekKey, timetable_rows,
+    Lesson, MoscowScheduleTime, ScheduleProfile, ScheduleWeek, TimetableDirection, WeekKey,
+    next_timetable_slot, timetable_rows,
 };
 use std::cell::{Cell, RefCell};
 use std::ptr::null;
@@ -15,21 +16,23 @@ use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock,
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, VK_DOWN, VK_LEFT, VK_RIGHT, VK_UP,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
 const DAYS: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 
 #[derive(Clone)]
-pub(super) struct LessonDetails {
-    pub lesson: Lesson,
+pub(super) struct LessonSlot {
+    pub lessons: Vec<Lesson>,
     pub date: String,
 }
 
 struct LessonCell {
-    lesson: Lesson,
-    date: String,
+    slot: LessonSlot,
+    additional: Vec<u16>,
     subject: Vec<u16>,
     compact: Vec<u16>,
     kind_room: Vec<u16>,
@@ -38,6 +41,7 @@ struct LessonCell {
 }
 
 struct DisplayRow {
+    start: Option<String>,
     period: String,
     cells: [Option<LessonCell>; 7],
 }
@@ -45,38 +49,43 @@ struct DisplayRow {
 fn timetable_display_rows(week: &ScheduleWeek, profile: &ScheduleProfile) -> Vec<DisplayRow> {
     timetable_rows(week)
         .into_iter()
-        .flat_map(|row| {
-            let count = row.lessons.iter().map(Vec::len).max().unwrap_or(0).max(1);
-            (0..count).map(move |index| DisplayRow {
-                period: if index > 0 {
-                    String::new()
+        .map(|row| DisplayRow {
+            period: match (row.period, row.start.as_deref()) {
+                (Some(period), Some(start)) => format!("{period} · {start}"),
+                (_, Some(start)) => start.to_owned(),
+                _ => "Без времени".into(),
+            },
+            start: row.start,
+            cells: std::array::from_fn(|day| {
+                let lesson = *row.lessons[day].first()?;
+                let name = profile.subject_alias(&lesson.name).unwrap_or(&lesson.name);
+                let (kind, accent) = lesson_type(&lesson.kind);
+                let kind_room = if lesson.room.is_empty() {
+                    kind.to_owned()
                 } else {
-                    match (row.period, row.start.as_deref()) {
-                        (Some(period), Some(start)) => format!("{period} · {start}"),
-                        (_, Some(start)) => start.to_owned(),
-                        _ => "Без времени".into(),
-                    }
-                },
-                cells: std::array::from_fn(|day| {
-                    let lesson = *row.lessons[day].get(index)?;
-                    let name = profile.subject_alias(&lesson.name).unwrap_or(&lesson.name);
-                    let (kind, accent) = lesson_type(&lesson.kind);
-                    let kind_room = if lesson.room.is_empty() {
-                        kind.to_owned()
-                    } else {
-                        format!("{kind} · {}", lesson.room)
-                    };
-                    Some(LessonCell {
-                        lesson: lesson.clone(),
+                    format!("{kind} · {}", lesson.room)
+                };
+                let count = row.lessons[day].len() - 1;
+                Some(LessonCell {
+                    slot: LessonSlot {
+                        lessons: row.lessons[day]
+                            .iter()
+                            .map(|&lesson| lesson.clone())
+                            .collect(),
                         date: week.days[day].date.to_string(),
-                        subject: wide(name),
-                        compact: wide(&profile.compact_subject(&lesson.name)),
-                        kind_room: wide(&kind_room),
-                        time: wide(&format!("{}–{}", lesson.start, lesson.end)),
-                        accent,
-                    })
-                }),
-            })
+                    },
+                    additional: if count > 0 {
+                        wide(&format!("+{count}"))
+                    } else {
+                        Vec::new()
+                    },
+                    subject: wide(name),
+                    compact: wide(&profile.compact_subject(&lesson.name)),
+                    kind_room: wide(&kind_room),
+                    time: wide(&format!("{}–{}", lesson.start, lesson.end)),
+                    accent,
+                })
+            }),
         })
         .collect()
 }
@@ -118,7 +127,7 @@ pub(super) struct Grid {
 
 pub(super) struct GridNotice {
     pub result: LRESULT,
-    pub lesson: Option<LessonDetails>,
+    pub slot: Option<LessonSlot>,
 }
 
 impl Grid {
@@ -214,7 +223,15 @@ impl Grid {
         };
         let key = week.map(ScheduleWeek::key);
         let same_week = key.is_some() && self.week.get() == key;
-        let old_selection = same_week.then(|| self.selected_lesson()).flatten();
+        let day = (self.active_day.get() - 1) as usize;
+        let old_selection = same_week
+            .then(|| {
+                let rows = self.rows.borrow();
+                let row = rows.get(self.selected_row() as usize)?;
+                row.cells.get(day)?.as_ref()?;
+                Some(row.start.clone())
+            })
+            .flatten();
         let scroll = if same_week {
             self.scroll_position()
         } else {
@@ -250,15 +267,17 @@ impl Grid {
                     }
                     for (day, cell) in row.cells.iter().enumerate().take(day_count) {
                         if let Some(cell) = cell {
+                            let lesson = &cell.slot.lessons[0];
+                            let name = profile.subject_alias(&lesson.name).unwrap_or(&lesson.name);
+                            let count = cell.slot.lessons.len();
+                            let summary = if count > 1 {
+                                format!("{name} +{} · Всего занятий: {count}", count - 1)
+                            } else {
+                                name.to_owned()
+                            };
                             let mut label = wide(&format!(
-                                "{} · {} · {} · {}–{}",
-                                profile
-                                    .subject_alias(&cell.lesson.name)
-                                    .unwrap_or(&cell.lesson.name),
-                                cell.lesson.kind,
-                                cell.lesson.room,
-                                cell.lesson.start,
-                                cell.lesson.end
+                                "{summary} · {} · {} · {}–{}",
+                                lesson.kind, lesson.room, lesson.start, lesson.end
                             ));
                             item.iSubItem = day as i32 + 1;
                             item.pszText = label.as_mut_ptr();
@@ -272,25 +291,20 @@ impl Grid {
                     }
                 }
             }
-            let selection = old_selection.as_ref().and_then(|old| {
-                rows.iter().enumerate().find_map(|(row, item)| {
-                    item.cells
-                        .iter()
-                        .position(|cell| {
-                            cell.as_ref().is_some_and(|cell| {
-                                cell.date == old.date && cell.lesson == old.lesson
-                            })
-                        })
-                        .map(|day| (row, day))
-                })
+            let selection = old_selection.and_then(|start| {
+                rows.iter()
+                    .position(|row| row.start == start && row.cells[day].is_some())
             });
-            self.active_day
-                .set(selection.map_or(1, |(_, day)| day as i32 + 1));
+            self.active_day.set(if selection.is_some() {
+                day as i32 + 1
+            } else {
+                1
+            });
             self.rows.replace(rows);
             let mut client = RECT::default();
             GetClientRect(self.window, &mut client);
             self.size_columns(&Scale::for_window(self.window), client.right);
-            if let Some((row, _)) = selection {
+            if let Some(row) = selection {
                 self.select_row(row as i32);
             }
             if visible {
@@ -409,17 +423,6 @@ impl Grid {
         }
     }
 
-    fn focused_row(&self) -> i32 {
-        unsafe {
-            SendMessageW(
-                self.window,
-                LVM_GETNEXTITEM,
-                usize::MAX,
-                LVNI_FOCUSED as LPARAM,
-            ) as i32
-        }
-    }
-
     fn selected_row(&self) -> i32 {
         unsafe {
             SendMessageW(
@@ -431,63 +434,91 @@ impl Grid {
         }
     }
 
-    pub fn selected_lesson(&self) -> Option<LessonDetails> {
-        self.lesson(self.selected_row(), self.active_day.get())
+    pub fn selected_slot(&self) -> Option<LessonSlot> {
+        self.slot(self.selected_row(), self.active_day.get())
     }
 
     pub fn copy_focused_lesson(&self) -> bool {
         if !self.has_focus() {
             return false;
         }
-        if let Some(details) = self.selected_lesson() {
-            copy_text(self.window, &lesson_text(&details.lesson, &details.date));
+        if let Some(slot) = self.selected_slot() {
+            let text = slot
+                .lessons
+                .iter()
+                .map(|lesson| lesson_text(lesson, &slot.date))
+                .collect::<Vec<_>>()
+                .join("\r\n\r\n──────────\r\n\r\n");
+            copy_text(self.window, &text);
         }
         // An empty cell has no clipboard data, and the grid still owns Ctrl+C.
         true
     }
 
-    fn lesson(&self, row: i32, column: i32) -> Option<LessonDetails> {
+    fn slot(&self, row: i32, column: i32) -> Option<LessonSlot> {
         let rows = self.rows.borrow();
         let cell = rows
             .get(row as usize)?
             .cells
             .get(column.checked_sub(1)? as usize)?
             .as_ref()?;
-        Some(LessonDetails {
-            lesson: cell.lesson.clone(),
-            date: cell.date.clone(),
-        })
+        Some(cell.slot.clone())
     }
 
     pub fn has_focus(&self) -> bool {
         unsafe { GetFocus() == self.window }
     }
 
-    pub fn move_day(&self, offset: i32) {
-        let max = self.columns.get().saturating_sub(1) as i32;
-        if max < 1 {
-            return;
+    pub fn navigate(&self, key: usize) -> bool {
+        if !self.has_focus() {
+            return false;
         }
-        let column = (self.active_day.get() + offset).clamp(1, max);
-        self.active_day.set(column);
-        unsafe {
-            let mut row = self.focused_row();
-            if row < 0 && !self.rows.borrow().is_empty() {
-                self.select_row(0);
-                row = 0;
+        let direction = match key as u16 {
+            VK_LEFT => TimetableDirection::Left,
+            VK_RIGHT => TimetableDirection::Right,
+            VK_UP => TimetableDirection::Up,
+            VK_DOWN => TimetableDirection::Down,
+            _ => return false,
+        };
+        let row = self.selected_row();
+        let day = (self.active_day.get() - 1).max(0) as usize;
+        let next = {
+            let rows = self.rows.borrow();
+            let mut populated = rows.iter().enumerate().flat_map(|(row, item)| {
+                item.cells
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(day, cell)| cell.is_some().then_some((row, day)))
+            });
+            // Without a cursor, start over the first populated slot instead of
+            // skipping it when the initial Monday/first-period cell is populated.
+            if row < 0 {
+                populated.next()
+            } else {
+                next_timetable_slot((row as usize, day), direction, populated)
             }
-            if let Some(rect) = self.cell_rect(row as usize, column) {
-                let mut client = RECT::default();
-                GetClientRect(self.window, &mut client);
-                let dx = if rect.left < 0 {
-                    rect.left
-                } else {
-                    (rect.right - client.right).max(0)
-                };
-                SendMessageW(self.window, LVM_SCROLL, dx as usize, 0);
+        };
+        if let Some((row, day)) = next {
+            let column = day as i32 + 1;
+            self.active_day.set(column);
+            unsafe {
+                self.select_row(row as i32);
+                if let Some(rect) = self.cell_rect(row, column) {
+                    let mut client = RECT::default();
+                    GetClientRect(self.window, &mut client);
+                    let dx = if rect.left < 0 {
+                        rect.left
+                    } else {
+                        (rect.right - client.right).max(0)
+                    };
+                    if dx != 0 {
+                        SendMessageW(self.window, LVM_SCROLL, dx as usize, 0);
+                    }
+                }
+                InvalidateRect(self.window, null(), 0);
             }
-            InvalidateRect(self.window, null(), 0);
         }
+        true
     }
 
     unsafe fn cell_rect(&self, row: usize, column: i32) -> Option<RECT> {
@@ -532,7 +563,7 @@ impl Grid {
             }
             let mut notice = GridNotice {
                 result: 0,
-                lesson: None,
+                slot: None,
             };
             match header.code {
                 NM_CUSTOMDRAW => notice.result = self.draw(&*(lparam as *const NMLVCUSTOMDRAW)),
@@ -551,7 +582,7 @@ impl Grid {
                         self.active_day.set(item.iSubItem.max(0));
                         InvalidateRect(self.window, null(), 0);
                         if header.code == NM_DBLCLK {
-                            notice.lesson = self.lesson(item.iItem, item.iSubItem);
+                            notice.slot = self.slot(item.iItem, item.iSubItem);
                         }
                     }
                 }
@@ -632,9 +663,13 @@ impl Grid {
                     .get()
                     .zip(self.clock.get())
                     .and_then(|(key, clock)| {
-                        clock.lesson_progress(key.week, draw.iSubItem as usize - 1, &cell.lesson)
+                        cell.slot.lessons.iter().find_map(|lesson| {
+                            clock
+                                .lesson_progress(key.week, draw.iSubItem as usize - 1, lesson)
+                                .map(|progress| (progress, lesson))
+                        })
                     });
-                if let Some(progress) = progress {
+                if let Some((progress, _)) = progress {
                     let width = ((rect.right - rect.left) as f32 * progress).round() as i32;
                     let bar = RECT {
                         top: rect.bottom - pad.max(3) / 2,
@@ -675,21 +710,38 @@ impl Grid {
                 );
                 text.top += 2 * line;
                 text.bottom += line;
+                let mut kind = text;
+                if !cell.additional.is_empty() {
+                    let mut badge = text;
+                    let mut bounds = RECT::default();
+                    DrawTextW(
+                        dc,
+                        cell.additional.as_ptr(),
+                        -1,
+                        &mut bounds,
+                        DT_CALCRECT | DT_SINGLELINE,
+                    );
+                    kind.right -= bounds.right + pad;
+                    DrawTextW(
+                        dc,
+                        cell.additional.as_ptr(),
+                        -1,
+                        &mut badge,
+                        DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
                 DrawTextW(
                     dc,
                     cell.kind_room.as_ptr(),
                     -1,
-                    &mut text,
+                    &mut kind,
                     DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
                 text.top += line;
                 text.bottom += line;
                 let current_time;
-                let time = if progress.is_some() {
-                    current_time = wide(&format!(
-                        "Сейчас · {}–{}",
-                        cell.lesson.start, cell.lesson.end
-                    ));
+                let time = if let Some((_, lesson)) = progress {
+                    current_time = wide(&format!("Сейчас · {}–{}", lesson.start, lesson.end));
                     current_time.as_ptr()
                 } else {
                     cell.time.as_ptr()
@@ -786,7 +838,11 @@ mod tests {
             .map(|(day, date)| ScheduleDay {
                 date,
                 lessons: match day {
-                    0 => vec![lesson("Физика", "09:20"), lesson("Оптика", "09:20")],
+                    0 => vec![
+                        lesson("Физика", "09:20"),
+                        lesson("Оптика", "09:20"),
+                        lesson("Практикум", "11:10"),
+                    ],
                     6 => vec![lesson("Семинар", "20:30")],
                     _ => Vec::new(),
                 },
@@ -814,12 +870,79 @@ mod tests {
             "simultaneous lessons must not add another native row"
         );
         assert_eq!(rows.last().unwrap().period, "7 · 20:30");
-        assert_eq!(rows[0].cells[0].as_ref().unwrap().lesson.name, "Физика");
-        assert_eq!(rows[1].cells[0].as_ref().unwrap().lesson.name, "Оптика");
+        let grouped = rows[0].cells[0].as_ref().unwrap();
+        assert_eq!(grouped.slot.lessons.len(), 2);
+        assert_eq!(grouped.slot.lessons[0].name, "Физика");
+        assert_eq!(grouped.slot.lessons[1].name, "Оптика");
+        assert_eq!(grouped.additional, wide("+1"));
         assert_eq!(
-            rows.last().unwrap().cells[6].as_ref().unwrap().lesson.name,
+            rows[1].cells[0].as_ref().unwrap().slot.lessons[0].name,
+            "Практикум"
+        );
+        assert_eq!(
+            rows.last().unwrap().cells[6].as_ref().unwrap().slot.lessons[0].name,
             "Семинар"
         );
+    }
+
+    #[test]
+    fn arrows_skip_empty_cells_wrap_and_scroll_the_selected_slot_at_both_dpis() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        unsafe {
+            let (parent, grid) = native_grid();
+            let profile = ScheduleProfile::default();
+            let mut week = test_week();
+            let mut exercise = week.days[0].lessons[0].clone();
+            exercise.name = "Занятие в среду".into();
+            week.days[2].lessons.push(exercise);
+            for dpi in [96, 192] {
+                let scale = Scale(dpi);
+                grid.font(&scale, scale.px(16));
+                grid.layout(&scale, 0, 0, scale.px(270), scale.px(205));
+                grid.render(None, &profile);
+                grid.render(Some(&week), &profile);
+                SetFocus(grid.window);
+                let mut client = RECT::default();
+                GetClientRect(grid.window, &mut client);
+                for (key, row, column, expected) in [
+                    (VK_RIGHT, 0, 1, "Физика"),
+                    (VK_RIGHT, 0, 3, "Занятие в среду"),
+                    (VK_RIGHT, 0, 1, "Физика"),
+                    (VK_LEFT, 0, 3, "Занятие в среду"),
+                    (VK_DOWN, 1, 1, "Практикум"),
+                    (VK_DOWN, 0, 1, "Физика"),
+                    (VK_UP, 1, 1, "Практикум"),
+                    (VK_LEFT, 6, 7, "Семинар"),
+                ] {
+                    assert!(grid.navigate(key as usize));
+                    assert_eq!(grid.selected_slot().unwrap().lessons[0].name, expected);
+                    let rect = grid.cell_rect(row, column).unwrap();
+                    assert!(
+                        rect.left >= 0 && rect.right <= client.right,
+                        "{dpi} DPI: cell outside horizontal viewport"
+                    );
+                    assert!(
+                        rect.top >= 0 && rect.bottom <= client.bottom,
+                        "{dpi} DPI: cell outside vertical viewport"
+                    );
+                }
+
+                let mut empty = week.clone();
+                for day in &mut empty.days {
+                    day.lessons.clear();
+                }
+                grid.render(Some(&empty), &profile);
+                assert!(grid.navigate(VK_UP as usize));
+                assert!(grid.selected_slot().is_none());
+                empty.days[6].lessons.clone_from(&week.days[6].lessons);
+                grid.render(Some(&empty), &profile);
+                for key in [VK_UP, VK_LEFT, VK_DOWN, VK_RIGHT] {
+                    assert!(grid.navigate(key as usize));
+                    assert_eq!(grid.selected_slot().unwrap().lessons[0].name, "Семинар");
+                }
+            }
+            DestroyWindow(parent);
+        }
     }
 
     #[test]
@@ -841,19 +964,23 @@ mod tests {
             let mut week = test_week();
             let profile = ScheduleProfile::default();
             grid.render(Some(&week), &profile);
-            grid.select_row(1);
-            let chosen = grid.selected_lesson().unwrap().lesson;
+            grid.select_row(0);
+            assert_eq!(grid.selected_slot().unwrap().lessons.len(), 2);
             SendMessageW(grid.window, LVM_SCROLL, 220, 4 * 72);
             let old = with_scroll(&grid);
             assert!(old.0 > 1 && old.1 > 0, "test could not scroll: {old:?}");
             week.fetched_at_ms += 1;
-            week.days[6].lessons[0].room = "Updated room".into();
+            week.days[0].lessons.swap(0, 1);
+            week.days[0].lessons[0].room = "Updated room".into();
             grid.render(Some(&week), &profile);
-            assert_eq!(grid.selected_lesson().unwrap().lesson, chosen);
+            let refreshed = grid.selected_slot().unwrap();
+            assert_eq!(refreshed.lessons[0].name, "Оптика");
+            assert_eq!(refreshed.lessons[0].room, "Updated room");
+            assert_eq!(refreshed.lessons[1].name, "Физика");
             assert_eq!(with_scroll(&grid), old);
             week.target.id += 1;
             grid.render(Some(&week), &profile);
-            assert!(grid.selected_lesson().is_none());
+            assert!(grid.selected_slot().is_none());
             assert_eq!(with_scroll(&grid), (0, 0));
             DestroyWindow(parent);
         }
@@ -1091,7 +1218,7 @@ mod tests {
                 let copied = clipboard();
                 assert_eq!(
                     copied,
-                    "Теоретические основы электротехники\r\n\r\n2026-11-30\r\nВремя: 09:20–21:55 (МСК)\r\nТип: Лекция\r\nПреподаватель: Иванов Иван Иванович\r\nАудитория: А-100\r\nГруппы: Гр-1, Гр-2",
+                    "Теоретические основы электротехники\r\n\r\n2026-11-30\r\nВремя: 09:20–21:55 (МСК)\r\nТип: Лекция\r\nПреподаватель: Иванов Иван Иванович\r\nАудитория: А-100\r\nГруппы: Гр-1, Гр-2\r\n\r\n──────────\r\n\r\nОптика\r\n\r\n2026-11-30\r\nВремя: 09:20–21:55 (МСК)\r\nТип: Лекция\r\nАудитория: А-100",
                     "{dpi} DPI: wrong lesson or truncated copy",
                 );
                 grid.select_row(2);
@@ -1115,12 +1242,13 @@ mod tests {
                 click.iSubItem = 1;
                 grid.notice(&click as *const _ as LPARAM);
                 assert!(grid.copy_focused_lesson());
-                let parallel = clipboard();
-                assert!(parallel.starts_with("Оптика\r\n"));
+                let single = clipboard();
+                assert!(single.starts_with("Практикум\r\n"));
+                assert!(!single.contains("──────────"));
 
                 SetFocus(other);
                 assert!(!grid.copy_focused_lesson());
-                assert_eq!(clipboard(), parallel);
+                assert_eq!(clipboard(), single);
             }
             DestroyWindow(parent);
         }

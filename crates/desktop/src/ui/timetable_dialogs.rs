@@ -3,9 +3,10 @@ use super::{Scale, control, message_font, wide};
 use mpei_core::schedule::{Lesson, WeekStart};
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, SYSTEMTIME, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, SIZE, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    DeleteObject, GetMonitorInfoW, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    DeleteObject, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HFONT, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromWindow, ReleaseDC, SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -25,12 +26,14 @@ const RESET_ALIAS: i32 = 305;
 const LECTURER: i32 = 306;
 const ROOM: i32 = 307;
 const ALIAS_LABEL: i32 = 308;
+const LESSON_LIST: i32 = 309;
 const ALIAS_LIMIT: usize = 32;
 
 pub(super) enum LessonAction {
     SaveAlias(String),
     OpenLecturer,
     OpenRoom,
+    BackToList,
 }
 
 enum Input<'a> {
@@ -38,10 +41,17 @@ enum Input<'a> {
         initial: WeekStart,
         chosen: Cell<Option<WeekStart>>,
     },
+    Slot {
+        title: Vec<u16>,
+        entries: Vec<Vec<u16>>,
+        selected: usize,
+        chosen: Cell<Option<usize>>,
+    },
     Lesson {
         lesson: &'a Lesson,
         date: &'a str,
         alias: Option<&'a str>,
+        return_to_list: bool,
         action: RefCell<Option<LessonAction>>,
     },
 }
@@ -87,16 +97,58 @@ pub(super) fn pick_week(parent: HWND, initial: WeekStart) -> Option<WeekStart> {
     }
 }
 
+pub(super) fn pick_lesson(
+    parent: HWND,
+    lessons: &[Lesson],
+    date: &str,
+    selected: usize,
+) -> Option<usize> {
+    let entries = lessons
+        .iter()
+        .enumerate()
+        .map(|(index, lesson)| {
+            let time = format!("{}–{}", lesson.start, lesson.end);
+            let groups = lesson.groups.join(", ");
+            let description = [
+                lesson.name.as_str(),
+                &time,
+                &lesson.kind,
+                &lesson.room,
+                &lesson.lecturer,
+                &groups,
+            ]
+            .into_iter()
+            .filter(|value| !value.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+            wide(&format!("{}. {description}", index + 1))
+        })
+        .collect();
+    let dialog = Dialog::new(Input::Slot {
+        title: wide(&format!("Занятия в это время · {date}")),
+        entries,
+        selected,
+        chosen: Cell::new(None),
+    });
+    dialog.open(parent);
+    match dialog.input {
+        Input::Slot { chosen, .. } => chosen.into_inner(),
+        _ => None,
+    }
+}
+
 pub(super) fn lesson_details(
     parent: HWND,
     lesson: &Lesson,
     date: &str,
     alias: Option<&str>,
+    return_to_list: bool,
 ) -> Option<LessonAction> {
     let dialog = Dialog::new(Input::Lesson {
         lesson,
         date,
         alias,
+        return_to_list,
         action: RefCell::new(None),
     });
     dialog.open(parent);
@@ -165,10 +217,40 @@ impl<'a> Dialog<'a> {
                     button(w!("Отмена"), 0, IDCANCEL);
                     (calendar, IDOK)
                 }
+                Input::Slot {
+                    title,
+                    entries,
+                    selected,
+                    ..
+                } => {
+                    SetWindowTextW(window, title.as_ptr());
+                    let list = control(
+                        window,
+                        w!("LISTBOX"),
+                        w!("Занятия в это время"),
+                        WS_BORDER
+                            | WS_TABSTOP
+                            | WS_VSCROLL
+                            | WS_HSCROLL
+                            | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+                        LESSON_LIST as usize,
+                    );
+                    for entry in entries {
+                        if SendMessageW(list, LB_ADDSTRING, 0, entry.as_ptr() as LPARAM) < 0 {
+                            EndDialog(window, 0);
+                            return false;
+                        }
+                    }
+                    SendMessageW(list, LB_SETCURSEL, *selected, 0);
+                    button(w!("Открыть"), BS_DEFPUSHBUTTON as u32, IDOK);
+                    button(w!("Закрыть"), 0, IDCANCEL);
+                    (list, IDOK)
+                }
                 Input::Lesson {
                     lesson,
                     date,
                     alias,
+                    return_to_list,
                     ..
                 } => {
                     SetWindowTextW(window, w!("Сведения о занятии"));
@@ -209,7 +291,12 @@ impl<'a> Dialog<'a> {
                         button(w!("Расписание аудитории"), 0, ROOM),
                         i32::from(!lesson.room.trim().is_empty()),
                     );
-                    button(w!("Закрыть"), BS_DEFPUSHBUTTON as u32, IDCANCEL);
+                    let close = if *return_to_list {
+                        w!("К списку")
+                    } else {
+                        w!("Закрыть")
+                    };
+                    button(close, BS_DEFPUSHBUTTON as u32, IDCANCEL);
                     (details, IDCANCEL)
                 }
             };
@@ -220,6 +307,23 @@ impl<'a> Dialog<'a> {
             SendMessageW(window, DM_SETDEFID, default as usize, 0);
             SetFocus(focus);
             false
+        }
+    }
+
+    fn controls(&self) -> &'static [i32] {
+        match self.input {
+            Input::Calendar { .. } => &[CALENDAR, IDOK, IDCANCEL],
+            Input::Slot { .. } => &[LESSON_LIST, IDOK, IDCANCEL],
+            Input::Lesson { .. } => &[
+                DETAILS,
+                ALIAS_LABEL,
+                ALIAS,
+                SAVE_ALIAS,
+                RESET_ALIAS,
+                LECTURER,
+                ROOM,
+                IDCANCEL,
+            ],
         }
     }
 
@@ -235,19 +339,7 @@ impl<'a> Dialog<'a> {
             let place = |id, x, y, width, height| {
                 MoveWindow(GetDlgItem(window, id), x, y, width, height, 1)
             };
-            let ids: &[i32] = match self.input {
-                Input::Calendar { .. } => &[CALENDAR, IDOK, IDCANCEL],
-                Input::Lesson { .. } => &[
-                    DETAILS,
-                    ALIAS_LABEL,
-                    ALIAS,
-                    SAVE_ALIAS,
-                    RESET_ALIAS,
-                    LECTURER,
-                    ROOM,
-                    IDCANCEL,
-                ],
-            };
+            let ids = self.controls();
             if ids.iter().any(|id| GetDlgItem(window, *id).is_null()) {
                 DeleteObject(font);
                 return false;
@@ -290,6 +382,40 @@ impl<'a> Dialog<'a> {
                         button_h,
                     );
                     (width + 2 * gap, buttons_y + button_h + gap)
+                }
+                Input::Slot { ref entries, .. } => {
+                    let width = scale.px(510);
+                    let list_h = scale.px(170);
+                    let button_w = scale.px(90);
+                    let y = list_h + 2 * gap;
+                    place(LESSON_LIST, gap, gap, width, list_h);
+                    place(IDOK, width - 2 * button_w, y, button_w, button_h);
+                    place(IDCANCEL, gap + width - button_w, y, button_w, button_h);
+                    let list = GetDlgItem(window, LESSON_LIST);
+                    let dc = GetDC(list);
+                    if !dc.is_null() {
+                        let old = SelectObject(dc, self.font.get());
+                        let max_width = entries
+                            .iter()
+                            .filter_map(|entry| {
+                                let mut size = SIZE::default();
+                                (GetTextExtentPoint32W(
+                                    dc,
+                                    entry.as_ptr(),
+                                    entry.len() as i32 - 1,
+                                    &mut size,
+                                ) != 0)
+                                    .then_some(size.cx)
+                            })
+                            .max()
+                            .unwrap_or(0);
+                        if !old.is_null() {
+                            SelectObject(dc, old);
+                        }
+                        ReleaseDC(list, dc);
+                        SendMessageW(list, LB_SETHORIZONTALEXTENT, (max_width + gap) as usize, 0);
+                    }
+                    (width + 2 * gap, y + button_h + gap)
                 }
                 Input::Lesson { .. } => {
                     let width = scale.px(510);
@@ -343,7 +469,18 @@ impl<'a> Dialog<'a> {
     unsafe fn choose(&self, window: HWND, id: i32) -> bool {
         unsafe {
             if id == IDCANCEL {
-                EndDialog(window, 0);
+                let back = if let Input::Lesson {
+                    return_to_list: true,
+                    action,
+                    ..
+                } = &self.input
+                {
+                    action.replace(Some(LessonAction::BackToList));
+                    true
+                } else {
+                    false
+                };
+                EndDialog(window, isize::from(back));
                 return true;
             }
             match &self.input {
@@ -362,6 +499,16 @@ impl<'a> Dialog<'a> {
                             date.wMonth as u8,
                             date.wDay as u8,
                         ));
+                        EndDialog(window, 1);
+                    }
+                }
+                Input::Slot {
+                    chosen, entries, ..
+                } if id == IDOK => {
+                    let index =
+                        SendDlgItemMessageW(window, LESSON_LIST, LB_GETCURSEL, 0, 0) as usize;
+                    if index < entries.len() {
+                        chosen.set(Some(index));
                         EndDialog(window, 1);
                     }
                 }
@@ -414,6 +561,12 @@ unsafe extern "system" fn dialog_proc(
             WM_INITDIALOG => dialog.init(window) as isize,
             WM_COMMAND if wparam >> 16 == 0 => {
                 dialog.choose(window, (wparam & 0xFFFF) as i32) as isize
+            }
+            WM_COMMAND
+                if (wparam & 0xFFFF) as i32 == LESSON_LIST
+                    && wparam >> 16 == LBN_DBLCLK as usize =>
+            {
+                dialog.choose(window, IDOK) as isize
             }
             WM_CLOSE => dialog.choose(window, IDCANCEL) as isize,
             WM_DPICHANGED => dialog.layout(window, Some(*(lparam as *const RECT))) as isize,
@@ -571,7 +724,14 @@ mod tests {
             lesson: &lesson,
             date: "2026-12-21",
             alias: Some("Электротехника"),
+            return_to_list: true,
             action: RefCell::new(None),
+        });
+        let list = Dialog::new(Input::Slot {
+            title: wide("Занятия в это время"),
+            entries: vec![wide("1. Физика"), wide(&lesson.name)],
+            selected: 1,
+            chosen: Cell::new(None),
         });
         unsafe {
             let classes = INITCOMMONCONTROLSEX {
@@ -579,7 +739,7 @@ mod tests {
                 dwICC: ICC_DATE_CLASSES,
             };
             assert_ne!(InitCommonControlsEx(&classes), 0);
-            for dialog in [&calendar, &details] {
+            for dialog in [&calendar, &details, &list] {
                 assert_eq!(
                     DialogBoxIndirectParamW(
                         GetModuleHandleW(null()),
@@ -595,6 +755,107 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_picker_activates_a_lesson_and_details_can_return_at_both_dpis() {
+        let lesson = Lesson {
+            name: "Оптика".into(),
+            start: "09:20".into(),
+            end: "10:55".into(),
+            kind: "Лекция".into(),
+            room: "А-200".into(),
+            lecturer: "Имя Преподавателя".into(),
+            groups: vec!["Группа".into()],
+        };
+        for dpi in [96, 192] {
+            let list = Dialog::new(Input::Slot {
+                title: wide("Занятия в это время"),
+                entries: vec![wide("1. Физика"), wide("2. Оптика")],
+                selected: 0,
+                chosen: Cell::new(None),
+            });
+            let details = Dialog::new(Input::Lesson {
+                lesson: &lesson,
+                date: "2026-12-21",
+                alias: None,
+                return_to_list: true,
+                action: RefCell::new(None),
+            });
+            for dialog in [&list, &details] {
+                let state = (dialog, Scale(dpi));
+                assert_eq!(
+                    unsafe {
+                        DialogBoxIndirectParamW(
+                            GetModuleHandleW(null()),
+                            &TEMPLATE.header,
+                            null_mut(),
+                            Some(exercise_native_dialog),
+                            &state as *const _ as LPARAM,
+                        )
+                    },
+                    1,
+                    "{dpi} DPI: could not activate the native dialog",
+                );
+            }
+            assert!(matches!(list.input, Input::Slot { chosen, .. } if chosen.get() == Some(1)));
+            assert!(matches!(
+                details.input, Input::Lesson { action, .. }
+                    if matches!(*action.borrow(), Some(LessonAction::BackToList))
+            ));
+        }
+    }
+
+    unsafe extern "system" fn exercise_native_dialog(
+        window: HWND,
+        message: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> isize {
+        unsafe {
+            if message != WM_INITDIALOG {
+                return dialog_proc(window, message, wp, lp);
+            }
+            let &(dialog, ref scale) = &*(lp as *const (&Dialog<'_>, Scale));
+            dialog_proc(window, message, wp, dialog as *const _ as LPARAM);
+            if !dialog.layout_at(window, scale, None) {
+                EndDialog(window, -2);
+                return 0;
+            }
+            match dialog.input {
+                Input::Slot { .. } => {
+                    let list = GetDlgItem(window, LESSON_LIST);
+                    if SendMessageW(list, LB_GETCOUNT, 0, 0) != 2
+                        || SendMessageW(list, LB_SETCURSEL, 1, 0) != 1
+                        || dialog_proc(
+                            window,
+                            WM_COMMAND,
+                            LESSON_LIST as usize | ((LBN_DBLCLK as usize) << 16),
+                            list as LPARAM,
+                        ) == 0
+                    {
+                        EndDialog(window, -3);
+                    }
+                }
+                Input::Lesson { .. } => {
+                    use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
+                    let edit = GetDlgItem(window, DETAILS);
+                    SendMessageW(edit, EM_SETSEL, 0, -1);
+                    let mut end = 0u32;
+                    SendMessageW(edit, EM_GETSEL, 0, &mut end as *mut _ as LPARAM);
+                    if end as i32 != GetWindowTextLengthW(edit)
+                        || end == 0
+                        || dialog_proc(window, WM_COMMAND, IDCANCEL as usize, 0) == 0
+                    {
+                        EndDialog(window, -4);
+                    }
+                }
+                _ => {
+                    EndDialog(window, -5);
+                }
+            }
+            0
+        }
+    }
+
     unsafe extern "system" fn check_geometry(
         window: HWND,
         message: u32,
@@ -607,19 +868,7 @@ mod tests {
                 return result;
             }
             let dialog = &*(lp as *const Dialog<'_>);
-            let ids: &[i32] = match dialog.input {
-                Input::Calendar { .. } => &[CALENDAR, IDOK, IDCANCEL],
-                Input::Lesson { .. } => &[
-                    DETAILS,
-                    ALIAS_LABEL,
-                    ALIAS,
-                    SAVE_ALIAS,
-                    RESET_ALIAS,
-                    LECTURER,
-                    ROOM,
-                    IDCANCEL,
-                ],
-            };
+            let ids = dialog.controls();
             for dpi in [96, 192, 96] {
                 if !dialog.layout_at(window, &Scale(dpi), None) {
                     EndDialog(window, -(dpi as isize));

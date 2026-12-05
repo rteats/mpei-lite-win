@@ -343,7 +343,7 @@ function Close-ScheduleDialog([IntPtr]$Dialog, [int]$Action) {
     [void](Wait-Until { ![DesktopSmoke]::IsWindowVisible($Dialog) } 'The Schedule dialog did not close')
 }
 
-function Open-FirstLesson([ValidateSet("Monday", "Parallel", "Tuesday")][string]$Cell = "Monday") {
+function Open-FirstLesson([ValidateSet("Monday", "Parallel", "Tuesday", "OffSlot", "Sunday")][string]$Cell = "Monday") {
     # Select the first Monday cell by its header boundary, then activate it using Enter.
     $grid = Schedule-Control 208
     [void][DesktopSmoke]::Send($grid, 0x1014, -4096, -4096) # LVM_SCROLL back to the first cell.
@@ -363,13 +363,27 @@ function Open-FirstLesson([ValidateSet("Monday", "Parallel", "Tuesday")][string]
     Assert ([DesktopSmoke]::PostMessage($grid, 0x0201, [IntPtr]1, $point)) 'Could not select the first lesson'
     Assert ([DesktopSmoke]::PostMessage($grid, 0x0202, [IntPtr]::Zero, $point)) 'Could not release the timetable click'
     [void](Wait-Until { [DesktopSmoke]::Send($grid, 0x100C, -1, 1) -eq 0 } 'The first row did not get focus')
-    if ($Cell -eq 'Parallel') {
-        Assert ([DesktopSmoke]::PostMessage($grid, 0x0100, [IntPtr]0x28, [IntPtr]::Zero)) 'Could not move down to the parallel lesson'
-        [void](Wait-Until { [DesktopSmoke]::Send($grid, 0x100C, -1, 1) -eq 1 } 'Down did not focus the parallel row')
-    } elseif ($Cell -eq 'Tuesday') {
+    if ($Cell -eq 'Tuesday') {
         Assert ([DesktopSmoke]::PostMessage($grid, 0x0100, [IntPtr]0x27, [IntPtr]::Zero)) 'Could not move right to Tuesday'
+    } elseif ($Cell -in @('OffSlot', 'Sunday')) {
+        Assert ([DesktopSmoke]::PostMessage($grid, 0x0100, [IntPtr]0x28, [IntPtr]::Zero)) 'Could not move down to the next start time'
+        [void](Wait-Until { [DesktopSmoke]::Send($grid, 0x100C, -1, 1) -eq 1 } 'Down did not focus the off-slot row')
+        if ($Cell -eq 'Sunday') {
+            Assert ([DesktopSmoke]::PostMessage($grid, 0x0100, [IntPtr]0x25, [IntPtr]::Zero)) 'Could not wrap left to Sunday'
+            [void](Wait-Until { [DesktopSmoke]::Send($grid, 0x100C, -1, 1) -eq 7 } 'Left did not wrap to Sunday period 7')
+        }
     }
     Assert ([DesktopSmoke]::PostMessage($grid, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)) 'Could not activate the selected lesson'
+    if ($Cell -in @('Monday', 'Parallel')) {
+        $picker = Find-DesktopDialog 309
+        $list = [DesktopSmoke]::GetDlgItem($picker, 309)
+        Assert ([DesktopSmoke]::Send($list, 0x018B) -eq 2) 'The slot picker must contain both simultaneous lessons'
+        if ($Cell -eq 'Parallel') {
+            [void][DesktopSmoke]::Send($list, 0x0100, 0x28) # Down selects the second lesson.
+            Assert ([DesktopSmoke]::Send($list, 0x0188) -eq 1) 'Down did not select the second lesson in the native list'
+        }
+        Assert ([DesktopSmoke]::PostMessage($list, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)) 'Could not open the highlighted lesson'
+    }
     Find-DesktopDialog 302
 }
 
@@ -458,7 +472,7 @@ function Test-NativeSchedule {
         $env:NO_PROXY = ''
         $cachedTimer = [Diagnostics.Stopwatch]::StartNew()
         Start-Desktop
-        Assert-Timetable 9 8 # Seven standard periods, a parallel row and an off-slot row; Sunday is populated.
+        Assert-Timetable 8 8 # Seven standard periods and an off-slot row; Sunday is populated.
         $cachedTimer.Stop()
         $firstTimetable = [pscustomobject]@{ shell_ms = $launchTimer.ElapsedMilliseconds; cached_week_ms = $cachedTimer.ElapsedMilliseconds }
         [void](Wait-Until { $listener.Pending() } 'The asynchronous refresh never opened its HTTPS proxy connection')
@@ -480,7 +494,7 @@ function Test-NativeSchedule {
         [void][DesktopSmoke]::Send($calendar, 0x0100, 0x22) # Page Down browses the next month.
         Assert (([DesktopSmoke]::ReadText((Schedule-Control 213)) -eq $weekBefore) -and !$listener.Pending()) 'Calendar browsing started a week change'
         Close-ScheduleDialog $picker 2
-        Assert-Timetable 9 8
+        Assert-Timetable 8 8
         $picker = Open-WeekPicker
         $calendar = [DesktopSmoke]::GetDlgItem($picker, 301)
         foreach ($day in 1..7) { [void][DesktopSmoke]::Send($calendar, 0x0100, 0x25) } # Previous Monday.
@@ -492,13 +506,13 @@ function Test-NativeSchedule {
         [DesktopSmoke]::RejectProxyConnections($listener)
         Assert-Timetable 7 7
         Schedule-Click 212
-        Assert-Timetable 9 8
+        Assert-Timetable 8 8
         Schedule-Click 210
         Assert-Timetable 7 7
         Schedule-Click 211
-        Assert-Timetable 9 8
+        Assert-Timetable 8 8
         [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209)) } 'Offline retry did not become available' 12000)
-        Assert-Timetable 9 8
+        Assert-Timetable 8 8
 
         $details = Open-FirstLesson
         $detailsText = [DesktopSmoke]::ReadText([DesktopSmoke]::GetDlgItem($details, 302))
@@ -507,11 +521,21 @@ function Test-NativeSchedule {
         }
         [DesktopSmoke]::WriteText([DesktopSmoke]::GetDlgItem($details, 303), 'Algebra alias')
         Close-ScheduleDialog $details 304
-        Assert-Timetable 9 8
-        foreach ($choice in @(@{ Cell = 'Parallel'; Name = 'Parallel optics' }, @{ Cell = 'Tuesday'; Name = 'Tuesday exercise' })) {
+        Assert-Timetable 8 8
+        foreach ($choice in @(
+            @{ Cell = 'Parallel'; Name = 'Parallel optics' },
+            @{ Cell = 'Tuesday'; Name = 'Tuesday exercise' },
+            @{ Cell = 'OffSlot'; Name = 'Off-slot consultation' },
+            @{ Cell = 'Sunday'; Name = 'Sunday seminar' }
+        )) {
             $details = Open-FirstLesson $choice.Cell
             Assert (([DesktopSmoke]::ReadText([DesktopSmoke]::GetDlgItem($details, 302))).Contains($choice.Name)) "Keyboard did not open $($choice.Name)"
             Close-ScheduleDialog $details 2
+            if ($choice.Cell -eq 'Parallel') {
+                $picker = Find-DesktopDialog 309
+                Assert ([DesktopSmoke]::Send([DesktopSmoke]::GetDlgItem($picker, 309), 0x0188) -eq 1) 'Returning to the list lost its selection'
+                Close-ScheduleDialog $picker 2
+            }
         }
 
         [DesktopSmoke]::WriteText((Schedule-Control 200), 'Duplicate room')
@@ -539,7 +563,7 @@ function Test-NativeSchedule {
         Stop-Desktop
         Assert ((Get-Content -LiteralPath (Join-Path $root 'profile.json') -Raw).Contains('Algebra alias')) 'Subject alias did not survive close'
         Start-Desktop
-        Assert-Timetable 9 8
+        Assert-Timetable 8 8
         Assert (([DesktopSmoke]::ReadText((Schedule-Control 213))).Contains('Alias B')) 'Custom name did not survive close and restart'
         [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209)) } 'The refresh action did not recover after restart')
         $details = Open-FirstLesson
@@ -557,13 +581,13 @@ function Test-NativeSchedule {
         Assert (([DesktopSmoke]::Send((Schedule-Control 203), 0x018B)) -eq 1) 'Group favorite was not found after leaving a room schedule'
         [void][DesktopSmoke]::Send((Schedule-Control 203), 0x0186, 0) # LB_SETCURSEL.
         Schedule-Click 204
-        Assert-Timetable 9 8
+        Assert-Timetable 8 8
         Stop-Desktop
         if ($ScheduleProfile) {
             $samples = @(foreach ($iteration in 1..5) {
                 $cachedTimer = [Diagnostics.Stopwatch]::StartNew()
                 Start-Desktop
-                Assert-Timetable 9 8
+                Assert-Timetable 8 8
                 $cachedTimer.Stop()
                 [pscustomobject]@{ shell_ms = $launchTimer.ElapsedMilliseconds; cached_week_ms = $cachedTimer.ElapsedMilliseconds }
                 [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled((Schedule-Control 209)) } 'Profiling refresh did not settle')
@@ -592,7 +616,7 @@ function Test-NativeSchedule {
             Stop-Desktop
         }
         Start-Desktop
-        Assert-Timetable 9 8
+        Assert-Timetable 8 8
         Show-ScheduleSearch
         $originalProfile = Join-Path $root 'profile.json'
         $previousProfile = Join-Path $root 'profile-before-failure.json'

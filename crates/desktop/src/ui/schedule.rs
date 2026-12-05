@@ -1,11 +1,11 @@
 //! Native schedule controls and their UI-thread presentation state.
-use super::timetable::{Grid, LessonDetails};
-use super::timetable_dialogs::{LessonAction, lesson_details, pick_week};
+use super::timetable::{Grid, LessonSlot};
+use super::timetable_dialogs::{LessonAction, lesson_details, pick_lesson, pick_week};
 use super::{Scale, control, wide};
 use crate::schedule_work::{ScheduleEvent, ScheduleWork};
 use mpei_core::schedule::{
-    ScheduleProfile, ScheduleSource, ScheduleState, SearchRequest, Target, TargetKey, TargetType,
-    WeekKey, WeekRequest, WeekStart, related_targets,
+    Lesson, ScheduleProfile, ScheduleSource, ScheduleState, SearchRequest, Target, TargetKey,
+    TargetType, WeekKey, WeekRequest, WeekStart, related_targets,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -15,9 +15,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetDC, GetTextMetricsW, HFONT, InvalidateRect, ReleaseDC, SelectObject, TEXTMETRICW,
 };
 use windows_sys::Win32::UI::Controls::{EM_GETLINECOUNT, EM_SETLIMITTEXT, EM_SETSEL};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, SetFocus, VK_LEFT, VK_RIGHT,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
@@ -586,8 +584,8 @@ impl SchedulePanel {
 
     pub fn enter(&self) -> bool {
         if self.grid.has_focus() {
-            if let Some(lesson) = self.grid.selected_lesson() {
-                self.open_lesson(lesson);
+            if let Some(slot) = self.grid.selected_slot() {
+                self.open_slot(slot);
             }
             return true;
         }
@@ -604,74 +602,71 @@ impl SchedulePanel {
         self.command(id, 0)
     }
 
-    pub fn move_grid_day(&self, key: usize) -> bool {
-        if !self.grid.has_focus() {
-            return false;
-        }
-        match key as u16 {
-            VK_LEFT => self.grid.move_day(-1),
-            VK_RIGHT => self.grid.move_day(1),
-            _ => return false,
-        }
-        true
+    pub fn navigate_grid(&self, key: usize) -> bool {
+        self.grid.navigate(key)
     }
 
     pub unsafe fn grid_notice(&self, lparam: LPARAM, interactive: bool) -> Option<LRESULT> {
         let notice = unsafe { self.grid.notice(lparam) }?;
         if interactive
             && self.visible.get()
-            && let Some(lesson) = notice.lesson
+            && let Some(slot) = notice.slot
         {
-            self.open_lesson(lesson);
+            self.open_slot(slot);
         }
         Some(notice.result)
     }
 
-    fn open_lesson(&self, details: LessonDetails) {
+    fn open_slot(&self, slot: LessonSlot) {
+        if let [lesson] = slot.lessons.as_slice() {
+            self.open_lesson(lesson, &slot.date, false);
+            return;
+        }
+        let mut selected = 0;
+        while let Some(index) = pick_lesson(self.window, &slot.lessons, &slot.date, selected) {
+            if !self.open_lesson(&slot.lessons[index], &slot.date, true) {
+                break;
+            }
+            selected = index;
+        }
+    }
+
+    /// Returns true to go back to the slot's lesson list.
+    fn open_lesson(&self, lesson: &Lesson, date: &str, grouped: bool) -> bool {
         let (alias, week) = {
             let Ok(model) = self.model.try_borrow() else {
-                return;
+                return false;
             };
             let Some(week) = model.week else {
-                return;
+                return false;
             };
             (
-                model
-                    .profile
-                    .subject_alias(&details.lesson.name)
-                    .map(str::to_owned),
+                model.profile.subject_alias(&lesson.name).map(str::to_owned),
                 week,
             )
         };
-        let Some(action) = lesson_details(
-            self.window,
-            &details.lesson,
-            &details.date,
-            alias.as_deref(),
-        ) else {
-            return;
+        let Some(action) = lesson_details(self.window, lesson, date, alias.as_deref(), grouped)
+        else {
+            return false;
         };
         let Ok(mut model) = self.model.try_borrow_mut() else {
-            return;
+            return false;
         };
         match action {
             LessonAction::SaveAlias(alias) => {
-                model
-                    .profile
-                    .set_subject_alias(&details.lesson.name, &alias);
+                model.profile.set_subject_alias(&lesson.name, &alias);
                 self.save_profile(&model);
                 self.render_week(&model, true);
             }
-            LessonAction::OpenLecturer => self.find_related(
-                &mut model,
-                &details.lesson.lecturer,
-                TargetType::Lecturer,
-                week,
-            ),
-            LessonAction::OpenRoom => {
-                self.find_related(&mut model, &details.lesson.room, TargetType::Room, week)
+            LessonAction::OpenLecturer => {
+                self.find_related(&mut model, &lesson.lecturer, TargetType::Lecturer, week);
             }
+            LessonAction::OpenRoom => {
+                self.find_related(&mut model, &lesson.room, TargetType::Room, week);
+            }
+            LessonAction::BackToList => return true,
         }
+        false
     }
 
     fn find_related(&self, model: &mut Model, name: &str, kind: TargetType, week: WeekStart) {
