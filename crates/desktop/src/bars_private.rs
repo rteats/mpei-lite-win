@@ -1,4 +1,5 @@
 //! Current-user DPAPI vault. Only ciphertext reaches a temporary or final file.
+use crate::bars_browser_state::BrowserState;
 use mpei_core::bars::{AcademicSnapshot, Session};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs::{self, File};
@@ -18,6 +19,8 @@ const VERSION: u8 = 1;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Record {
+    #[serde(default)]
+    pub browser: Option<BrowserState>,
     pub account: String,
     pub snapshot: AcademicSnapshot,
     pub session: Option<Session>,
@@ -166,10 +169,25 @@ impl Vault {
             record.session = None;
             damaged = true;
         }
+        if let Some(browser) = &mut record.browser {
+            if browser
+                .cookies
+                .as_ref()
+                .is_some_and(|cookies| !cookies.valid())
+            {
+                browser.cookies = None;
+                damaged = true;
+            }
+            if record.session.take().is_some() {
+                damaged = true;
+            }
+        }
         let password =
             match open::<SavedPassword>(&path.join("password.bin"), "password", SMALL_LIMIT) {
                 Ok(Some(value))
-                    if value.account == record.account && !value.password.is_empty() =>
+                    if record.browser.is_none()
+                        && value.account == record.account
+                        && !value.password.is_empty() =>
                 {
                     Some(value)
                 }
@@ -196,6 +214,14 @@ impl Vault {
         if record.account.is_empty()
             || record.account.len() > 512
             || !record.snapshot.valid()
+            || record.browser.as_ref().is_some_and(|browser| {
+                record.session.is_some()
+                    || matches!(password, PasswordChange::Save(_))
+                    || browser
+                        .cookies
+                        .as_ref()
+                        .is_some_and(|cookies| !cookies.valid())
+            })
             || record
                 .session
                 .as_ref()
@@ -209,7 +235,9 @@ impl Vault {
             .as_ref()
             .and_then(|path| read_record(path).ok().flatten())
             .is_some_and(|old| {
-                old.account == record.account && old.snapshot.same_student(&record.snapshot)
+                old.browser.is_some() == record.browser.is_some()
+                    && old.account == record.account
+                    && old.snapshot.same_student(&record.snapshot)
             });
         if let Some(path) = old_scope.filter(|_| same) {
             let password_path = path.join("password.bin");
@@ -259,6 +287,7 @@ impl Vault {
     pub fn clear(&self) -> io::Result<()> {
         self.begin_cleanup()?;
         self.delete_private_files()?;
+        crate::bars_browser_profile::purge(&self.0.with_file_name("browser-private-v1"))?;
         self.finish_cleanup()
     }
 
@@ -449,6 +478,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         Record {
+            browser: None,
             account: account.into(),
             snapshot,
             session: None,
@@ -510,6 +540,39 @@ pub(crate) mod tests {
                 )
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn failed_browser_profile_deletion_quarantines_protected_records_until_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let vault = Vault(scratch.path().join("bars"));
+        let mut previous = record("webview2", "synthetic-student-a");
+        previous.browser = Some(BrowserState::default());
+        vault.write(&previous, &PasswordChange::Keep).unwrap();
+        let profile = scratch
+            .path()
+            .join("browser-private-v1")
+            .join("session-synthetic");
+        fs::create_dir_all(&profile).unwrap();
+        let file = profile.join("dummy");
+        fs::write(&file, b"synthetic").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(file)
+            .unwrap();
+        assert!(vault.clear().is_err());
+        let restarted = Vault(vault.0.clone());
+        assert!(restarted.load().cleanup_required && restarted.load().record.is_none());
+        assert!(
+            restarted
+                .write(&record("new", "synthetic-student-b"), &PasswordChange::Keep)
+                .is_err()
+        );
+        drop(lock);
+        restarted.clear().unwrap();
+        assert!(!profile.exists() && !restarted.cleanup_pending());
     }
 
     #[test]

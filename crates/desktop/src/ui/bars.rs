@@ -1,5 +1,10 @@
 //! Lazily constructed native sign-in and cached BARS records.
-use super::{Scale, bars_browser::BarsBrowser, control, wide};
+use super::{
+    Scale,
+    bars_browser::{BarsBrowser, BrowserResult},
+    control, wide,
+};
+use crate::bars_browser_state::BrowserCookies;
 use crate::bars_work::{Action, BarsWork, Phase, View};
 use mpei_core::bars::AcademicSnapshot;
 use std::cell::{Cell, RefCell};
@@ -48,7 +53,7 @@ pub(super) struct BarsPanel {
     controls: [HWND; 20],
     window: HWND,
     browser: RefCell<Option<BarsBrowser>>,
-    browser_records: Cell<bool>,
+    browser_cookies: RefCell<Option<BrowserCookies>>,
     work: BarsWork,
     phase: Cell<Phase>,
     pending: Cell<bool>,
@@ -109,7 +114,7 @@ impl BarsPanel {
                 controls,
                 window,
                 browser: RefCell::new(None),
-                browser_records: Cell::new(false),
+                browser_cookies: RefCell::new(None),
                 work,
                 phase: Cell::new(Phase::SignIn),
                 pending: Cell::new(false),
@@ -182,10 +187,27 @@ impl BarsPanel {
             MoveWindow(self.hwnd(id), x + left, y + top, w.max(0), h.max(0), 1);
         };
         place(STATUS, 0, 0, width, status_h);
+        self.set(
+            OPEN_BROWSER,
+            if self.phase.get() == Phase::BrowserReady {
+                "Обновить через WebView2"
+            } else {
+                "Вход через WebView2"
+            },
+        );
         let top = status_h;
         if self.browser.borrow().is_some() {
             place(CLOSE_BROWSER, 0, top, scale.px(160), row);
             place(IMPORT_BROWSER, scale.px(168), top, scale.px(168), row);
+            place(LOGOUT, scale.px(344), top, button, row);
+            place(FRESHNESS, 0, top + row + gap, width, label);
+            place(
+                RECORDS,
+                0,
+                top + row + label + 2 * gap,
+                width,
+                height - top - row - label - 2 * gap,
+            );
             return;
         }
         let mut next;
@@ -209,7 +231,11 @@ impl BarsPanel {
                 place(SEND, scale.px(293), top + label, button, row);
                 next = top + label + row + gap;
             }
-            Phase::Ready | Phase::Offline | Phase::CleanupRequired => next = top,
+            Phase::Ready
+            | Phase::Offline
+            | Phase::CleanupRequired
+            | Phase::BrowserReady
+            | Phase::BrowserExpired => next = top,
         }
         place(OPEN_BROWSER, 0, next, scale.px(185), row);
         place(REFRESH, 0, next, button, row);
@@ -223,6 +249,17 @@ impl BarsPanel {
         place(FRESHNESS, 0, next, width, label);
         next += label + gap;
         place(RECORDS, 0, next, width, height - next);
+    }
+
+    fn can_open_browser(&self) -> bool {
+        !self.pending.get()
+            && (matches!(
+                self.phase.get(),
+                Phase::BrowserReady | Phase::BrowserExpired
+            ) || (self.phase.get() == Phase::SignIn
+                && !self.saved_login.get()
+                && !self.has_records.get()
+                && !self.storage_warning.get()))
     }
 
     fn sync_controls(&self) {
@@ -247,20 +284,13 @@ impl BarsPanel {
             let show = self.visible.get()
                 && if browser.is_some() {
                     matches!(id, STATUS | CLOSE_BROWSER | IMPORT_BROWSER)
+                        || (self.has_records.get() && matches!(id, FRESHNESS | RECORDS | LOGOUT))
                 } else {
                     match id {
-                        OPEN_BROWSER => {
-                            phase == Phase::SignIn
-                                && !self.pending.get()
-                                && !self.saved_login.get()
-                                && !self.has_records.get()
-                                && !self.storage_warning.get()
-                        }
+                        OPEN_BROWSER => self.can_open_browser(),
                         CLOSE_BROWSER | IMPORT_BROWSER => false,
-                        USER_LABEL | USER | PASSWORD_LABEL | PASSWORD | SAVE | LOGIN => {
-                            signin && !self.browser_records.get()
-                        }
-                        SAVED => signin && self.saved_login.get() && !self.browser_records.get(),
+                        USER_LABEL | USER | PASSWORD_LABEL | PASSWORD | SAVE | LOGIN => signin,
+                        SAVED => signin && self.saved_login.get(),
                         CODE_LABEL | CODE | CONFIRM | SEND => code,
                         REFRESH => matches!(
                             phase,
@@ -311,6 +341,7 @@ impl BarsPanel {
     }
 
     fn clear_private(&self) {
+        self.browser_cookies.borrow_mut().take();
         self.set(RECORDS, "");
         self.set(FRESHNESS, "");
         self.displayed_at.set(None);
@@ -353,35 +384,32 @@ impl BarsPanel {
 
     fn close_browser(&self) {
         if self.browser.borrow_mut().take().is_some() {
-            self.set(STATUS, "WebView2 закрыт. Для нового сеанса войдите снова.");
+            self.set(STATUS, "WebView2 закрыт. Сохранённые данные не изменены.");
             self.position();
         }
     }
 
     pub(super) fn browser_changed(&self) {
-        let (snapshot, status, stopped) = match self.browser.borrow().as_ref() {
+        let (result, status, stopped) = match self.browser.borrow().as_ref() {
             Some(browser) => browser.update(),
             None => return,
         };
-        if let Some(snapshot) = snapshot {
-            self.close_browser();
-            self.browser_records.set(true);
-            self.has_records.set(true);
-            self.set(RECORDS, &presentation(&snapshot));
-            self.set(
-                FRESHNESS,
-                &format!("Получено: {}", snapshot.fetched_moscow()),
-            );
-            self.set(
-                STATUS,
-                "Данные проверены. Копия доступна до закрытия приложения или выхода.",
-            );
-            self.position();
-        } else {
-            if stopped {
+        match result {
+            Some(BrowserResult::Verified(snapshot, cookies)) => {
                 self.close_browser();
+                self.start(Action::BrowserImport(snapshot, cookies));
             }
-            self.set(STATUS, status);
+            Some(BrowserResult::Expired) => {
+                self.close_browser();
+                self.browser_cookies.borrow_mut().take();
+                self.start(Action::BrowserExpired);
+            }
+            None => {
+                if stopped {
+                    self.close_browser();
+                }
+                self.set(STATUS, status);
+            }
         }
         self.sync_controls();
     }
@@ -429,22 +457,22 @@ impl BarsPanel {
             if id == CLOSE_BROWSER {
                 self.close_browser();
                 self.sync_controls();
+            } else if id == LOGOUT {
+                self.close_browser();
             } else if id == IMPORT_BROWSER
                 && let Some(browser) = self.browser.borrow().as_ref()
             {
                 browser.capture();
             }
-            return true;
+            if id != LOGOUT {
+                return true;
+            }
         }
         if id == OPEN_BROWSER {
-            if !self.pending.get()
-                && !self.saved_login.get()
-                && !self.has_records.get()
-                && !self.storage_warning.get()
-                && phase == Phase::SignIn
-            {
+            if self.can_open_browser() {
                 self.set(PASSWORD, "");
-                match BarsBrowser::open(self.window, self.work.browser_trace.clone()) {
+                let resume = self.browser_cookies.borrow().clone();
+                match BarsBrowser::open(self.window, self.work.browser_trace.clone(), resume) {
                     Ok(browser) => {
                         self.browser.replace(Some(browser));
                         self.position();
@@ -453,15 +481,6 @@ impl BarsPanel {
                     Err(status) => self.set(STATUS, status),
                 }
             }
-            return true;
-        }
-        if self.browser_records.get() && id != LOGOUT {
-            return true;
-        }
-        if id == LOGOUT && self.browser_records.replace(false) {
-            self.clear_private();
-            self.set(STATUS, "Локальная копия WebView2 удалена.");
-            self.sync_controls();
             return true;
         }
         let action = match id {
@@ -547,6 +566,7 @@ impl BarsPanel {
         if !pending {
             self.finishing.set(false);
         }
+        self.browser_cookies.replace(view.browser_cookies);
         self.saved_login.set(view.can_use_password);
         self.storage_warning.set(view.storage_warning);
         if self.close_blocked.get() && view.phase == Phase::CleanupRequired {
@@ -683,6 +703,7 @@ mod tests {
                             phase,
                             status: "Проверка синтетического интерфейса",
                             cached: None,
+                            browser_cookies: None,
                             can_use_password: true,
                             storage_warning: false,
                         },
@@ -727,6 +748,7 @@ mod tests {
                     phase: Phase::SignIn,
                     status: "Устаревший ответ",
                     cached: None,
+                    browser_cookies: None,
                     can_use_password: false,
                     storage_warning: false,
                 },

@@ -1,13 +1,16 @@
 //! Single-use WebView2 session on its own pumped STA.
+mod cookies;
 mod host;
-pub(super) use host::BarsBrowser;
+pub(super) use host::{BarsBrowser, BrowserResult};
 
 use super::{BARS_BROWSER_CHANGED, wide};
-use host::{CLEANUP, CLOSED, Fixture, INITIALIZING, Profile, Shared};
+use crate::bars_browser_profile::Profile;
+use crate::bars_browser_state::BrowserCookies;
+use host::{CLEANUP, CLOSED, Fixture, INITIALIZING, Shared};
 use mpei_core::bars::{
-    BROWSER_START, BrowserCapture, BrowserExtraction, BrowserNext, DiagnosticKind, DiagnosticStage,
-    Failure, Outcome, browser_can_capture, browser_navigation_allowed, browser_origin_allowed,
-    browser_route,
+    AcademicSnapshot, BROWSER_START, BrowserCapture, BrowserExtraction, BrowserNext,
+    DiagnosticKind, DiagnosticStage, Failure, Outcome, browser_can_capture,
+    browser_navigation_allowed, browser_origin_allowed, browser_route,
 };
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
@@ -98,6 +101,9 @@ struct BrowserSession {
     focus: Cell<bool>,
     status: Cell<&'static str>,
     ready: Cell<bool>,
+    restoring: Cell<bool>,
+    sealed: Cell<bool>,
+    cookie_export: RefCell<Option<Box<AcademicSnapshot>>>,
     nav_id: Cell<u64>,
     generation: Cell<u64>,
     capture: RefCell<Option<BrowserCapture>>,
@@ -260,6 +266,9 @@ impl BrowserSession {
                 focus: Cell::new(true),
                 status: Cell::new(INITIALIZING),
                 ready: Cell::new(false),
+                restoring: Cell::new(false),
+                sealed: Cell::new(false),
+                cookie_export: RefCell::new(None),
                 nav_id: Cell::new(0),
                 generation: Cell::new(0),
                 capture: RefCell::new(None),
@@ -450,11 +459,14 @@ impl BrowserSession {
                         if !self.shared.stopping() {
                             self.step(DiagnosticStage::BrowserInitialNavigate, || {
                                 let wv = unsafe { ctrl.CoreWebView2()? };
+                                self.restore_cookies(&wv)?;
                                 self.deadline
                                     .set(Some(Instant::now() + Duration::from_secs(25)));
                                 let url = match self.fixture {
                                     Fixture::Off => BROWSER_START,
-                                    Fixture::Extraction => FIXTURE_MAIN,
+                                    Fixture::Extraction
+                                    | Fixture::ExtractionOffline
+                                    | Fixture::ExtractionExpired => FIXTURE_MAIN,
                                     _ => FIXTURE_URL,
                                 };
                                 unsafe { wv.Navigate(PCWSTR(wide(url).as_ptr())) }
@@ -552,13 +564,13 @@ impl BrowserSession {
     }
 
     fn synthetic_shell(&self) -> bool {
-        self.synthetic() && self.fixture != Fixture::Extraction
+        self.synthetic() && !self.fixture.extraction()
     }
 
     fn fixture_target(&self, uri: &str) -> bool {
         match self.fixture {
             Fixture::Off => false,
-            Fixture::Extraction => matches!(uri, FIXTURE_MAIN | FIXTURE_SUMMARY),
+            fixture if fixture.extraction() => matches!(uri, FIXTURE_MAIN | FIXTURE_SUMMARY),
             _ => uri == FIXTURE_URL,
         }
     }
@@ -707,14 +719,19 @@ impl BrowserSession {
                             windows::Win32::Foundation::HGLOBAL::default(), true)?;
                         stream.Write(html.as_ptr().cast(), html.len() as u32, None).ok()?;
                         stream.Seek(0, windows::Win32::System::Com::STREAM_SEEK_SET, None)?;
+                        let status = match view.as_ref().map(|view| view.fixture) {
+                            Some(Fixture::ExtractionOffline) => 503,
+                            Some(Fixture::ExtractionExpired) => 401,
+                            _ => 200,
+                        };
                         let response = env.CreateWebResourceResponse(
-                            &stream, 200, PCWSTR(wide("OK").as_ptr()),
+                            &stream, status, PCWSTR(wide("Synthetic response").as_ptr()),
                             PCWSTR(wide("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store").as_ptr()))?;
                         args.SetResponse(&response)?;
                         return Ok(());
                     }
                     let allowed = view.is_some_and(|view| !view.shared.stopping()
-                        && !view.synthetic() && browser_origin_allowed(&uri));
+                        && !view.sealed.get() && !view.synthetic() && browser_origin_allowed(&uri));
                     if !allowed {
                         let response = env.CreateWebResourceResponse(
                             None,
@@ -737,6 +754,7 @@ impl BrowserSession {
                     };
                     let uri = event_uri(&args)?;
                     if view.shared.stopping()
+                        || view.sealed.get()
                         || (view.synthetic() && !view.fixture_target(&uri))
                         || (!view.synthetic_shell() && !browser_navigation_allowed(&uri))
                     {
@@ -791,6 +809,7 @@ impl BrowserSession {
                         if let Some(view) = weak.upgrade()
                             && let Some(args) = args
                             && let Ok(uri) = request_uri(&args.Request()?)
+                            && !view.sealed.get()
                             && browser_origin_allowed(&uri)
                             && uri.split('?').next().is_some_and(|u| {
                                 u.ends_with("/Auth/JSON_SendAF2_Code")
@@ -888,7 +907,7 @@ impl BrowserSession {
         unsafe {
             let mut id = 0;
             args.NavigationId(&mut id)?;
-            if self.shared.stopping() || id != self.nav_id.get() {
+            if self.shared.stopping() || self.sealed.get() || id != self.nav_id.get() {
                 return Ok(());
             }
             if self.synthetic_shell() {
@@ -919,6 +938,17 @@ impl BrowserSession {
                     u16::try_from(status).ok(),
                     None,
                 );
+            if self.restoring.get()
+                && (status == 401
+                    || ((200..300).contains(&status)
+                        && uri.split('?').next().is_some_and(|url| {
+                            url == "https://bars.mpei.ru/bars_web/Auth/Login"
+                                || url == "https://bars.mpei.ru/bars_web/Auth/LoginCode"
+                        })))
+            {
+                self.expire_session();
+                return Ok(());
+            }
             if !success.as_bool() || status >= 400 {
                 self.halt(match status {
                     403 => DENIED,
@@ -939,6 +969,13 @@ impl BrowserSession {
             });
             if continuing && self.ready.get() {
                 self.queue_read(uri);
+            } else if self.restoring.get() && self.ready.get() && !continuing {
+                // Capture only after the official entry route finishes.
+                self.capture.replace(Some(BrowserCapture::default()));
+                self.queue_read(uri);
+            } else if self.restoring.get() {
+                // An unfamiliar or incomplete page proves neither login nor expiry.
+                self.halt(PARSE_FAILED);
             } else {
                 if continuing {
                     self.capture.borrow_mut().take();
@@ -1027,6 +1064,10 @@ impl BrowserSession {
     }
 
     fn restore_after_read(&self, status: &'static str) {
+        if self.restoring.get() {
+            self.halt(status);
+            return;
+        }
         self.capture.borrow_mut().take();
         self.requested.borrow_mut().take();
         self.read_retry.borrow_mut().take();
@@ -1039,13 +1080,17 @@ impl BrowserSession {
         self.set_status(status);
     }
 
-    pub(super) fn poll(&self) {
+    pub(super) fn poll(self: &Rc<Self>) {
         if self
             .deadline
             .get()
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            self.halt(BAD_PAGE);
+            if self.cookie_export.borrow().is_some() {
+                self.finish_cookie_export(None);
+            } else {
+                self.halt(BAD_PAGE);
+            }
         }
         let parsed = self
             .parser
@@ -1066,7 +1111,7 @@ impl BrowserSession {
                     self.set_status("Ждём таблицу БАРС…");
                 }
                 BrowserExtraction::Finished(Ok(BrowserNext::Complete(records))) => {
-                    self.shared.publish(self.status.get(), false, Some(records));
+                    self.export_cookies(records);
                 }
                 BrowserExtraction::Finished(Ok(BrowserNext::Navigate(url))) => {
                     self.capture.replace(Some(capture));
@@ -1079,11 +1124,114 @@ impl BrowserSession {
                     }
                 }
                 BrowserExtraction::Finished(Err(Failure::SessionExpired)) => {
-                    self.restore_after_read(EXPIRED)
+                    if self.restoring.get() {
+                        self.expire_session();
+                    } else {
+                        self.restore_after_read(EXPIRED);
+                    }
                 }
                 BrowserExtraction::Finished(Err(_)) => self.restore_after_read(PARSE_FAILED),
             }
         }
+    }
+
+    fn expire_session(&self) {
+        self.sealed.set(true);
+        self.ready.set(false);
+        self.capture.borrow_mut().take();
+        self.deadline.set(None);
+        self.shared.trace.report_stage(
+            DiagnosticStage::BrowserSessionRestore,
+            Outcome::SessionExpired,
+            Instant::now(),
+        );
+        self.shared
+            .publish(EXPIRED, false, Some(BrowserResult::Expired));
+    }
+
+    fn restore_cookies(&self, wv: &ICoreWebView2) -> Result<()> {
+        let resume = self.shared.resume.lock().unwrap().take();
+        let Some(resume) = resume else {
+            // Exercise the real CookieManager on the offline smoke path, with
+            // a synthetic session-only cookie and no live network requests.
+            if self.fixture == Fixture::Extraction {
+                use crate::bars_browser_state::{BrowserCookie, SameSite};
+                cookies::restore(
+                    wv,
+                    &BrowserCookies(vec![BrowserCookie {
+                        name: "SyntheticBarsSession".into(),
+                        value: "private-fixture-cookie".into(),
+                        domain: "bars.mpei.ru".into(),
+                        path: "/bars_web/".into(),
+                        expires: None,
+                        http_only: true,
+                        same_site: SameSite::Strict,
+                    }]),
+                )?;
+            }
+            return Ok(());
+        };
+        let started = Instant::now();
+        let result = cookies::restore(wv, &resume);
+        self.shared.trace.report_stage(
+            DiagnosticStage::BrowserSessionRestore,
+            match result {
+                Ok(true) => Outcome::Ok,
+                Ok(false) => Outcome::NotPresent,
+                Err(_) => Outcome::InvalidState,
+            },
+            started,
+        );
+        self.restoring.set(result?);
+        Ok(())
+    }
+
+    fn export_cookies(self: &Rc<Self>, snapshot: Box<AcademicSnapshot>) {
+        self.sealed.set(true);
+        self.ready.set(false);
+        self.cookie_export.replace(Some(snapshot));
+        self.deadline
+            .set(Some(Instant::now() + Duration::from_secs(3)));
+        let weak = Rc::downgrade(self);
+        let done = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+            if let Some(view) = weak.upgrade()
+                && !view.shared.stopping()
+            {
+                let cookies = list
+                    .filter(|_| hr.is_ok())
+                    .and_then(|list| cookies::read(list).ok());
+                view.finish_cookie_export(cookies);
+            }
+            Ok(())
+        }));
+        let started = self
+            .webview()
+            .and_then(|wv| cookies::manager(&wv).ok())
+            .is_some_and(|manager| unsafe { manager.GetCookies(PCWSTR::null(), &done).is_ok() });
+        if !started {
+            self.finish_cookie_export(None);
+        }
+    }
+
+    fn finish_cookie_export(&self, cookies: Option<BrowserCookies>) {
+        let Some(snapshot) = self.cookie_export.borrow_mut().take() else {
+            return;
+        };
+        self.deadline.set(None);
+        self.shared.trace.report_stage(
+            DiagnosticStage::BrowserSessionRead,
+            match &cookies {
+                Some(cookies) if cookies.valid() => Outcome::Ok,
+                Some(cookies) if cookies.0.is_empty() => Outcome::NotPresent,
+                _ => Outcome::InvalidState,
+            },
+            Instant::now(),
+        );
+        self.shared.publish(
+            self.status.get(),
+            false,
+            Some(BrowserResult::Verified(snapshot, cookies)),
+        );
     }
 
     fn can_capture(&self) -> bool {
@@ -1091,6 +1239,7 @@ impl BrowserSession {
             && !self.shared.stopping()
             && self.capture.borrow().is_none()
             && self.parser.borrow().is_none()
+            && self.cookie_export.borrow().is_none()
     }
 
     fn webview(&self) -> Option<ICoreWebView2> {

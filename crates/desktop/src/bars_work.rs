@@ -1,5 +1,6 @@
 //! BARS owns one serial worker on the shared runtime. Only HTTP work is
 //! interruptible; protected writes and logout finish in FIFO order.
+use crate::bars_browser_state::{BrowserCookies, BrowserState};
 use crate::bars_journal::BarsJournal;
 use crate::bars_private::{PasswordChange, Record, SaveFailure, SavedPassword, Vault};
 use DiagnosticKind::{Operation, StorageDelete, StorageRead, StorageWrite};
@@ -30,6 +31,8 @@ pub(crate) enum Action {
     SendCode,
     Confirm(Zeroizing<String>),
     Refresh,
+    BrowserImport(Box<AcademicSnapshot>, Option<BrowserCookies>),
+    BrowserExpired,
     Cancel,
     Logout,
     Flush,
@@ -37,6 +40,8 @@ pub(crate) enum Action {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
+    BrowserReady,
+    BrowserExpired,
     CleanupRequired,
     RestoreUnavailable,
     SignIn,
@@ -50,6 +55,7 @@ pub(crate) struct View {
     pub phase: Phase,
     pub status: &'static str,
     pub cached: Option<AcademicSnapshot>,
+    pub browser_cookies: Option<BrowserCookies>,
     pub can_use_password: bool,
     pub storage_warning: bool,
 }
@@ -192,6 +198,11 @@ impl<T: Transport> Model<T> {
                 phase: self.phase,
                 status: self.status,
                 cached: self.record.as_ref().map(|record| record.snapshot.clone()),
+                browser_cookies: self
+                    .record
+                    .as_ref()
+                    .and_then(|record| record.browser.as_ref())
+                    .and_then(BrowserState::refresh_cookies),
                 can_use_password: self.saved.is_some(),
                 storage_warning: self.storage_warning,
             }),
@@ -262,7 +273,12 @@ impl<T: Transport> Model<T> {
         save: bool,
         cancel: &mut oneshot::Receiver<()>,
     ) -> Result<Auth, &'static str> {
-        if self.phase == Phase::CleanupRequired {
+        if self.phase == Phase::CleanupRequired
+            || self
+                .record
+                .as_ref()
+                .is_some_and(|record| record.browser.is_some())
+        {
             return Err(failure_text(Failure::InvalidState));
         }
         self.pending = None;
@@ -327,6 +343,7 @@ impl<T: Transport> Model<T> {
             change = PasswordChange::Forget;
         }
         self.record = Some(Record {
+            browser: None,
             account,
             snapshot: verified.academics,
             session: Some(verified.session),
@@ -334,6 +351,54 @@ impl<T: Transport> Model<T> {
         self.phase = Phase::Ready;
         self.status = "Данные БАРС обновлены.";
         self.persist(vault, change).await;
+    }
+
+    async fn import_browser(
+        &mut self,
+        vault: &Arc<Vault>,
+        snapshot: AcademicSnapshot,
+        cookies: Option<BrowserCookies>,
+    ) {
+        let existing = self.record.as_ref().and_then(|old| old.browser.as_ref());
+        if !snapshot.valid()
+            || self.saved.is_some()
+            || match &self.record {
+                Some(old) => old.browser.is_none() || !old.snapshot.same_student(&snapshot),
+                None => self.storage_warning,
+            }
+        {
+            self.status = "Другой аккаунт БАРС. Выйдите, чтобы сменить аккаунт.";
+            return;
+        }
+        let browser = BrowserState {
+            // A failed cookie export is not proof the previous session ended.
+            cookies: match cookies {
+                Some(cookies) if cookies.0.is_empty() => None,
+                Some(cookies) if cookies.valid() => Some(cookies),
+                _ => existing.and_then(BrowserState::refresh_cookies),
+            },
+        };
+        (self.phase, self.status) = browser_status(&browser, true);
+        self.record = Some(Record {
+            browser: Some(browser),
+            account: "webview2".into(),
+            snapshot,
+            session: None,
+        });
+        self.persist(vault, PasswordChange::Keep).await;
+    }
+
+    async fn expire_browser(&mut self, vault: &Arc<Vault>) {
+        if let Some(browser) = self
+            .record
+            .as_mut()
+            .and_then(|record| record.browser.as_mut())
+        {
+            browser.cookies = None;
+            self.phase = Phase::BrowserExpired;
+            self.status = "Сессия БАРС истекла. Сохранённые данные доступны; войдите снова.";
+            self.persist(vault, PasswordChange::Keep).await;
+        }
     }
 
     async fn load_local(&mut self, vault: &Arc<Vault>) -> bool {
@@ -358,6 +423,14 @@ impl<T: Transport> Model<T> {
         self.storage_warning = restored.damaged;
         self.saved = restored.password;
         self.record = restored.record;
+        if let Some(browser) = self
+            .record
+            .as_ref()
+            .and_then(|record| record.browser.as_ref())
+        {
+            (self.phase, self.status) = browser_status(browser, false);
+            return false; // Never initialize the native transport for a browser account.
+        }
         if self
             .record
             .as_ref()
@@ -435,6 +508,21 @@ impl<T: Transport> Model<T> {
                 }
             }
         }
+    }
+}
+
+fn browser_status(browser: &BrowserState, fresh: bool) -> (Phase, &'static str) {
+    match (browser.refresh_cookies().is_some(), fresh) {
+        (true, true) => (Phase::BrowserReady, "Данные БАРС обновлены."),
+        (true, false) => (Phase::BrowserReady, "Сохранённые данные БАРС."),
+        (false, true) => (
+            Phase::BrowserExpired,
+            "Данные обновлены. Для следующего обновления может понадобиться вход.",
+        ),
+        (false, false) => (
+            Phase::BrowserExpired,
+            "Сохранённые данные доступны. Для обновления войдите в БАРС.",
+        ),
     }
 }
 
@@ -558,6 +646,15 @@ async fn run(
                     }
                 }
             }
+            Action::BrowserImport(snapshot, cookies) => {
+                model.import_browser(&vault, *snapshot, cookies).await;
+            }
+            Action::BrowserExpired => model.expire_browser(&vault).await,
+            Action::Refresh
+                if model
+                    .record
+                    .as_ref()
+                    .is_some_and(|record| record.browser.is_some()) => {}
             Action::Refresh => {
                 if model.record.is_some() || model.load_local(&vault).await {
                     model.refresh(&vault, &mut cancel).await;
@@ -674,6 +771,77 @@ mod tests {
                 cleanup_required: false
             }
         ));
+    }
+
+    #[test]
+    fn browser_slot_survives_restart_expiry_and_rejects_another_student_until_logout() {
+        use crate::bars_browser_state::{BrowserCookie, SameSite};
+        use crate::bars_private::tests::record;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("bars");
+        let (send, receive) = completed::channel();
+        let new_worker = || {
+            let send = send.clone();
+            BarsWork::new(runtime.handle(), path.clone(), None, move |event| {
+                let _ = send.send(event);
+            })
+        };
+        let next = || match receive.recv_timeout(Duration::from_secs(5)).unwrap() {
+            BarsEvent::View {
+                view,
+                pending: false,
+                ..
+            } => view,
+            _ => panic!("browser cache should start without running a native refresh"),
+        };
+        let import = |student| {
+            Action::BrowserImport(
+                Box::new(record("fixture", student).snapshot),
+                Some(BrowserCookies(vec![BrowserCookie {
+                    name: "test".into(),
+                    value: "private-fixture-cookie".into(),
+                    domain: "bars.mpei.ru".into(),
+                    path: "/bars_web/".into(),
+                    expires: None,
+                    http_only: true,
+                    same_site: SameSite::Strict,
+                }])),
+            )
+        };
+        let worker = new_worker();
+        assert!(worker.push(Action::Load));
+        assert!(next().cached.is_none());
+        assert!(worker.push(import("synthetic-student-a")));
+        assert!(next().browser_cookies.is_some());
+        drop(worker);
+
+        let worker = new_worker();
+        assert!(worker.push(Action::Load));
+        let cached = next();
+        assert!(cached.phase == Phase::BrowserReady && cached.browser_cookies.is_some());
+        assert_eq!(cached.cached.unwrap().name, "synthetic-student-a");
+        assert!(worker.push(import("synthetic-student-b")));
+        assert_eq!(next().cached.unwrap().name, "synthetic-student-a");
+        assert!(worker.push(Action::BrowserExpired));
+        let expired = next();
+        assert!(expired.phase == Phase::BrowserExpired && expired.browser_cookies.is_none());
+        assert_eq!(expired.cached.unwrap().name, "synthetic-student-a");
+        drop(worker);
+
+        let worker = new_worker();
+        assert!(worker.push(Action::Load));
+        let expired = next();
+        assert!(expired.phase == Phase::BrowserExpired && expired.browser_cookies.is_none());
+        assert_eq!(expired.cached.unwrap().name, "synthetic-student-a");
+        assert!(worker.push(Action::Logout));
+        assert!(next().cached.is_none());
+        assert!(worker.push(import("synthetic-student-b")));
+        assert_eq!(next().cached.unwrap().name, "synthetic-student-b");
     }
 
     #[tokio::test]
@@ -875,6 +1043,7 @@ mod tests {
         vault
             .write(
                 &Record {
+                    browser: None,
                     account: "fixture".into(),
                     snapshot: first.academics,
                     session: Some(first.session),

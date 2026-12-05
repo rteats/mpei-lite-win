@@ -34,6 +34,8 @@ pub enum DiagnosticStage {
     BrowserCleanup,
     BrowserNavigation,
     BrowserExtraction,
+    BrowserSessionRead,
+    BrowserSessionRestore,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]

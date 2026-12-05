@@ -171,15 +171,17 @@ not install the runtime automatically.
    resolve to exactly one student and any redirect to Main must match.
    Main and Summary must validate for the same student and semester before
    the native record view is updated. Official navigation, form submission,
-   MAX delivery and rate limiting remain site-controlled. No native script
-   fills forms, reads authentication cookies or sends a code.
+   MAX delivery and rate limiting remain site-controlled. No script fills
+   forms, reads authentication cookies or sends a code.
 4. Closing the browser, changing tabs, or completing an import closes the
-   browser session. Imported records are intentionally **memory-only**,
-   separate from the native DPAPI cache. Use **Выйти** in the native pane
-   to clear the copy before another account or login method. Each new
-   browser connection uses a new private profile. No personal Edge profile
-   is used. Missing/old runtime and failed initialization are reported
-   without silently switching transports.
+   browser session. Verified records are saved to the active DPAPI scope.
+   **Обновить через WebView2** restores a compatible saved session into a
+   fresh private profile, opens the official menu and imports automatically
+   if the server still accepts the session. **Войти через WebView2** takes
+   you through the official flow again when a session is unavailable or
+   expired. Use **Выйти** before switching to another account or login
+   method. No personal Edge profile is used. Missing/old runtime and failed
+   initialization are reported without silently switching transports.
 
 The Android reference's deferred interactive access and verified student
 routes are retained. Unlike its WebView, this control does not tweak its
@@ -290,3 +292,27 @@ The differences are reproduced with synthetic markup, not proof that one
 particular mismatch caused the live failure. Revalidate on an authorized
 Windows account with **Вход через WebView2** then **Загрузить оценки**; on
 failure share only the sanitized diagnostic archive, not account data or HTML.
+
+
+### Protected WebView2 cache and manual refresh
+
+[ADR 0008](adr/0008-protected-webview2-session.md) documents the browser
+persistence decision. At CI merge commit `12c59b0`, authorized Windows
+testing confirmed the existing WebView2 sign-in and import: Main and
+Summary both returned HTTP 200 and verified on their first observation
+(12 and 11 ms respectively); nine discipline blocks and headings and
+both reports were recognized, semester evidence agreed, and browser
+cleanup succeeded. Those results predate session persistence.
+
+For the new unsigned build, import once on an authorized account, close
+the app, disconnect or go offline, and open БАРС again: the cached
+records and original Moscow timestamp should display without WebView2.
+Reconnect while the session is still valid. **Обновить через WebView2**
+should finish without entering credentials or MAX again and close the
+browser automatically. On genuine expiry, the cached timestamp should
+stay unchanged and the button should switch to sign-in. Test ordinary
+and deputy accounts separately, and sign out before switching; no
+previous records or credentials should remain. If refresh fails on an
+otherwise valid session, export only the Settings diagnostic archive.
+The new journal stages record cookie restore/export outcomes, not
+cookie names, values, student identification or URLs.

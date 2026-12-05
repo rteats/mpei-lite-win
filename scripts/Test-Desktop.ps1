@@ -1031,10 +1031,59 @@ function Test-BarsWebViewExtraction {
                 $_.route -eq $route -and $_.outcome -eq 'verified' -and $_.extraction.structure.semester -eq 'agree'
             }).Count -eq 1) "Missing verified semester from the live option and label for $route"
         }
-        Assert ($journal -notmatch 'synth-a|studentID=|<table|bars\.mpei\.ru' -and !$journal.Contains($rendered)) 'WebView archive leaked fixture data'
+        Assert ($journal -notmatch 'synth-a|studentID=|<table|bars\.mpei\.ru|SyntheticBarsSession|private-fixture-cookie' -and !$journal.Contains($rendered)) 'WebView archive leaked fixture data'
         Wait-BarsBrowserClean
         Stop-Desktop
-        Write-Host 'WebView2 delayed Main and Summary extraction and diagnostic redaction passed.'
+        $cached = {
+            $tab = [DesktopSmoke]::FindClass($window, [IntPtr]::Zero, 'SysTabControl32')
+            [void][DesktopSmoke]::Send($tab, 0x0100, 0x27)
+            $records = [DesktopSmoke]::GetDlgItem($window, 336)
+            [void](Wait-Until {
+                [DesktopSmoke]::IsWindowVisible($records) -and [DesktopSmoke]::ReadText($records).Contains($rendered)
+            } 'Verified WebView2 records were not restored offline after restart')
+            Assert (@(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id) AND Name = 'msedgewebview2.exe'").Count -eq 0) 'Offline cache started WebView2'
+            $records
+        }
+        $readEvents = {
+            (Read-ExportedBarsJournal) -split '\r?\n' | Where-Object { $_.Trim().Length -gt 0 } |
+                ForEach-Object { (ConvertFrom-Json $_).bars }
+        }
+        foreach ($mode in @('extraction-offline', 'extraction', 'extraction-expired')) {
+            $env:MPEI_WEBVIEW_TEST_DELAY = $mode
+            Start-Desktop
+            $records = & $cached
+            $open = [DesktopSmoke]::GetDlgItem($window, 337)
+            $previousLabel = [DesktopSmoke]::ReadText($open)
+            [void](Open-BarsBrowser)
+            [void](Wait-Until {
+                ![DesktopSmoke]::IsWindowVisible([DesktopSmoke]::GetDlgItem($window, 338)) -and
+                    [DesktopSmoke]::IsWindowVisible($open) -and [DesktopSmoke]::IsWindowEnabled($open)
+            } "Manual browser refresh did not resolve: $mode" -TimeoutMs 32000)
+            Assert ([DesktopSmoke]::ReadText($records).Contains($rendered)) "Refresh lost the cache: $mode"
+            Wait-BarsBrowserClean
+            $events = @(& $readEvents)
+            if ($mode -eq 'extraction-offline') {
+                Assert (@($events | Where-Object { $_.stage -eq 'browser_navigation' -and $_.http_status -eq 503 }).Count -gt 0) 'Offline fixture did not fail before extraction'
+                Assert ([DesktopSmoke]::ReadText($open) -eq $previousLabel) 'Transient failure discarded the session'
+            } elseif ($mode -eq 'extraction') {
+                Assert (@($events | Where-Object { $_.stage -eq 'browser_session_read' -and $_.outcome -eq 'ok' }).Count -eq 2) 'The renewed browser cookie did not round-trip through DPAPI and WebView2'
+                Assert (@($events | Where-Object { $_.stage -eq 'browser_extraction' -and $_.route -eq 'summary' -and $_.outcome -eq 'verified' }).Count -eq 2) 'Restored session did not import automatically'
+            } else {
+                Assert (@($events | Where-Object { $_.stage -eq 'browser_session_restore' -and $_.outcome -eq 'session_expired' }).Count -eq 1) 'The browser did not recognize confirmed expiry'
+                Assert ([DesktopSmoke]::ReadText($open) -ne $previousLabel) 'Expired session still offered silent refresh'
+            }
+            Stop-Desktop
+        }
+        $env:MPEI_WEBVIEW_TEST_DELAY = 'extraction-offline'
+        Start-Desktop
+        $records = & $cached
+        $logout = [DesktopSmoke]::GetDlgItem($window, 334)
+        [void][DesktopSmoke]::Send($logout, 0x00F5)
+        [void](Wait-Until {
+            ![DesktopSmoke]::IsWindowVisible($records) -and !(Test-Path -LiteralPath (Join-Path $data 'bars'))
+        } 'Browser logout did not remove the protected cache')
+        Stop-Desktop
+        Write-Host 'WebView2 delayed extraction, protected restart, offline refresh, restored session, expiry, logout and diagnostic redaction passed.'
     } finally {
         Remove-Item Env:MPEI_WEBVIEW_TEST_DELAY -ErrorAction SilentlyContinue
         Remove-Item Env:MPEI_WEBVIEW_SYNTHETIC -ErrorAction SilentlyContinue
