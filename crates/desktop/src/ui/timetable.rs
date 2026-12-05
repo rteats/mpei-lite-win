@@ -858,6 +858,108 @@ mod tests {
     }
 
     #[test]
+    fn only_the_focused_populated_cell_gets_a_border_at_both_dpis() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        unsafe {
+            let (parent, grid) = native_grid();
+            let other = control(parent, w!("EDIT"), w!(""), WS_TABSTOP, 209);
+            let screen = GetDC(parent);
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 800, 600);
+            assert!(!dc.is_null() && !bitmap.is_null());
+            let old_bitmap = SelectObject(dc, bitmap);
+            grid.render(Some(&test_week()), &ScheduleProfile::default());
+            for dpi in [96, 192] {
+                let scale = Scale(dpi);
+                grid.font(&scale, scale.px(16));
+                grid.layout(&scale, 0, 0, scale.px(400), scale.px(280));
+                let paint = |row, col| {
+                    let rect = grid.cell_rect(row, col).unwrap();
+                    let custom = NMLVCUSTOMDRAW {
+                        nmcd: NMCUSTOMDRAW {
+                            hdr: NMHDR {
+                                hwndFrom: grid.window,
+                                code: NM_CUSTOMDRAW,
+                                ..NMHDR::default()
+                            },
+                            dwDrawStage: CDDS_ITEMPREPAINT | CDDS_SUBITEM,
+                            hdc: dc,
+                            dwItemSpec: row,
+                            uItemState: CDIS_SELECTED, // Deliberately misleading on every row.
+                            ..NMCUSTOMDRAW::default()
+                        },
+                        iSubItem: col,
+                        ..NMLVCUSTOMDRAW::default()
+                    };
+                    let result = grid.notice(&custom as *const _ as LPARAM).unwrap().result;
+                    (result, rect)
+                };
+                SetFocus(grid.window);
+                assert!(grid.has_focus(), "native test grid must own focus");
+                grid.select_row(0);
+                let (_, other_row) = paint(1, 1);
+                let (_, empty) = paint(2, 1);
+                let background = GetSysColor(COLOR_WINDOW);
+                let center = |r: RECT| (r.left + r.right) / 2;
+                for (description, rect) in [("unselected lesson", other_row), ("empty cell", empty)]
+                {
+                    assert_eq!(
+                        GetPixel(dc, center(rect), rect.bottom - scale.px(7)),
+                        background,
+                        "{dpi} DPI: false selection fill on {description}"
+                    );
+                }
+                let (_, selected) = paint(0, 1);
+                assert_eq!(
+                    GetPixel(dc, center(selected), selected.bottom - scale.px(7)),
+                    background,
+                    "{dpi} DPI: even the selected lesson has no solid fill"
+                );
+                let has_border = |r: RECT| {
+                    (r.top..r.top + scale.px(7))
+                        .any(|y| GetPixel(dc, center(r), y) == GetSysColor(COLOR_HIGHLIGHT))
+                };
+                assert!(
+                    has_border(selected),
+                    "{dpi} DPI: selection border is missing"
+                );
+                assert!(!has_border(other_row) && !has_border(empty));
+                let (gutter_result, _) = paint(0, 0);
+                assert_eq!(
+                    gutter_result, CDRF_SKIPDEFAULT as LRESULT,
+                    "the native gutter must not turn blue"
+                );
+
+                SetFocus(other);
+                assert!(!grid.has_focus());
+                paint(0, 1);
+                assert!(
+                    !has_border(selected),
+                    "{dpi} DPI: border stayed after focus left"
+                );
+                SetFocus(grid.window);
+                paint(0, 1);
+                assert!(
+                    has_border(selected),
+                    "{dpi} DPI: the selection was lost on refocus"
+                );
+
+                grid.select_row(2);
+                paint(2, 1);
+                assert!(
+                    !has_border(empty),
+                    "{dpi} DPI: a selected empty cell got a border"
+                );
+            }
+            SelectObject(dc, old_bitmap);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(parent, screen);
+            DestroyWindow(parent);
+        }
+    }
+
+    #[test]
     fn a_native_grid_row_can_paint_four_lines_at_both_dpis() {
         unsafe {
             let (parent, grid) = native_grid();
