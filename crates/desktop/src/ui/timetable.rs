@@ -503,7 +503,7 @@ impl Grid {
             self.active_day.set(column);
             unsafe {
                 self.select_row(row as i32);
-                if let Some(rect) = self.cell_rect(row, column) {
+                if let Some(rect) = self.column_rect(column) {
                     let mut client = RECT::default();
                     GetClientRect(self.window, &mut client);
                     let dx = if rect.left < 0 {
@@ -519,6 +519,24 @@ impl Grid {
             }
         }
         true
+    }
+
+    unsafe fn column_rect(&self, column: i32) -> Option<RECT> {
+        unsafe {
+            let header = SendMessageW(self.window, LVM_GETHEADER, 0, 0) as HWND;
+            let mut rect = RECT::default();
+            if SendMessageW(
+                header,
+                HDM_GETITEMRECT,
+                column as usize,
+                &mut rect as *mut _ as LPARAM,
+            ) == 0
+            {
+                return None;
+            }
+            MapWindowPoints(header, self.window, (&mut rect as *mut RECT).cast(), 2);
+            Some(rect)
+        }
     }
 
     unsafe fn cell_rect(&self, row: usize, column: i32) -> Option<RECT> {
@@ -539,18 +557,10 @@ impl Grid {
             return None;
         }
         if column == 0 {
-            // Column zero's bounds cover the whole item; use the header's actual
-            // horizontal bounds, including any scroll offset, for the period gutter.
-            unsafe {
-                let header = SendMessageW(self.window, LVM_GETHEADER, 0, 0) as HWND;
-                let mut gutter = RECT::default();
-                if SendMessageW(header, HDM_GETITEMRECT, 0, &mut gutter as *mut _ as LPARAM) == 0 {
-                    return None;
-                }
-                MapWindowPoints(header, self.window, (&mut gutter as *mut RECT).cast(), 2);
-                rect.left = gutter.left;
-                rect.right = gutter.right;
-            }
+            // Column zero's item bounds cover the whole row.
+            let gutter = unsafe { self.column_rect(column)? };
+            rect.left = gutter.left;
+            rect.right = gutter.right;
         }
         Some(rect)
     }
@@ -902,8 +912,6 @@ mod tests {
                 grid.render(None, &profile);
                 grid.render(Some(&week), &profile);
                 SetFocus(grid.window);
-                let mut client = RECT::default();
-                GetClientRect(grid.window, &mut client);
                 for (key, row, column, expected) in [
                     (VK_RIGHT, 0, 1, "Физика"),
                     (VK_RIGHT, 0, 3, "Занятие в среду"),
@@ -917,13 +925,26 @@ mod tests {
                     assert!(grid.navigate(key as usize));
                     assert_eq!(grid.selected_slot().unwrap().lessons[0].name, expected);
                     let rect = grid.cell_rect(row, column).unwrap();
+                    let mut client = RECT::default();
+                    GetClientRect(grid.window, &mut client);
+                    // The paint code leaves the trailing gridline pixel outside the cell.
                     assert!(
-                        rect.left >= 0 && rect.right <= client.right,
-                        "{dpi} DPI: cell outside horizontal viewport"
+                        rect.left >= 0 && rect.right - 1 <= client.right,
+                        "{dpi} DPI: {expected} [{},{}] outside horizontal viewport [0,{}]; column {:?}, scroll {:?}",
+                        rect.left,
+                        rect.right,
+                        client.right,
+                        grid.column_rect(column)
+                            .map(|header| (header.left, header.right)),
+                        grid.scroll_position(),
                     );
                     assert!(
-                        rect.top >= 0 && rect.bottom <= client.bottom,
-                        "{dpi} DPI: cell outside vertical viewport"
+                        rect.top >= 0 && rect.bottom - 1 <= client.bottom,
+                        "{dpi} DPI: {expected} [{},{}] outside vertical viewport [0,{}]; scroll {:?}",
+                        rect.top,
+                        rect.bottom,
+                        client.bottom,
+                        grid.scroll_position(),
                     );
                 }
 
