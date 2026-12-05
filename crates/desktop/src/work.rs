@@ -1,3 +1,4 @@
+use crate::bars_journal::BarsJournal;
 use crate::bars_work::{BarsEvent, BarsWork};
 use crate::schedule_work::{ScheduleEvent, ScheduleWork};
 use mpei_core::{Settings, SettingsStatus, Stage, Storage, millis};
@@ -45,6 +46,7 @@ pub struct Worker {
     storage: Arc<Storage>,
     schedule_root: PathBuf,
     diagnostics: Arc<Mutex<()>>,
+    bars_journal: Arc<BarsJournal>,
     send: mpsc::Sender<Event>,
     pub events: mpsc::Receiver<Event>,
 }
@@ -52,6 +54,10 @@ pub struct Worker {
 impl Worker {
     pub fn new(path: PathBuf) -> std::io::Result<Self> {
         let (send, events) = mpsc::channel();
+        let schedule_root = path.join("schedule");
+        let storage = Arc::new(Storage::new(path));
+        let diagnostics = Arc::new(Mutex::new(()));
+        let bars_journal = Arc::new(BarsJournal::new(storage.clone(), diagnostics.clone()));
         Ok(Self {
             runtime: RefCell::new(Some(
                 tokio::runtime::Builder::new_multi_thread()
@@ -60,9 +66,10 @@ impl Worker {
                     .enable_time()
                     .build()?,
             )),
-            schedule_root: path.join("schedule"),
-            storage: Arc::new(Storage::new(path)),
-            diagnostics: Arc::new(Mutex::new(())),
+            schedule_root,
+            storage,
+            diagnostics,
+            bars_journal,
             send,
             events,
         })
@@ -88,6 +95,7 @@ impl Worker {
         Some(BarsWork::new(
             &handle,
             self.schedule_root.with_file_name("bars"),
+            Some(self.bars_journal.clone()),
             move |event| {
                 if send.send(Event::Bars(event)).is_ok() {
                     notify();
@@ -115,6 +123,7 @@ impl Worker {
     pub fn submit(&self, command: Command, notify: impl FnOnce() + Send + 'static) {
         let storage = self.storage.clone();
         let diagnostics = self.diagnostics.clone();
+        let bars_journal = self.bars_journal.clone();
         let simulate = matches!(command, Command::SimulateRefresh);
         let delay = if simulate {
             Duration::from_millis(1500)
@@ -156,9 +165,12 @@ impl Worker {
                             .record(Stage::ProbeFinished, millis(started.elapsed()))
                             .is_ok(),
                     ),
-                    Command::ExportDiagnostics => {
-                        Event::Exported(storage.export_diagnostics(VERSION, COMMIT).ok())
-                    }
+                    Command::ExportDiagnostics => Event::Exported(
+                        bars_journal
+                            .write_pending()
+                            .and_then(|()| storage.export_diagnostics(VERSION, COMMIT))
+                            .ok(),
+                    ),
                 }
             },
             notify,
@@ -201,6 +213,28 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_bars_operations_are_ready_for_immediate_export() {
+        let scratch = tempfile::tempdir().unwrap();
+        let worker = Worker::new(scratch.path().to_path_buf()).unwrap();
+        let bars = worker.bars(|| {}).unwrap();
+        assert!(bars.push(crate::bars_work::Action::Load));
+        assert!(matches!(
+            worker.events.recv_timeout(Duration::from_secs(3)),
+            Ok(Event::Bars(BarsEvent::View { pending: false, .. }))
+        ));
+        worker.submit(Command::ExportDiagnostics, || {});
+        assert!(matches!(
+            worker.events.recv_timeout(Duration::from_secs(3)),
+            Ok(Event::Exported(Some(_)))
+        ));
+        let log =
+            std::fs::read_to_string(scratch.path().join("diagnostics/runtime.jsonl")).unwrap();
+        assert!(log.contains("protected_storage") && log.contains("session_restoration"));
+        assert!(!log.contains(&scratch.path().to_string_lossy().to_string()));
+        worker.shutdown();
+    }
 
     #[test]
     fn cold_close_checks_the_durable_bars_marker_without_opening_a_service() {

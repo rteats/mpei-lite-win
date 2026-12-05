@@ -490,6 +490,35 @@ function Test-NativeBars {
         [void][DesktopSmoke]::Send([DesktopSmoke]::GetDlgItem($window, 333), 0x00F5)
         [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($login) } 'Cancel did not release the native login form')
         Assert (!(Test-Path -LiteralPath (Join-Path $data 'bars'))) 'An unverified login touched the private vault'
+        # Complete a genuine network failure using only the isolated proxy,
+        # then immediately export through the real Settings command.
+        $socket.Dispose()
+        $socket = $null
+        [DesktopSmoke]::RejectProxyConnections($listener)
+        [DesktopSmoke]::WriteText([DesktopSmoke]::GetDlgItem($window, 324), 'synthetic-smoke-password')
+        [void][DesktopSmoke]::Send($login, 0x00F5)
+        [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($login) } 'Synthetic connection failure did not finish')
+        $dialog = Open-Settings
+        [void][DesktopSmoke]::Send([DesktopSmoke]::GetDlgItem($dialog, 103), 0x00F5)
+        $field = [DesktopSmoke]::GetDlgItem($dialog, 105)
+        $expectedArchive = Join-Path (Join-Path $data 'diagnostics') 'MPEI-Lite-Win-diagnostics.zip'
+        [void](Wait-Until { [DesktopSmoke]::ReadText($field) -eq $expectedArchive } 'The Settings path field did not show the exported archive')
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $bundle = [IO.Compression.ZipFile]::OpenRead($expectedArchive)
+        try {
+            $entry = $bundle.GetEntry('runtime.jsonl')
+            Assert ($null -ne $entry) 'Exported archive is missing the runtime journal'
+            $stream = New-Object IO.StreamReader($entry.Open())
+            try { $journal = $stream.ReadToEnd() } finally { $stream.Dispose() }
+            $events = @($journal -split "
+" | Where-Object { $_.Trim().Length -gt 0 } | ForEach-Object { ConvertFrom-Json $_ })
+            Assert (@($events | Where-Object { $_.stage -eq 'bars' -and $_.bars.stage -eq 'protected_storage' }).Count -gt 0) 'Missing completed BARS storage event'
+            Assert (@($events | Where-Object { $_.stage -eq 'bars' -and $_.bars.stage -eq 'login_form' -and $_.bars.network -eq 'connection' }).Count -gt 0) 'Missing classified BARS connection failure'
+            foreach ($private in @('synthetic-smoke-user', 'synthetic-smoke-password', 'bars.mpei.ru', 'studentID=')) {
+                Assert (!$journal.Contains($private)) 'Exported BARS diagnostics contained a sensitive fixture value'
+            }
+        } finally { $bundle.Dispose() }
+        [void][DesktopSmoke]::Send($dialog, 0x0111, 2)
         [void][DesktopSmoke]::Send($tab, 0x0100, 0x25)
         Assert ([DesktopSmoke]::Send($tab, 0x130B) -eq 0 -and ![DesktopSmoke]::IsWindowVisible($login)) 'Could not return from BARS to Schedule'
         $barsDpi = [DesktopSmoke]::GetDpiForWindow($window)
@@ -895,6 +924,8 @@ try {
     Assert ((Get-Item -LiteralPath $diagnosticsDirectory) -is [IO.FileInfo]) 'The failure fixture was replaced'
     [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($probe) } 'Failed simulation did not re-enable its action')
     Stop-Desktop
+    Remove-Item -LiteralPath $diagnosticsDirectory
+    Move-Item -LiteralPath (Join-Path $data 'diagnostics-before-failure') -Destination $diagnosticsDirectory
     Test-NativeBars
     Test-BarsCleanupRecovery
     Test-NativeSchedule

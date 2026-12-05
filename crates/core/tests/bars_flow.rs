@@ -574,3 +574,83 @@ async fn protected_snapshot_validation_does_not_count_repeat_headers_as_records(
     let incomplete: AcademicSnapshot = serde_json::from_value(protected).unwrap();
     assert!(!incomplete.valid());
 }
+
+#[tokio::test]
+async fn diagnostics_export_sanitized_http_outcomes_and_parser_failures() {
+    use mpei_core::Storage;
+    use std::io::Read;
+    use std::sync::{Arc, Mutex};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let storage = Storage::new(scratch.path().to_path_buf());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let output = events.clone();
+    let mut bars = flow([
+        (ROOT, ok(LOGIN)),
+        (ROOT, ok(challenge("synthetic-code"))),
+        (
+            "/bars_web/Auth/JSON_SendAF2_Code?tid=3&",
+            Response {
+                status: 403,
+                ..ok("")
+            },
+        ),
+        (CODE, session(redirect(MAIN), "SECRET-cookie")),
+        (MAIN, ok(MARKS)),
+        (SUMMARY, ok("<html>SECRET-academic-html</html>")),
+    ])
+    .with_diagnostics(move |event| output.lock().unwrap().push(event));
+    bars.open_login().await.unwrap();
+    assert!(matches!(
+        bars.credentials("SECRET-account", "SECRET-password", true)
+            .await
+            .unwrap(),
+        Auth::NeedsCode
+    ));
+    assert_eq!(bars.request_code().await.err(), Some(Failure::AccessDenied));
+    assert_eq!(
+        bars.confirm("SECRET-code").await.err(),
+        Some(Failure::MalformedRecords)
+    );
+    for event in events.lock().unwrap().drain(..) {
+        storage.record_bars(event).unwrap();
+    }
+    let path = storage.export_diagnostics("fixture", "fixture").unwrap();
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut text = String::new();
+    zip.by_name("runtime.jsonl")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    for candidate in [
+        "login_form",
+        "credentials",
+        "code_required",
+        "max_delivery",
+        "403",
+        "access_denied",
+        "code_confirmation",
+        "student_route",
+        "main_extraction",
+        "summary_extraction",
+        "malformed_records",
+        "elapsed_ms",
+    ] {
+        assert!(
+            text.contains(candidate),
+            "missing {candidate} in diagnostics"
+        );
+    }
+    for banned in [
+        "SECRET-",
+        "synthetic-code",
+        "synthetic-a",
+        "studentID",
+        "bars.mpei.ru",
+        "__RequestVerificationToken",
+        "ses_bars",
+        "Алгебра",
+    ] {
+        assert!(!text.contains(banned), "sensitive value leaked");
+    }
+}

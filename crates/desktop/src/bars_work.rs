@@ -1,7 +1,15 @@
 //! BARS owns one serial worker on the shared runtime. Only HTTP work is
 //! interruptible; protected writes and logout finish in FIFO order.
+use crate::bars_journal::BarsJournal;
 use crate::bars_private::{PasswordChange, Record, SaveFailure, SavedPassword, Vault};
-use mpei_core::bars::{AcademicSnapshot, Auth, Client, Failure, Https, Transport, Verified};
+use DiagnosticKind::{Operation, StorageDelete, StorageRead, StorageWrite};
+use DiagnosticStage::{
+    CodeConfirmation, Credentials, LoginForm, MaxDelivery, ProtectedStorage, SessionRestoration,
+};
+use mpei_core::bars::{
+    AcademicSnapshot, Auth, Client, DiagnosticKind, DiagnosticStage, Failure, Https,
+    NetworkFailure, Outcome, Trace, Transport, Verified,
+};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::path::PathBuf;
@@ -75,10 +83,16 @@ impl BarsWork {
     pub fn new(
         runtime: &Handle,
         path: PathBuf,
+        journal: Option<Arc<BarsJournal>>,
         sink: impl Fn(BarsEvent) + Send + Sync + 'static,
     ) -> Self {
         let (queue, receiver) = mpsc::unbounded_channel();
-        runtime.spawn(run(receiver, Arc::new(Vault(path)), Arc::new(sink)));
+        runtime.spawn(run(
+            receiver,
+            Arc::new(Vault(path)),
+            Arc::new(sink),
+            journal,
+        ));
         Self {
             queue,
             cancel: RefCell::new(None),
@@ -119,6 +133,7 @@ struct Pending {
 struct Model<T = Https> {
     client: Option<Client<T>>,
     connect: fn() -> Result<T, Failure>,
+    trace: Trace,
     record: Option<Record>,
     saved: Option<SavedPassword>,
     pending: Option<Pending>,
@@ -138,6 +153,7 @@ impl<T: Transport> Model<T> {
         Self {
             client: None,
             connect,
+            trace: Trace::default(),
             record: None,
             saved: None,
             pending: None,
@@ -147,9 +163,17 @@ impl<T: Transport> Model<T> {
         }
     }
 
-    fn client(&mut self) -> Result<&mut Client<T>, Failure> {
+    fn client(&mut self, stage: DiagnosticStage) -> Result<&mut Client<T>, Failure> {
         if self.client.is_none() {
-            self.client = Some(Client::new((self.connect)()?));
+            let observation = self.trace.measure(stage, Operation, None);
+            let transport = match (self.connect)() {
+                Ok(transport) => transport,
+                Err(error) => {
+                    observation.finish(error.into());
+                    return Err(error);
+                }
+            };
+            self.client = Some(Client::new(transport).with_trace(self.trace.clone()));
         }
         Ok(self.client.as_mut().unwrap())
     }
@@ -178,7 +202,13 @@ impl<T: Transport> Model<T> {
             PasswordChange::Keep => {}
         }
         let vault = vault.clone();
+        let observation = self.trace.measure(ProtectedStorage, StorageWrite, None);
         let result = tokio::task::spawn_blocking(move || vault.write(&record, &change)).await;
+        observation.finish(match &result {
+            Ok(Ok(())) => Outcome::Ok,
+            Ok(Err(SaveFailure::CleanupRequired)) => Outcome::CleanupRequired,
+            _ => Outcome::StorageFailure,
+        });
         match result {
             Ok(Ok(())) => self.storage_warning = false,
             Ok(Err(SaveFailure::Storage)) => self.storage_warning = true,
@@ -200,10 +230,16 @@ impl<T: Transport> Model<T> {
 
     async fn logout(&mut self, vault: &Arc<Vault>) -> bool {
         self.quarantine();
+        let observation = self.trace.measure(ProtectedStorage, StorageDelete, None);
         let vault = vault.clone();
         let cleared = tokio::task::spawn_blocking(move || vault.clear())
             .await
             .is_ok_and(|r| r.is_ok());
+        observation.finish(if cleared {
+            Outcome::Ok
+        } else {
+            Outcome::CleanupRequired
+        });
         if cleared {
             self.phase = Phase::SignIn;
             self.storage_warning = false;
@@ -234,8 +270,9 @@ impl<T: Transport> Model<T> {
         {
             return Err(Failure::InvalidState);
         }
-        let result = interruptible(cancel, async {
-            let client = self.client()?;
+        let trace = self.trace.clone();
+        let result = observed(cancel, &trace, Credentials, async {
+            let client = self.client(LoginForm)?;
             client.open_login().await?;
             // Session and password retention are deliberately independent.
             client.credentials(&account, &password, true).await
@@ -285,8 +322,16 @@ impl<T: Transport> Model<T> {
     }
 
     async fn load_local(&mut self, vault: &Arc<Vault>) -> bool {
+        let observation = self.trace.measure(ProtectedStorage, StorageRead, None);
         let disk = vault.clone();
         let restored = tokio::task::spawn_blocking(move || disk.load()).await;
+        observation.finish(match &restored {
+            Ok(state) if state.cleanup_required => Outcome::CleanupRequired,
+            Ok(state) if state.damaged => Outcome::StorageFailure,
+            Ok(state) if state.record.is_some() => Outcome::Ok,
+            Ok(_) => Outcome::NotPresent,
+            Err(_) => Outcome::StorageFailure,
+        });
         let Ok(restored) = restored else {
             self.quarantine();
             return false;
@@ -307,6 +352,13 @@ impl<T: Transport> Model<T> {
             self.status = "Проверяем сохранённую сессию…";
             true
         } else {
+            self.trace
+                .measure(SessionRestoration, Operation, None)
+                .finish(if restored.damaged {
+                    Outcome::StorageFailure
+                } else {
+                    Outcome::NotPresent
+                });
             if self.record.is_none() && restored.damaged {
                 // A failed vault read does not prove that the account is gone.
                 self.phase = Phase::Offline;
@@ -328,14 +380,17 @@ impl<T: Transport> Model<T> {
             .record
             .as_ref()
             .and_then(|record| record.session.clone());
-        let result = interruptible(cancel, async {
-            let client = self.client()?;
+        let trace = self.trace.clone();
+        let observation = trace.measure(SessionRestoration, Operation, None);
+        let result = observed(cancel, &trace, SessionRestoration, async {
+            let client = self.client(SessionRestoration)?;
             if !client.has_session() {
                 client.restore(persisted.ok_or(Failure::InvalidState)?)?;
             }
             client.refresh().await
         })
         .await;
+        observation.result(&result, Outcome::Verified);
         match result {
             Ok(verified) => self.publish(vault, verified).await,
             Err(Failure::SessionExpired) => {
@@ -368,19 +423,39 @@ impl<T: Transport> Model<T> {
     }
 }
 
-async fn interruptible<T>(
+async fn observed<T>(
     cancel: &mut oneshot::Receiver<()>,
+    trace: &Trace,
+    stage: DiagnosticStage,
     work: impl Future<Output = Result<T, Failure>>,
 ) -> Result<T, Failure> {
+    let observation = trace.measure(stage, Operation, None);
     tokio::select! {
         biased;
-        _ = cancel => Err(Failure::Cancelled),
-        result = tokio::time::timeout(Duration::from_secs(60), work) => result.unwrap_or(Err(Failure::Network)),
+        _ = cancel => {
+            observation.finish(Outcome::Cancelled);
+            Err(Failure::Cancelled)
+        }
+        result = tokio::time::timeout(Duration::from_secs(60), work) => match result {
+            Ok(result) => result,
+            Err(_) => {
+                observation.finish_http(Outcome::Network, None, Some(NetworkFailure::Timeout));
+                Err(Failure::Network)
+            }
+        },
     }
 }
 
-async fn run(mut jobs: mpsc::UnboundedReceiver<Job>, vault: Arc<Vault>, sink: Sink) {
+async fn run(
+    mut jobs: mpsc::UnboundedReceiver<Job>,
+    vault: Arc<Vault>,
+    sink: Sink,
+    journal: Option<Arc<BarsJournal>>,
+) {
     let mut model = Model::default();
+    if let Some(journal) = &journal {
+        model.trace = journal.observer();
+    }
     while let Some(Job {
         generation,
         action,
@@ -389,6 +464,9 @@ async fn run(mut jobs: mpsc::UnboundedReceiver<Job>, vault: Arc<Vault>, sink: Si
     {
         match action {
             Action::Flush => {
+                if let Some(journal) = &journal {
+                    journal.flush().await;
+                }
                 sink(BarsEvent::Flushed {
                     cleanup_required: model.phase == Phase::CleanupRequired,
                 });
@@ -449,8 +527,11 @@ async fn run(mut jobs: mpsc::UnboundedReceiver<Job>, vault: Arc<Vault>, sink: Si
             }
             Action::SendCode => deliver(&mut model, &mut cancel).await,
             Action::Confirm(code) => {
-                match interruptible(&mut cancel, async { model.client()?.confirm(&code).await })
-                    .await
+                let trace = model.trace.clone();
+                match observed(&mut cancel, &trace, CodeConfirmation, async {
+                    model.client(CodeConfirmation)?.confirm(&code).await
+                })
+                .await
                 {
                     Ok(verified) => model.publish(&vault, verified).await,
                     Err(error) => {
@@ -486,12 +567,19 @@ async fn run(mut jobs: mpsc::UnboundedReceiver<Job>, vault: Arc<Vault>, sink: Si
                 model.status = "Операция отменена.";
             }
         }
+        if let Some(journal) = &journal {
+            journal.flush().await;
+        }
         model.emit(&sink, generation, false);
     }
 }
 
 async fn deliver(model: &mut Model, cancel: &mut oneshot::Receiver<()>) {
-    model.status = match interruptible(cancel, async { model.client()?.request_code().await }).await
+    let trace = model.trace.clone();
+    model.status = match observed(cancel, &trace, MaxDelivery, async {
+        model.client(MaxDelivery)?.request_code().await
+    })
+    .await
     {
         Ok(()) => "Код отправлен в MAX. Введите его ниже.",
         Err(Failure::SessionExpired) => {
@@ -540,6 +628,7 @@ mod tests {
         let work = BarsWork::new(
             runtime.handle(),
             scratch.path().join("bars"),
+            None,
             move |event| {
                 let _ = send.send(event);
             },
@@ -585,6 +674,7 @@ mod tests {
             Arc::new(move |event| {
                 let _ = events.send(event);
             }),
+            None,
         ));
         let (_, load) = oneshot::channel();
         jobs.send(Job {
@@ -641,6 +731,7 @@ mod tests {
             Arc::new(move |event| {
                 let _ = events.send(event);
             }),
+            None,
         ));
         let submit = |generation, action| {
             let (sender, cancel) = oneshot::channel();
@@ -810,7 +901,13 @@ mod tests {
         let (cancel, mut token) = oneshot::channel();
         cancel.send(()).unwrap();
         assert_eq!(
-            interruptible(&mut token, std::future::pending::<Result<(), Failure>>()).await,
+            observed(
+                &mut token,
+                &Trace::default(),
+                Credentials,
+                std::future::pending::<Result<(), Failure>>()
+            )
+            .await,
             Err(Failure::Cancelled),
         );
     }

@@ -501,7 +501,7 @@ mod tests {
             .build()
             .unwrap();
         let scratch = tempfile::tempdir().unwrap();
-        let work = BarsWork::new(runtime.handle(), scratch.path().join("bars"), |_| {});
+        let work = BarsWork::new(runtime.handle(), scratch.path().join("bars"), None, |_| {});
         unsafe {
             let parent = CreateWindowExW(
                 0,

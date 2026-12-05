@@ -1,7 +1,16 @@
 //! Direct BARS login and validated academic extraction. Sensitive types deliberately lack Debug.
+mod diagnostics;
 mod html;
 mod http;
 
+use DiagnosticKind::{Http, Operation, Verification};
+use DiagnosticStage::{
+    CodeConfirmation, Credentials, LoginForm, MainExtraction, MaxDelivery, SessionRestoration,
+    StudentRoute, SummaryExtraction,
+};
+pub use diagnostics::{
+    DiagnosticEvent, DiagnosticKind, DiagnosticStage, NetworkFailure, Outcome, Route, Trace,
+};
 pub use html::{
     AcademicSnapshot, Activity, ActivityKind, Discipline, ProfileDetail, Summary, SummaryCell,
 };
@@ -84,6 +93,7 @@ pub struct Client<T> {
     student: Option<String>,
     blocked_until: Option<Instant>,
     renewal: Option<Session>,
+    trace: Trace,
 }
 
 fn root() -> Url {
@@ -144,7 +154,20 @@ impl<T: Transport> Client<T> {
             student: None,
             blocked_until: None,
             renewal: None,
+            trace: Trace::default(),
         }
+    }
+
+    pub fn with_diagnostics(
+        self,
+        report: impl Fn(DiagnosticEvent) + Send + Sync + 'static,
+    ) -> Self {
+        self.with_trace(Trace::new(report))
+    }
+
+    pub fn with_trace(mut self, trace: Trace) -> Self {
+        self.trace = trace;
+        self
     }
 
     pub fn reset(&mut self) {
@@ -167,10 +190,20 @@ impl<T: Transport> Client<T> {
     }
 
     pub async fn open_login(&mut self) -> Result<(), Failure> {
-        self.reset();
-        let page = self.exchange(root(), None, None, false, None).await?;
-        self.login = Some(html::form(&page, "Password")?.ok_or(Failure::UnexpectedResponse)?);
-        Ok(())
+        let observation = self
+            .trace
+            .measure(LoginForm, Verification, Some(Route::Login));
+        let result = async {
+            self.reset();
+            let page = self
+                .exchange(LoginForm, root(), None, None, false, None)
+                .await?;
+            self.login = Some(html::form(&page, "Password")?.ok_or(Failure::UnexpectedResponse)?);
+            Ok(())
+        }
+        .await;
+        observation.result(&result, Outcome::Verified);
+        result
     }
 
     pub async fn credentials(
@@ -179,83 +212,123 @@ impl<T: Transport> Client<T> {
         password: &str,
         remember: bool,
     ) -> Result<Auth, Failure> {
-        self.ensure_ready()?;
-        let form = self.login.take().ok_or(Failure::InvalidState)?;
-        let mut fields = vec![("Account", account), ("Password", password)];
-        if remember {
-            fields.push(("RememberMe", "true"));
+        let observation = self.trace.measure(Credentials, Operation, None);
+        let result = async {
+            self.ensure_ready()?;
+            let form = self.login.take().ok_or(Failure::InvalidState)?;
+            let mut fields = vec![("Account", account), ("Password", password)];
+            if remember {
+                fields.push(("RememberMe", "true"));
+            }
+            let page = self.post(Credentials, &form, &fields).await?;
+            if let Some(challenge) = html::form(&page, "AF2_Code")? {
+                self.challenge = Some(challenge);
+                return Ok(Auth::NeedsCode);
+            }
+            if let Some(login) = html::form(&page, "Password")? {
+                self.login = Some(login);
+                return Err(Failure::CredentialsRejected);
+            }
+            Ok(Auth::Complete(Box::new(self.accept(page, false).await?)))
         }
-        let page = self.post(&form, &fields).await?;
-        if let Some(challenge) = html::form(&page, "AF2_Code")? {
-            self.challenge = Some(challenge);
-            return Ok(Auth::NeedsCode);
-        }
-        if let Some(login) = html::form(&page, "Password")? {
-            self.login = Some(login);
-            return Err(Failure::CredentialsRejected);
-        }
-        Ok(Auth::Complete(Box::new(self.accept(page, false).await?)))
+        .await;
+        observation.result(
+            &result,
+            if matches!(&result, Ok(Auth::NeedsCode)) {
+                Outcome::CodeRequired
+            } else {
+                Outcome::Ok
+            },
+        );
+        result
     }
 
     pub async fn request_code(&mut self) -> Result<(), Failure> {
-        if self.challenge.is_none() {
-            return Err(Failure::InvalidState);
+        let observation = self
+            .trace
+            .measure(MaxDelivery, Operation, Some(Route::MaxDelivery));
+        let result = async {
+            if self.challenge.is_none() {
+                return Err(Failure::InvalidState);
+            }
+            let mut url = root().join("Auth/JSON_SendAF2_Code").unwrap();
+            url.query_pairs_mut()
+                .append_pair("tid", "3")
+                .append_pair("_", &now_ms().to_string());
+            let reply = self
+                .exchange(MaxDelivery, url, None, Some(root()), true, None)
+                .await?;
+            if html::form(&reply, "Password")?.is_some() {
+                self.reset();
+                return Err(Failure::SessionExpired);
+            }
+            #[derive(Deserialize)]
+            struct Delivery {
+                success: bool,
+            }
+            if serde_json::from_str::<Delivery>(&reply.body)
+                .map_err(|_| Failure::UnexpectedResponse)?
+                .success
+            {
+                Ok(())
+            } else {
+                Err(Failure::DeliveryRejected)
+            }
         }
-        let mut url = root().join("Auth/JSON_SendAF2_Code").unwrap();
-        url.query_pairs_mut()
-            .append_pair("tid", "3")
-            .append_pair("_", &now_ms().to_string());
-        let reply = self.exchange(url, None, Some(root()), true, None).await?;
-        if html::form(&reply, "Password")?.is_some() {
-            self.reset();
-            return Err(Failure::SessionExpired);
-        }
-        #[derive(Deserialize)]
-        struct Delivery {
-            success: bool,
-        }
-        if serde_json::from_str::<Delivery>(&reply.body)
-            .map_err(|_| Failure::UnexpectedResponse)?
-            .success
-        {
-            Ok(())
-        } else {
-            Err(Failure::DeliveryRejected)
-        }
+        .await;
+        observation.result(&result, Outcome::Verified);
+        result
     }
 
     pub async fn confirm(&mut self, code: &str) -> Result<Verified, Failure> {
-        self.ensure_ready()?;
-        let form = self.challenge.take().ok_or(Failure::InvalidState)?;
-        let page = self.post(&form, &[("AF2_Code", code)]).await?;
-        if let Some(challenge) = html::form(&page, "AF2_Code")? {
-            self.challenge = Some(challenge);
-            return Err(Failure::CodeRejected);
+        let observation =
+            self.trace
+                .measure(CodeConfirmation, Operation, Some(Route::CodeConfirmation));
+        let result = async {
+            self.ensure_ready()?;
+            let form = self.challenge.take().ok_or(Failure::InvalidState)?;
+            let page = self
+                .post(CodeConfirmation, &form, &[("AF2_Code", code)])
+                .await?;
+            if let Some(challenge) = html::form(&page, "AF2_Code")? {
+                self.challenge = Some(challenge);
+                return Err(Failure::CodeRejected);
+            }
+            if html::form(&page, "Password")?.is_some() {
+                return Err(Failure::SessionExpired);
+            }
+            self.accept(page, true).await
         }
-        if html::form(&page, "Password")?.is_some() {
-            return Err(Failure::SessionExpired);
-        }
-        self.accept(page, true).await
+        .await;
+        observation.result(&result, Outcome::Ok);
+        result
     }
 
     pub fn restore(&mut self, session: Session) -> Result<(), Failure> {
-        self.reset();
-        if !valid_id(&session.student)
-            || session.cookies.len() > 64
-            || now_ms()
-                .checked_sub(session.saved_at)
-                .is_none_or(|age| age > 30 * 24 * 60 * 60 * 1000)
-        {
-            return Err(Failure::InvalidState);
-        }
-        self.jar =
-            CookieStore::from_cookies(session.cookies.into_iter().map(Ok::<_, Failure>), false)?;
-        if !self.has_cookie(&session.student) {
+        let observation = self.trace.measure(SessionRestoration, Verification, None);
+        let result = (|| {
             self.reset();
-            return Err(Failure::InvalidState);
-        }
-        self.student = Some(session.student);
-        Ok(())
+            if !valid_id(&session.student)
+                || session.cookies.len() > 64
+                || now_ms()
+                    .checked_sub(session.saved_at)
+                    .is_none_or(|age| age > 30 * 24 * 60 * 60 * 1000)
+            {
+                return Err(Failure::InvalidState);
+            }
+            self.jar = CookieStore::from_cookies(
+                session.cookies.into_iter().map(Ok::<_, Failure>),
+                false,
+            )?;
+            if !self.has_cookie(&session.student) {
+                self.reset();
+                return Err(Failure::InvalidState);
+            }
+            self.student = Some(session.student);
+            Ok(())
+        })();
+        observation.result(&result, Outcome::Verified);
+        result
     }
 
     pub fn take_renewal(&mut self) -> Option<Session> {
@@ -271,9 +344,20 @@ impl<T: Transport> Client<T> {
             .ok_or(Failure::InvalidState)?;
         let result = async {
             let main = self
-                .get(student_url(MAIN, &student), None, Some(&student))
+                .get(
+                    MainExtraction,
+                    student_url(MAIN, &student),
+                    None,
+                    Some(&student),
+                )
                 .await?;
-            self.require_study(&main, MAIN, &student)?;
+            let validation = self.require_study(&main, MAIN, &student);
+            if validation.is_err() {
+                self.trace
+                    .measure(MainExtraction, Verification, Some(route(&main.url)))
+                    .result(&validation, Outcome::Verified);
+            }
+            validation?;
             let result = self.extract(main, student).await;
             if result.is_ok()
                 || matches!(
@@ -295,50 +379,65 @@ impl<T: Transport> Client<T> {
     }
 
     async fn accept(&mut self, mut page: Page, after_code: bool) -> Result<Verified, Failure> {
-        let mut expected = None;
-        if page.url.path() == MENU {
-            if !html::links(&page)
-                .iter()
-                .any(|url| trusted(url) && url.path() == LIST)
+        let observation = self
+            .trace
+            .measure(StudentRoute, Verification, Some(route(&page.url)));
+        let resolved = async {
+            let mut expected = None;
+            if page.url.path() == MENU {
+                if !html::links(&page)
+                    .iter()
+                    .any(|url| trusted(url) && url.path() == LIST)
+                {
+                    return Err(Failure::StudentUnavailable);
+                }
+                let listing = self
+                    .get(
+                        StudentRoute,
+                        root().join(LIST).unwrap(),
+                        Some(page.url),
+                        None,
+                    )
+                    .await?;
+                if listing.url.path() != LIST {
+                    return Err(Failure::StudentUnavailable);
+                }
+                let ids = html::scoped_ids(&listing, &[STUDENT])?;
+                let student = unique(ids)?;
+                page = self
+                    .get(
+                        StudentRoute,
+                        student_url(STUDENT, &student),
+                        Some(listing.url),
+                        Some(&student),
+                    )
+                    .await?;
+                expected = Some(student);
+            } else if after_code
+                && page.url.path() != MAIN
+                && (page.url.path() == ACCOUNT_LANDING
+                    || page.url.path().starts_with("/bars_web/Auth/"))
             {
-                return Err(Failure::StudentUnavailable);
+                page = self
+                    .get(StudentRoute, root().join(MAIN).unwrap(), Some(root()), None)
+                    .await?;
             }
-            let listing = self
-                .get(root().join(LIST).unwrap(), Some(page.url), None)
-                .await?;
-            if listing.url.path() != LIST {
-                return Err(Failure::StudentUnavailable);
+            if page.url.path() != MAIN {
+                return Err(Failure::UnexpectedResponse);
             }
-            let ids = html::scoped_ids(&listing, &[STUDENT])?;
-            let student = unique(ids)?;
-            page = self
-                .get(
-                    student_url(STUDENT, &student),
-                    Some(listing.url),
-                    Some(&student),
-                )
-                .await?;
-            expected = Some(student);
-        } else if after_code
-            && page.url.path() != MAIN
-            && (page.url.path() == ACCOUNT_LANDING
-                || page.url.path().starts_with("/bars_web/Auth/"))
-        {
-            page = self
-                .get(root().join(MAIN).unwrap(), Some(root()), None)
-                .await?;
+            let mut observed = html::scoped_ids(&page, &[MAIN, SUMMARY])?;
+            observed.extend(student_id(&page.url)?);
+            if let Some(student) = &expected
+                && student_id(&page.url)?.as_ref() != Some(student)
+            {
+                return Err(Failure::StudentMismatch);
+            }
+            Ok((page, unique(observed)?))
         }
-        if page.url.path() != MAIN {
-            return Err(Failure::UnexpectedResponse);
-        }
-        let mut observed = html::scoped_ids(&page, &[MAIN, SUMMARY])?;
-        observed.extend(student_id(&page.url)?);
-        if let Some(student) = &expected
-            && student_id(&page.url)?.as_ref() != Some(student)
-        {
-            return Err(Failure::StudentMismatch);
-        }
-        self.extract(page, unique(observed)?).await
+        .await;
+        observation.result(&resolved, Outcome::Verified);
+        let (page, student) = resolved?;
+        self.extract(page, student).await
     }
 
     fn require_study(&self, page: &Page, path: &str, student: &str) -> Result<(), Failure> {
@@ -357,10 +456,26 @@ impl<T: Transport> Client<T> {
     }
 
     async fn extract(&mut self, main: Page, student: String) -> Result<Verified, Failure> {
-        if !self.has_cookie(&student) {
-            return Err(Failure::SessionExpired);
-        }
-        let mut academics = html::marks(&main.body, student.clone())?;
+        let observation = self
+            .trace
+            .measure(MainExtraction, Verification, Some(Route::Main));
+        let parsed = if self.has_cookie(&student) {
+            html::marks(&main.body, student.clone())
+        } else {
+            Err(Failure::SessionExpired)
+        };
+        observation.result(
+            &parsed,
+            if parsed
+                .as_ref()
+                .is_ok_and(|data| data.disciplines.is_empty())
+            {
+                Outcome::EmptyPeriod
+            } else {
+                Outcome::Verified
+            },
+        );
+        let mut academics = parsed?;
         // A verified, previously authenticated Main can renew cookies even
         // when Summary is temporarily unavailable. Never publish partial grades.
         if self.student.as_deref() == Some(&student) {
@@ -368,19 +483,35 @@ impl<T: Transport> Client<T> {
         }
         let report = self
             .get(
+                SummaryExtraction,
                 student_url(SUMMARY, &student),
                 Some(main.url),
                 Some(&student),
             )
             .await?;
-        self.require_study(&report, SUMMARY, &student)?;
-        academics.summary = html::summary(&report.body, &academics.semester)?;
-        if !academics.valid() {
-            return Err(Failure::MalformedRecords);
-        }
-        if !self.has_cookie(&student) {
-            return Err(Failure::SessionExpired);
-        }
+        let observation =
+            self.trace
+                .measure(SummaryExtraction, Verification, Some(route(&report.url)));
+        let parsed = (|| {
+            self.require_study(&report, SUMMARY, &student)?;
+            academics.summary = html::summary(&report.body, &academics.semester)?;
+            if !academics.valid() {
+                return Err(Failure::MalformedRecords);
+            }
+            if !self.has_cookie(&student) {
+                return Err(Failure::SessionExpired);
+            }
+            Ok(())
+        })();
+        observation.result(
+            &parsed,
+            if academics.disciplines.is_empty() {
+                Outcome::EmptyPeriod
+            } else {
+                Outcome::Verified
+            },
+        );
+        parsed?;
         let session = self.session(&student);
         self.student = Some(student);
         Ok(Verified { academics, session })
@@ -402,14 +533,21 @@ impl<T: Transport> Client<T> {
 
     async fn get(
         &mut self,
+        stage: DiagnosticStage,
         url: Url,
         referer: Option<Url>,
         student: Option<&str>,
     ) -> Result<Page, Failure> {
-        self.exchange(url, None, referer, false, student).await
+        self.exchange(stage, url, None, referer, false, student)
+            .await
     }
 
-    async fn post(&mut self, form: &Form, values: &[(&str, &str)]) -> Result<Page, Failure> {
+    async fn post(
+        &mut self,
+        stage: DiagnosticStage,
+        form: &Form,
+        values: &[(&str, &str)],
+    ) -> Result<Page, Failure> {
         let mut fields = Vec::new();
         let set_remember = values.iter().any(|(name, _)| *name == "RememberMe");
         fields.extend(
@@ -427,8 +565,15 @@ impl<T: Transport> Client<T> {
                     .cloned(),
             );
         }
-        self.exchange(form.action.clone(), Some(fields), Some(root()), false, None)
-            .await
+        self.exchange(
+            stage,
+            form.action.clone(),
+            Some(fields),
+            Some(root()),
+            false,
+            None,
+        )
+        .await
     }
 
     fn ensure_ready(&self) -> Result<(), Failure> {
@@ -443,6 +588,7 @@ impl<T: Transport> Client<T> {
 
     async fn exchange(
         &mut self,
+        stage: DiagnosticStage,
         mut url: Url,
         mut fields: Option<Vec<(String, String)>>,
         referer: Option<Url>,
@@ -452,13 +598,25 @@ impl<T: Transport> Client<T> {
         self.ensure_ready()?;
         for _ in 0..6 {
             if !trusted(&url) {
+                self.trace
+                    .measure(stage, Verification, Some(Route::Untrusted))
+                    .finish(Outcome::UntrustedRoute);
                 return Err(Failure::UntrustedRoute);
             }
             if matches!(url.path(), MAIN | SUMMARY | STUDENT) {
-                let found = student_id(&url)?;
-                if expected.is_some() && found.as_deref() != expected {
-                    return Err(Failure::StudentMismatch);
+                let identity = student_id(&url).and_then(|found| {
+                    if expected.is_some() && found.as_deref() != expected {
+                        Err(Failure::StudentMismatch)
+                    } else {
+                        Ok(())
+                    }
+                });
+                if identity.is_err() {
+                    self.trace
+                        .measure(stage, Verification, Some(route(&url)))
+                        .result(&identity, Outcome::Verified);
                 }
+                identity?;
             }
             let mut matching = self.jar.matches(&url);
             matching.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.as_ref().len()));
@@ -468,7 +626,8 @@ impl<T: Transport> Client<T> {
                 .collect::<Vec<_>>()
                 .join("; ");
             let is_post = fields.is_some();
-            let response = self
+            let observation = self.trace.measure(stage, Http, Some(route(&url)));
+            let received = self
                 .transport
                 .send(Request {
                     url: url.clone(),
@@ -478,7 +637,38 @@ impl<T: Transport> Client<T> {
                     cookies,
                     ajax,
                 })
-                .await?;
+                .await;
+            let (outcome, status) = match &received {
+                Ok(response) => (
+                    match response.status {
+                        200..=299 if !response.body.is_empty() => Outcome::Ok,
+                        200..=299 => Outcome::UnexpectedResponse,
+                        429 => Outcome::RateLimited,
+                        401 | 403 => Outcome::AccessDenied,
+                        301..=303 | 307 | 308
+                            if response.location.is_some()
+                                && (!is_post || response.status <= 303) =>
+                        {
+                            Outcome::Redirect
+                        }
+                        300..=399 => Outcome::BadRedirect,
+                        _ => Outcome::HttpFailure,
+                    },
+                    Some(response.status),
+                ),
+                Err(error) => ((*error).into(), self.transport.last_response_status()),
+            };
+            let network = if matches!(received, Err(Failure::Network)) {
+                Some(
+                    self.transport
+                        .last_network_failure()
+                        .unwrap_or(NetworkFailure::Other),
+                )
+            } else {
+                None
+            };
+            observation.finish_http(outcome, status, network);
+            let response = received?;
             if response.set_cookie.len() > 64 {
                 return Err(Failure::Oversize);
             }
@@ -524,6 +714,24 @@ impl<T: Transport> Client<T> {
             }
         }
         Err(Failure::BadRedirect)
+    }
+}
+
+fn route(url: &Url) -> Route {
+    if !trusted(url) {
+        return Route::Untrusted;
+    }
+    match url.path() {
+        "/bars_web/" => Route::Login,
+        "/bars_web/Auth/JSON_SendAF2_Code" => Route::MaxDelivery,
+        "/bars_web/Auth/LoginCode" => Route::CodeConfirmation,
+        ACCOUNT_LANDING => Route::AccountLanding,
+        MENU => Route::RoleMenu,
+        LIST => Route::StudentList,
+        STUDENT => Route::StudentEntry,
+        MAIN => Route::Main,
+        SUMMARY => Route::Summary,
+        _ => Route::Auth,
     }
 }
 
