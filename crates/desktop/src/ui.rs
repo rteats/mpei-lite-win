@@ -670,12 +670,15 @@ impl Ui {
             if message.message != WM_KEYDOWN {
                 return false;
             }
-            if self.selected.get() == 1
-                && !self.closing.get()
-                && message.wParam == VK_RETURN as usize
-                && self.bars.get().is_some_and(BarsPanel::enter)
-            {
-                return true;
+            if self.selected.get() == 1 && !self.closing.get() {
+                let handled = match message.wParam as u16 {
+                    VK_RETURN => self.bars.get().is_some_and(BarsPanel::enter),
+                    VK_ESCAPE => self.bars.get().is_some_and(BarsPanel::escape),
+                    _ => false,
+                };
+                if handled {
+                    return true;
+                }
             }
             if self.selected.get() == 0 && !self.closing.get() {
                 if message.wParam == VK_RETURN as usize && self.schedule.enter() {
@@ -717,6 +720,11 @@ impl Ui {
                 0x52 => {
                     if self.selected.get() == 0 && !self.closing.get() {
                         self.schedule.refresh();
+                    } else if self.selected.get() == 1
+                        && !self.closing.get()
+                        && self.bars.get().is_some_and(BarsPanel::refresh)
+                    {
+                        return true;
                     } else {
                         SetWindowTextW(
                             self.status,
@@ -798,6 +806,13 @@ unsafe extern "system" fn window_proc(
                     let header = &*(lparam as *const NMHDR);
                     if header.hwndFrom == ui.tab && header.code == TCN_SELCHANGE {
                         ui.select(SendMessageW(ui.tab, TCM_GETCURSEL, 0, 0) as usize);
+                    } else if !ui.closing.get()
+                        && ui
+                            .bars
+                            .get()
+                            .is_some_and(|bars| bars.notify(header, lparam))
+                    {
+                        return true;
                     }
                 }
                 WM_COMMAND => match wparam & 0xffff {

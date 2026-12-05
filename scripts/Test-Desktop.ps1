@@ -3,6 +3,7 @@ param(
     [switch]$Profile,
     [switch]$ScheduleProfile,
     [switch]$WebViewProfile,
+    [switch]$BarsCachedProfile,
     [ValidateRange(1, 600)][int]$ScheduleIdleSeconds = 5
 )
 
@@ -154,6 +155,14 @@ public static class DesktopSmoke
                 !String.IsNullOrWhiteSpace(tabs.get_accName(child))) count++;
         }
         return count;
+    }
+    public static string AccessibleName(IntPtr hwnd, int child)
+    {
+        Guid iid = typeof(Accessibility.IAccessible).GUID;
+        object accessible;
+        int hr = AccessibleObjectFromWindow(hwnd, unchecked((uint)-4), ref iid, out accessible);
+        Marshal.ThrowExceptionForHR(hr);
+        return ((Accessibility.IAccessible)accessible).get_accName(child);
     }
     public static long Send(IntPtr hwnd, uint msg, int wp = 0, int lp = 0)
     {
@@ -1000,8 +1009,67 @@ function Test-BarsWebView {
     }
 }
 
+# Common issue-4/issue-5 benchmark: seed identical synthetic data once, then
+# time a local cache-only open after five independent process restarts.
+function Measure-BarsCachedOpen {
+    $env:MPEI_WEBVIEW_SYNTHETIC = '1'
+    $env:MPEI_WEBVIEW_TEST_DELAY = 'extraction'
+    try {
+        Start-Desktop
+        [void](Open-BarsBrowser)
+        $import = [DesktopSmoke]::GetDlgItem($window, 339)
+        [void](Wait-Until { [DesktopSmoke]::IsWindowEnabled($import) } 'Synthetic import did not become ready' -TimeoutMs 32000)
+        [void][DesktopSmoke]::Send($import, 0x00F5)
+        $ready = {
+            $grid = [DesktopSmoke]::GetDlgItem($window, 361)
+            $old = [DesktopSmoke]::GetDlgItem($window, 336)
+            if ($grid -ne [IntPtr]::Zero) {
+                [DesktopSmoke]::IsWindowVisible($grid) -and [DesktopSmoke]::Send($grid, 0x1004) -ge 2
+            } else {
+                $old -ne [IntPtr]::Zero -and [DesktopSmoke]::IsWindowVisible($old) -and [DesktopSmoke]::ReadText($old).Length -gt 40
+            }
+        }
+        [void](Wait-Until $ready 'Synthetic benchmark cache was not written' -TimeoutMs 20000)
+        Wait-BarsBrowserClean
+        Stop-Desktop
+        $samples = @(1..5 | ForEach-Object {
+            Start-Desktop
+            $shell = $launchTimer.ElapsedMilliseconds
+            $service = [DesktopSmoke]::FindClass($window, [IntPtr]::Zero, 'SysTabControl32')
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            [void][DesktopSmoke]::Send($service, 0x0100, 0x27)
+            [void](Wait-Until $ready 'Synthetic cached dashboard did not render')
+            $elapsed = $timer.ElapsedMilliseconds
+            $reportTabs = [DesktopSmoke]::GetDlgItem($window, 360)
+            $roundTrip = if ($reportTabs -ne [IntPtr]::Zero) {
+                $timer.Restart()
+                [void][DesktopSmoke]::Send($reportTabs, 0x0100, 0x27)
+                [void][DesktopSmoke]::Send($reportTabs, 0x0100, 0x25)
+                $timer.Elapsed.TotalMilliseconds
+            } else { $null }
+            Start-Sleep -Milliseconds 250
+            Assert ((Find-BarsBrowser) -eq [IntPtr]::Zero) 'Profiling cached view started a browser'
+            [pscustomobject]@{
+                warm_shell_ms = $shell
+                cached_bars_ms = $elapsed
+                report_roundtrip_ms = $roundTrip
+                app_private_bytes = [DesktopSmoke]::PrivateWorkingSet($app.Handle)
+            }
+            Stop-Desktop
+        })
+        [pscustomobject]@{
+            bars_cached_profile = $samples
+            executable_bytes = (Get-Item -LiteralPath $executablePath).Length
+        } | ConvertTo-Json -Depth 4 -Compress
+    } finally {
+        Remove-Item Env:MPEI_WEBVIEW_TEST_DELAY -ErrorAction SilentlyContinue
+        Remove-Item Env:MPEI_WEBVIEW_SYNTHETIC -ErrorAction SilentlyContinue
+    }
+}
+
 function Test-BarsWebViewExtraction {
     $env:MPEI_WEBVIEW_SYNTHETIC = '1'
+    $env:MPEI_WEBVIEW_SYNTHETIC_DASHBOARD = '1'
     $env:MPEI_WEBVIEW_TEST_DELAY = 'extraction'
     try {
         Start-Desktop
@@ -1011,17 +1079,36 @@ function Test-BarsWebViewExtraction {
             [DesktopSmoke]::IsWindowVisible($import) -and [DesktopSmoke]::IsWindowEnabled($import)
         } 'Synthetic Main navigation did not enable the import' -TimeoutMs 32000)
         [void][DesktopSmoke]::Send($import, 0x00F5)
-        $records = [DesktopSmoke]::GetDlgItem($window, 336)
+        $records = [DesktopSmoke]::GetDlgItem($window, 361)
         $rendered = -join (@(0x041C,0x043E,0x0434,0x0435,0x043B,0x0438,0x0440,0x043E,0x0432,0x0430,0x043D,0x0438,0x0435) |
             ForEach-Object { [char]$_ })
         try {
             [void](Wait-Until {
-                [DesktopSmoke]::IsWindowVisible($records) -and [DesktopSmoke]::ReadText($records).Contains($rendered)
+                [DesktopSmoke]::IsWindowVisible($records) -and ([DesktopSmoke]::Send($records, 0x1004) -ge 2)
             } 'Rendered Main and Summary did not reach the native academic pane' -TimeoutMs 16000)
         } catch {
             Write-WebViewStages (Read-ExportedBarsJournal)
             throw
         }
+        $ack = [DesktopSmoke]::GetDlgItem($window, 340)
+        Assert (![DesktopSmoke]::IsWindowVisible($ack)) 'The first snapshot emitted changes'
+        $reportTabs = [DesktopSmoke]::GetDlgItem($window, 360)
+        Assert ([DesktopSmoke]::AccessibleTabs($reportTabs) -eq 4) 'BARS did not expose four named report tabs'
+        for ($section = 1; $section -le 3; $section++) {
+            [void][DesktopSmoke]::Send($reportTabs, 0x0100, 0x27)
+            Assert ([DesktopSmoke]::Send($reportTabs, 0x130B) -eq $section) 'Native BARS report tabs did not move by keyboard'
+            Assert ([DesktopSmoke]::IsWindowVisible($records) -and [DesktopSmoke]::Send($records, 0x1004) -gt 0) "Empty fixture report section $section"
+        }
+        # Select the actual week (not an invented position in the table).
+        [void][DesktopSmoke]::Send($reportTabs, 0x0100, 0x25)
+        [void][DesktopSmoke]::Send($reportTabs, 0x0100, 0x25)
+        $week = [DesktopSmoke]::GetDlgItem($window, 371)
+        Assert ([DesktopSmoke]::IsWindowVisible($week) -and [DesktopSmoke]::Send($week, 0x0146) -eq 2) 'Real weekly header did not expose both weeks'
+        Assert ([DesktopSmoke]::Send($week, 0x0147) -eq 1) 'The current week was not selected'
+        [void][DesktopSmoke]::Send($week, 0x014E, 0)
+        [void][DesktopSmoke]::Send($window, 0x0111, (0x10000 + 371))
+        $header = [IntPtr][DesktopSmoke]::Send($records, 0x101F)
+        Assert ([DesktopSmoke]::AccessibleName($header, 2).EndsWith(' 7')) 'Changing week did not align the grade table heading'
         $journal = Read-ExportedBarsJournal
         $events = @($journal -split '\r?\n' | Where-Object { $_.Trim().Length -gt 0 } |
             ForEach-Object { (ConvertFrom-Json $_).bars } | Where-Object { $_.stage -eq 'browser_extraction' })
@@ -1037,9 +1124,9 @@ function Test-BarsWebViewExtraction {
         $cached = {
             $tab = [DesktopSmoke]::FindClass($window, [IntPtr]::Zero, 'SysTabControl32')
             [void][DesktopSmoke]::Send($tab, 0x0100, 0x27)
-            $records = [DesktopSmoke]::GetDlgItem($window, 336)
+            $records = [DesktopSmoke]::GetDlgItem($window, 361)
             [void](Wait-Until {
-                [DesktopSmoke]::IsWindowVisible($records) -and [DesktopSmoke]::ReadText($records).Contains($rendered)
+                [DesktopSmoke]::IsWindowVisible($records) -and ([DesktopSmoke]::Send($records, 0x1004) -ge 2)
             } 'Verified WebView2 records were not restored offline after restart')
             Assert (@(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id) AND Name = 'msedgewebview2.exe'").Count -eq 0) 'Offline cache started WebView2'
             $records
@@ -1050,22 +1137,32 @@ function Test-BarsWebViewExtraction {
         }
         foreach ($mode in @('extraction-offline', 'extraction', 'extraction-expired')) {
             $env:MPEI_WEBVIEW_TEST_DELAY = $mode
+            if ($mode -eq 'extraction') { $env:MPEI_WEBVIEW_SYNTHETIC_GRADE = 'corrected' }
+            else { Remove-Item Env:MPEI_WEBVIEW_SYNTHETIC_GRADE -ErrorAction SilentlyContinue }
             Start-Desktop
             $records = & $cached
             $open = [DesktopSmoke]::GetDlgItem($window, 337)
             $previousLabel = [DesktopSmoke]::ReadText($open)
+            $reportTabs = [DesktopSmoke]::GetDlgItem($window, 360)
+            [void][DesktopSmoke]::Send($reportTabs, 0x0100, 0x27)
+            $week = [DesktopSmoke]::GetDlgItem($window, 371)
+            [void][DesktopSmoke]::Send($week, 0x014E, 0)
+            [void][DesktopSmoke]::Send($window, 0x0111, (0x10000 + 371))
             [void](Open-BarsBrowser)
             [void](Wait-Until {
                 ![DesktopSmoke]::IsWindowVisible([DesktopSmoke]::GetDlgItem($window, 338)) -and
                     [DesktopSmoke]::IsWindowVisible($open) -and [DesktopSmoke]::IsWindowEnabled($open)
             } "Manual browser refresh did not resolve: $mode" -TimeoutMs 32000)
-            Assert ([DesktopSmoke]::ReadText($records).Contains($rendered)) "Refresh lost the cache: $mode"
+            Assert (([DesktopSmoke]::Send($records, 0x1004) -gt 0)) "Refresh lost the cache: $mode"
+            Assert ([DesktopSmoke]::Send($reportTabs, 0x130B) -eq 1) "Refresh reset the selected report: $mode"
+            Assert ([DesktopSmoke]::Send($week, 0x0147) -eq 0) "Refresh reset the selected week: $mode"
             Wait-BarsBrowserClean
             $events = @(& $readEvents)
             if ($mode -eq 'extraction-offline') {
                 Assert (@($events | Where-Object { $_.stage -eq 'browser_navigation' -and $_.http_status -eq 503 }).Count -gt 0) 'Offline fixture did not fail before extraction'
                 Assert ([DesktopSmoke]::ReadText($open) -eq $previousLabel) 'Transient failure discarded the session'
             } elseif ($mode -eq 'extraction') {
+                Assert ([DesktopSmoke]::IsWindowVisible([DesktopSmoke]::GetDlgItem($window, 340))) 'Corrected grade did not surface in the native dashboard'
                 Assert (@($events | Where-Object { $_.stage -eq 'browser_session_read' -and $_.outcome -eq 'ok' }).Count -eq 2) 'The renewed browser cookie did not round-trip through DPAPI and WebView2'
                 Assert (@($events | Where-Object { $_.stage -eq 'browser_extraction' -and $_.route -eq 'summary' -and $_.outcome -eq 'verified' }).Count -eq 2) 'Restored session did not import automatically'
             } else {
@@ -1077,6 +1174,14 @@ function Test-BarsWebViewExtraction {
         $env:MPEI_WEBVIEW_TEST_DELAY = 'extraction-offline'
         Start-Desktop
         $records = & $cached
+        $ack = [DesktopSmoke]::GetDlgItem($window, 340)
+        Assert ([DesktopSmoke]::IsWindowVisible($ack)) 'Unacknowledged grade was lost after restart and expiry'
+        [void][DesktopSmoke]::Send($ack, 0x00F5)
+        [void](Wait-Until { ![DesktopSmoke]::IsWindowVisible($ack) } 'Acknowledgement did not clear the change indicator')
+        Stop-Desktop
+        Start-Desktop
+        $records = & $cached
+        Assert (![DesktopSmoke]::IsWindowVisible([DesktopSmoke]::GetDlgItem($window, 340))) 'Acknowledged grade reappeared after restart'
         $logout = [DesktopSmoke]::GetDlgItem($window, 334)
         [void][DesktopSmoke]::Send($logout, 0x00F5)
         [void](Wait-Until {
@@ -1085,6 +1190,8 @@ function Test-BarsWebViewExtraction {
         Stop-Desktop
         Write-Host 'WebView2 delayed extraction, protected restart, offline refresh, restored session, expiry, logout and diagnostic redaction passed.'
     } finally {
+        Remove-Item Env:MPEI_WEBVIEW_SYNTHETIC_DASHBOARD -ErrorAction SilentlyContinue
+        Remove-Item Env:MPEI_WEBVIEW_SYNTHETIC_GRADE -ErrorAction SilentlyContinue
         Remove-Item Env:MPEI_WEBVIEW_TEST_DELAY -ErrorAction SilentlyContinue
         Remove-Item Env:MPEI_WEBVIEW_SYNTHETIC -ErrorAction SilentlyContinue
     }
@@ -1096,6 +1203,7 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) "mpei-win-smoke-$([guid]::NewGui
 $env:LOCALAPPDATA = $scratch
 $app = $null
 try {
+    if ($BarsCachedProfile) { Measure-BarsCachedOpen; return }
     Start-Desktop
     $firstMs = $launchTimer.ElapsedMilliseconds
     $dpi = [DesktopSmoke]::GetDpiForWindow($window)

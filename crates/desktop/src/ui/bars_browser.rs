@@ -581,8 +581,25 @@ impl BrowserSession {
         }
         let source = match uri {
             FIXTURE_MAIN => FIXTURE_MAIN_HTML,
+            FIXTURE_SUMMARY
+                if std::env::var_os("MPEI_WEBVIEW_SYNTHETIC_DASHBOARD").as_deref()
+                    == Some("1".as_ref()) =>
+            {
+                include_str!("../../../core/tests/fixtures/bars/rendered-dashboard-summary.html")
+            }
             FIXTURE_SUMMARY => FIXTURE_SUMMARY_HTML,
             _ => return Some(FIXTURE_HTML.to_vec()),
+        };
+        let source = if uri == FIXTURE_MAIN
+            && std::env::var_os("MPEI_WEBVIEW_SYNTHETIC_GRADE").as_deref()
+                == Some("corrected".as_ref())
+        {
+            std::borrow::Cow::Owned(source.replace(
+                "<td>Итоговая оценка</td><td>90</td>",
+                "<td>Итоговая оценка</td><td>95</td>",
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(source)
         };
         // Exercise real WebView2 JSON decoding and a DOM AJAX-like update
         // without contacting BARS. Changing selectedIndex does not rewrite

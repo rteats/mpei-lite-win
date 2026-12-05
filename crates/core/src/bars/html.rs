@@ -36,6 +36,10 @@ impl AcademicSnapshot {
         self.student == other.student
     }
 
+    pub fn same_semester(&self, other: &Self) -> bool {
+        semester_key(&self.semester).is_some_and(|key| semester_key(&other.semester) == Some(key))
+    }
+
     pub fn valid(&self) -> bool {
         super::valid_id(&self.student)
             && self.fetched_at_ms > 0
@@ -193,7 +197,7 @@ fn as_value(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-fn semester_key(value: &str) -> Option<String> {
+pub(super) fn semester_key(value: &str) -> Option<String> {
     let value = clean(value).to_lowercase().replace(['–', '—'], "-");
     let concrete = !value.is_empty()
         && value.len() <= 160

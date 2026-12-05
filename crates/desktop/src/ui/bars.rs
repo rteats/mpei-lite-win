@@ -1,4 +1,5 @@
-//! Lazily constructed native sign-in and cached BARS records.
+//! Lazily constructed BARS sign-in and dashboard shell.
+mod dashboard;
 use super::{
     Scale,
     bars_browser::{BarsBrowser, BrowserResult},
@@ -6,12 +7,12 @@ use super::{
 };
 use crate::bars_browser_state::BrowserCookies;
 use crate::bars_work::{Action, BarsWork, Phase, View};
-use mpei_core::bars::AcademicSnapshot;
+use dashboard::Dashboard;
+use mpei_core::bars::GradeChange;
 use std::cell::{Cell, RefCell};
-use std::fmt::Write as _;
-use windows_sys::Win32::Foundation::{HWND, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
-use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, EM_SETLIMITTEXT};
+use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, EM_SETLIMITTEXT, NMHDR};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
@@ -35,10 +36,11 @@ const REFRESH: usize = 332;
 const CANCEL: usize = 333;
 const LOGOUT: usize = 334;
 const FRESHNESS: usize = 335;
-const RECORDS: usize = 336;
+// Control 336 was the issue #4 text-only summary.
 const OPEN_BROWSER: usize = 337;
 const CLOSE_BROWSER: usize = 338;
 const IMPORT_BROWSER: usize = 339;
+const ACKNOWLEDGE: usize = 340;
 
 #[derive(Clone, Copy)]
 struct Layout {
@@ -50,7 +52,9 @@ struct Layout {
 }
 
 pub(super) struct BarsPanel {
-    controls: [HWND; 20],
+    controls: [HWND; 21],
+    dashboard: Dashboard,
+    grade_changes: RefCell<Vec<GradeChange>>,
     window: HWND,
     browser: RefCell<Option<BarsBrowser>>,
     browser_cookies: RefCell<Option<BrowserCookies>>,
@@ -62,7 +66,6 @@ pub(super) struct BarsPanel {
     visible: Cell<bool>,
     saved_login: Cell<bool>,
     has_records: Cell<bool>,
-    displayed_at: Cell<Option<u64>>,
     storage_warning: Cell<bool>,
     bounds: Cell<Option<Layout>>,
 }
@@ -101,17 +104,16 @@ impl BarsPanel {
                 button(CANCEL, w!("Отмена"), 0),
                 button(LOGOUT, w!("Выйти"), 0),
                 label(FRESHNESS, w!("")),
-                edit(
-                    RECORDS,
-                    WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
-                    32_000,
-                ),
+                std::ptr::null_mut(),
                 button(OPEN_BROWSER, w!("Вход через WebView2"), 0),
                 button(CLOSE_BROWSER, w!("Закрыть WebView2"), 0),
                 button(IMPORT_BROWSER, w!("Загрузить оценки"), 0),
+                button(ACKNOWLEDGE, w!("Отметить изменения"), 0),
             ];
             let result = Self {
                 controls,
+                dashboard: Dashboard::create(window, font, work.runtime.clone()),
+                grade_changes: RefCell::new(Vec::new()),
                 window,
                 browser: RefCell::new(None),
                 browser_cookies: RefCell::new(None),
@@ -123,7 +125,6 @@ impl BarsPanel {
                 visible: Cell::new(true),
                 saved_login: Cell::new(false),
                 has_records: Cell::new(false),
-                displayed_at: Cell::new(None),
                 storage_warning: Cell::new(false),
                 bounds: Cell::new(None),
             };
@@ -139,11 +140,12 @@ impl BarsPanel {
 
     pub(super) fn font(&self, font: HFONT) {
         if !font.is_null() {
-            for hwnd in self.controls {
+            for hwnd in self.controls.into_iter().filter(|hwnd| !hwnd.is_null()) {
                 unsafe {
                     SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
                 }
             }
+            self.dashboard.font(font);
         }
     }
 
@@ -200,13 +202,15 @@ impl BarsPanel {
             place(CLOSE_BROWSER, 0, top, scale.px(160), row);
             place(IMPORT_BROWSER, scale.px(168), top, scale.px(168), row);
             place(LOGOUT, scale.px(344), top, button, row);
-            place(FRESHNESS, 0, top + row + gap, width, label);
-            place(
-                RECORDS,
-                0,
-                top + row + label + 2 * gap,
+            let records_top = top + row + gap;
+            place(FRESHNESS, 0, records_top, width, label);
+            let records_top = records_top + label + gap;
+            self.dashboard.layout(
+                &scale,
+                x,
+                y + records_top,
                 width,
-                height - top - row - label - 2 * gap,
+                (height - records_top).max(0),
             );
             return;
         }
@@ -246,9 +250,12 @@ impl BarsPanel {
             place(LOGOUT, 2 * (button + gap), next, button, row);
         }
         next += row + gap;
-        place(FRESHNESS, 0, next, width, label);
-        next += label + gap;
-        place(RECORDS, 0, next, width, height - next);
+        let acknowledge = scale.px(188);
+        place(FRESHNESS, 0, next, (width - acknowledge - gap).max(0), row);
+        place(ACKNOWLEDGE, width - acknowledge, next, acknowledge, row);
+        next += row + gap;
+        self.dashboard
+            .layout(&scale, x, y + next, width, (height - next).max(0));
     }
 
     fn can_open_browser(&self) -> bool {
@@ -280,11 +287,16 @@ impl BarsPanel {
             },
         );
         let browser = self.browser.borrow();
-        for id in STATUS..=IMPORT_BROWSER {
+        self.dashboard
+            .show(self.visible.get() && self.has_records.get());
+        for id in STATUS..=ACKNOWLEDGE {
+            if self.hwnd(id).is_null() {
+                continue;
+            }
             let show = self.visible.get()
                 && if browser.is_some() {
                     matches!(id, STATUS | CLOSE_BROWSER | IMPORT_BROWSER)
-                        || (self.has_records.get() && matches!(id, FRESHNESS | RECORDS | LOGOUT))
+                        || (self.has_records.get() && matches!(id, FRESHNESS | LOGOUT))
                 } else {
                     match id {
                         OPEN_BROWSER => self.can_open_browser(),
@@ -303,7 +315,10 @@ impl BarsPanel {
                                 || self.storage_warning.get()
                                 || matches!(phase, Phase::Offline | Phase::Ready | Phase::Expired)
                         }
-                        FRESHNESS | RECORDS => self.has_records.get(),
+                        FRESHNESS => self.has_records.get(),
+                        ACKNOWLEDGE => {
+                            self.has_records.get() && !self.grade_changes.borrow().is_empty()
+                        }
                         _ => true,
                     }
                 };
@@ -316,7 +331,7 @@ impl BarsPanel {
                     );
                 } else if matches!(id, LOGOUT | CANCEL) {
                     EnableWindow(self.hwnd(id), i32::from(!self.finishing.get()));
-                } else if id != RECORDS {
+                } else {
                     EnableWindow(
                         self.hwnd(id),
                         i32::from(!pending || matches!(id, STATUS | FRESHNESS)),
@@ -342,9 +357,9 @@ impl BarsPanel {
 
     fn clear_private(&self) {
         self.browser_cookies.borrow_mut().take();
-        self.set(RECORDS, "");
+        self.dashboard.clear();
+        self.grade_changes.borrow_mut().clear();
         self.set(FRESHNESS, "");
-        self.displayed_at.set(None);
         self.has_records.set(false);
     }
 
@@ -415,6 +430,9 @@ impl BarsPanel {
     }
 
     pub(super) fn enter(&self) -> bool {
+        if self.has_records.get() && self.dashboard.enter() {
+            return true;
+        }
         let focus = unsafe { GetFocus() };
         match self.phase.get() {
             Phase::SignIn | Phase::Expired | Phase::RestoreUnavailable
@@ -427,7 +445,26 @@ impl BarsPanel {
         }
     }
 
+    pub(super) fn escape(&self) -> bool {
+        self.has_records.get() && self.dashboard.escape()
+    }
+
+    pub(super) fn refresh(&self) -> bool {
+        match self.phase.get() {
+            Phase::BrowserReady => self.command(OPEN_BROWSER, 0),
+            Phase::Ready | Phase::Offline | Phase::RestoreUnavailable => self.command(REFRESH, 0),
+            _ => false,
+        }
+    }
+
+    pub(super) fn notify(&self, notice: &NMHDR, lparam: LPARAM) -> bool {
+        self.visible.get() && self.dashboard.notify(notice, lparam)
+    }
+
     pub(super) fn command(&self, id: usize, notification: u32) -> bool {
+        if self.dashboard.command(id, notification) {
+            return true;
+        }
         if !self.visible.get()
             || notification != 0
             || !matches!(
@@ -442,6 +479,7 @@ impl BarsPanel {
                     | OPEN_BROWSER
                     | CLOSE_BROWSER
                     | IMPORT_BROWSER
+                    | ACKNOWLEDGE
             )
         {
             return false;
@@ -528,6 +566,9 @@ impl BarsPanel {
                 Action::Confirm(code)
             }
             SEND if phase == Phase::Code => Action::SendCode,
+            ACKNOWLEDGE if self.has_records.get() && !self.grade_changes.borrow().is_empty() => {
+                Action::AcknowledgeGrades(self.grade_changes.borrow().clone())
+            }
             REFRESH
                 if matches!(
                     phase,
@@ -590,46 +631,14 @@ impl BarsPanel {
                 FRESHNESS,
                 &format!("{fresh}: {}", snapshot.fetched_moscow()),
             );
-            if self.displayed_at.replace(Some(snapshot.fetched_at_ms))
-                != Some(snapshot.fetched_at_ms)
-            {
-                self.set(RECORDS, &presentation(&snapshot));
-            }
+            self.dashboard.update(&snapshot, &view.grade_changes);
+            self.grade_changes.replace(view.grade_changes);
         } else {
             self.clear_private();
         }
         self.position();
         self.sync_controls();
     }
-}
-
-fn presentation(snapshot: &AcademicSnapshot) -> String {
-    let mut text = format!(
-        "{} · {}\r\n{}\r\n",
-        snapshot.name, snapshot.group, snapshot.semester
-    );
-    for discipline in &snapshot.disciplines {
-        if text.len() > 25_000 {
-            break;
-        }
-        let _ = write!(
-            text,
-            "\r\n{} · {}\r\n",
-            discipline.name, discipline.assessment
-        );
-        for activity in &discipline.activities {
-            if text.len() > 25_000 {
-                break;
-            }
-            let _ = write!(
-                text,
-                "{}: {}\r\n",
-                activity.name,
-                activity.mark_and_date.as_deref().unwrap_or("нет оценки")
-            );
-        }
-    }
-    text
 }
 
 #[cfg(test)]
@@ -703,6 +712,7 @@ mod tests {
                             phase,
                             status: "Проверка синтетического интерфейса",
                             cached: None,
+                            grade_changes: Vec::new(),
                             browser_cookies: None,
                             can_use_password: true,
                             storage_warning: false,
@@ -748,6 +758,7 @@ mod tests {
                     phase: Phase::SignIn,
                     status: "Устаревший ответ",
                     cached: None,
+                    grade_changes: Vec::new(),
                     browser_cookies: None,
                     can_use_password: false,
                     storage_warning: false,

@@ -4,9 +4,13 @@ pub use browser::{
     BROWSER_START, BrowserCapture, BrowserExtraction, BrowserNext, browser_can_capture,
     browser_navigation_allowed, browser_origin_allowed,
 };
+mod changes;
+pub use changes::{GradeChange, GradeChangeTracker, grade_changes_caption};
 mod diagnostics;
+pub mod forecast;
 mod html;
 mod http;
+pub mod reports;
 
 use DiagnosticKind::{Http, Operation, Verification};
 use DiagnosticStage::{
