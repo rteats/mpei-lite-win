@@ -791,9 +791,15 @@ function Test-BarsWebView {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         [void][DesktopSmoke]::Send($open, 0x00F5)
         $status = [DesktopSmoke]::GetDlgItem($window, 320)
-        [void](Wait-Until {
-            [DesktopSmoke]::ReadText($status) -eq 'WebView2 synthetic fixture loaded.'
-        } 'WebView2 did not load the offline fixture' -TimeoutMs 32000)
+        try {
+            [void](Wait-Until {
+                if ($app.HasExited) { throw 'Application exited during WebView2 startup.' }
+                [DesktopSmoke]::ReadText($status) -eq 'WebView2 synthetic fixture loaded.'
+            } 'WebView2 did not load the offline fixture' -TimeoutMs 32000)
+        } catch {
+            Write-Host ('WebView2 last status: ' + [DesktopSmoke]::ReadText($status))
+            throw
+        }
         $timer.Stop()
         $active = Snapshot-WebViewTree
         Assert ($active.webview_processes -gt 0) 'Fixture did not use a WebView2 process'

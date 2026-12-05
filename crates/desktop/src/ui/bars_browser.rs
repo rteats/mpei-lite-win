@@ -292,9 +292,13 @@ impl BarsBrowser {
             wv.add_WebResourceRequested(
                 &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                     let args = args.ok_or_else(Error::empty)?;
-                    if policy.upgrade().is_none_or(|view| view.terminal.get())
-                        || !browser_origin_allowed(&request_uri(&args.Request()?)?)
-                    {
+                    let uri = request_uri(&args.Request()?)?;
+                    let allowed = policy.upgrade().is_some_and(|view| {
+                        !view.terminal.get()
+                            && (browser_origin_allowed(&uri)
+                                || (view.fixture && uri == "about:blank"))
+                    });
+                    if !allowed {
                         let response = env.CreateWebResourceResponse(
                             None,
                             403,
@@ -385,6 +389,37 @@ impl BarsBrowser {
             ctrl.SetBounds(self.rect.get())?;
             ctrl.SetIsVisible(true)?;
             if self.fixture {
+                self.set_status("WebView2 controller ready; rendering offline fixture.");
+                let view = Rc::downgrade(self);
+                wv.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(
+                    &DOMContentLoadedEventHandler::create(Box::new(move |sender, _| {
+                        if let Some(wv) = sender {
+                            let view = view.clone();
+                            let done = ExecuteScriptCompletedHandler::create(Box::new(
+                                move |hr, result| {
+                                    if let Some(view) = view.upgrade()
+                                        && !view.terminal.get()
+                                        && hr.is_ok()
+                                        && result == "true"
+                                    {
+                                        view.deadline.set(None);
+                                        view.set_status("WebView2 synthetic fixture loaded.");
+                                    }
+                                    Ok(())
+                                },
+                            ));
+                            wv.ExecuteScript(
+                                PCWSTR(
+                                    wide("document.title === 'BARS synthetic offline fixture'")
+                                        .as_ptr(),
+                                ),
+                                &done,
+                            )?;
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
                 wv.NavigateToString(PCWSTR(wide("<!doctype html><title>BARS synthetic offline fixture</title><p>BARS synthetic offline fixture</p>").as_ptr()))
             } else {
                 wv.Navigate(PCWSTR(wide(BROWSER_START).as_ptr()))
@@ -401,6 +436,9 @@ impl BarsBrowser {
             let mut id = 0;
             args.NavigationId(&mut id)?;
             if self.terminal.get() || id != self.nav_id.get() {
+                return Ok(());
+            }
+            if self.fixture {
                 return Ok(());
             }
             self.deadline.set(None);
@@ -433,10 +471,6 @@ impl BarsBrowser {
                     429 => LIMITED,
                     _ => BAD_PAGE,
                 });
-                return Ok(());
-            }
-            if self.fixture {
-                self.set_status("WebView2 synthetic fixture loaded.");
                 return Ok(());
             }
             if !browser_navigation_allowed(&uri) {
