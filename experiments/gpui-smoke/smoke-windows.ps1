@@ -1,0 +1,360 @@
+# Run from an unlocked interactive Windows desktop (do not use the mouse or
+# keyboard during the brief synthetic interaction). No admin or live data.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Executable,
+    [string]$BaselineExecutable,
+    [string]$OutputDirectory = 'gpui-windows-evidence',
+    [string]$Title = 'MPEI GPUI Feasibility',
+    [ValidateRange(1, 25)][int]$Samples = 5,
+    [ValidateRange(1, 30)][int]$IdleSeconds = 2,
+    [ValidateRange(0, 480)][int]$ExpectedDpi = 0,
+    [switch]$NoScreenshots
+)
+
+$ErrorActionPreference = 'Stop'
+if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitProcess) {
+    throw 'This smoke needs 64-bit PowerShell on an interactive Windows desktop.'
+}
+if (![Environment]::UserInteractive) { throw 'No interactive Windows desktop.' }
+$gpuiPath = (Resolve-Path -LiteralPath $Executable).ProviderPath
+$baselinePath = if ($BaselineExecutable) { (Resolve-Path -LiteralPath $BaselineExecutable).ProviderPath }
+$evidence = (New-Item -Path $OutputDirectory -ItemType Directory -Force).FullName
+$scratch = (New-Item -Path (Join-Path ([IO.Path]::GetTempPath()) "mpei-gpui-$([Guid]::NewGuid())") -ItemType Directory).FullName
+
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public static class GpuiSmoke {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo { public int Size; public Rect Full, Work; public uint Flags; }
+    // SendInput has a union; these offsets include the x64 ABI alignment.
+    [StructLayout(LayoutKind.Explicit, Size=40)]
+    private struct Input {
+        [FieldOffset(0)] public uint Type;
+        [FieldOffset(8)] public ushort Key;
+        [FieldOffset(12)] public uint KeyFlags;
+        [FieldOffset(20)] public uint MouseFlags;
+    }
+    private delegate bool EnumCallback(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumCallback callback, IntPtr param);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int limit);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder text, int limit);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd, ref Point p);
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern bool GetMonitorInfo(IntPtr handle, ref MonitorInfo info);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll", SetLastError=true)] private static extern bool MoveWindow(IntPtr hwnd, int x, int y, int w, int h, bool repaint);
+    [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(uint pid);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint caller, uint other, bool attach);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll", SetLastError=true)] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point p);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll", SetLastError=true)] private static extern uint SendInput(uint count, Input[] inputs, int inputSize);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
+    [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+
+    public static IntPtr Find(int processId, string title, string windowClass) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate (IntPtr hwnd, IntPtr ignored) {
+            uint owner;
+            GetWindowThreadProcessId(hwnd, out owner);
+            if ((processId != 0 && owner != processId) || !IsWindowVisible(hwnd)) return true;
+            StringBuilder buffer = new StringBuilder(256);
+            if (!String.IsNullOrEmpty(title) && (GetWindowText(hwnd, buffer, buffer.Capacity) == 0 || buffer.ToString() != title)) return true;
+            buffer.Clear();
+            if (!String.IsNullOrEmpty(windowClass) && (GetClassName(hwnd, buffer, buffer.Capacity) == 0 || buffer.ToString() != windowClass)) return true;
+            found = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    private static IntPtr PhysicalCoordinates() {
+        IntPtr prior = SetThreadDpiAwarenessContext(new IntPtr(-4)); // Per-monitor aware v2
+        if (prior == IntPtr.Zero) throw new InvalidOperationException("Cannot select physical desktop coordinates.");
+        return prior;
+    }
+    public static Rect ScreenClient(IntPtr hwnd) {
+        IntPtr prior = PhysicalCoordinates();
+        try {
+            Rect r;
+            Point top = new Point();
+            if (!GetClientRect(hwnd, out r) || !ClientToScreen(hwnd, ref top))
+                throw new InvalidOperationException("Cannot locate the client rectangle.");
+            return new Rect { Left=top.X, Top=top.Y, Right=top.X+r.Right, Bottom=top.Y+r.Bottom };
+        } finally { SetThreadDpiAwarenessContext(prior); }
+    }
+    public static Rect WorkArea(IntPtr hwnd) {
+        IntPtr prior = PhysicalCoordinates();
+        try {
+            MonitorInfo bounds = new MonitorInfo();
+            bounds.Size = Marshal.SizeOf(typeof(MonitorInfo));
+            if (!GetMonitorInfo(MonitorFromWindow(hwnd, 2), ref bounds))
+                throw new InvalidOperationException("Cannot locate the window's display.");
+            return bounds.Work;
+        } finally { SetThreadDpiAwarenessContext(prior); }
+    }
+    public static void Place(IntPtr hwnd, int logicalWidth, int logicalHeight) {
+        IntPtr prior = PhysicalCoordinates();
+        try {
+            Rect outer, client;
+            if (!GetWindowRect(hwnd, out outer) || !GetClientRect(hwnd, out client))
+                throw new InvalidOperationException("Cannot resize the client rectangle.");
+            int dpi = (int)GetDpiForWindow(hwnd);
+            int w = logicalWidth == 0 ? outer.Right-outer.Left : logicalWidth*dpi/96 + outer.Right-outer.Left-client.Right;
+            int h = logicalHeight == 0 ? outer.Bottom-outer.Top : logicalHeight*dpi/96 + outer.Bottom-outer.Top-client.Bottom;
+            Rect work = WorkArea(hwnd);
+            int x = work.Left + Math.Max(0, (work.Right-work.Left-w)/2);
+            int y = work.Top + Math.Max(0, (work.Bottom-work.Top-h)/2);
+            if (!MoveWindow(hwnd, x, y, w, h, true)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        } finally { SetThreadDpiAwarenessContext(prior); }
+    }
+    public static void BringFront(IntPtr hwnd, uint processId) {
+        if (GetForegroundWindow() == hwnd) return;
+        AllowSetForegroundWindow(processId);
+        SetForegroundWindow(hwnd);
+        if (GetForegroundWindow() == hwnd) return;
+        uint owner;
+        uint foreground = GetWindowThreadProcessId(GetForegroundWindow(), out owner);
+        uint caller = GetCurrentThreadId();
+        bool attached = foreground != 0 && foreground != caller && AttachThreadInput(caller, foreground, true);
+        try { SetForegroundWindow(hwnd); }
+        finally { if (attached) AttachThreadInput(caller, foreground, false); }
+        for (int i=0; i<10 && GetForegroundWindow()!=hwnd; i++) Thread.Sleep(20);
+        RequireForeground(hwnd);
+    }
+    public static void RequireForeground(IntPtr hwnd) {
+        if (GetForegroundWindow() != hwnd)
+            throw new InvalidOperationException("The synthetic window is not foreground; input was not sent.");
+    }
+    public static void Click(IntPtr hwnd, int x, int y) {
+        RequireForeground(hwnd);
+        IntPtr prior = PhysicalCoordinates();
+        try {
+            Rect r = ScreenClient(hwnd);
+            int dpi = (int)GetDpiForWindow(hwnd);
+            Point p = new Point { X=r.Left+x*dpi/96, Y=r.Top+y*dpi/96 };
+            if (p.X >= r.Right || p.Y >= r.Bottom || GetAncestor(WindowFromPoint(p), 2) != hwnd)
+                throw new InvalidOperationException("The synthetic click target is occluded or outside the window.");
+            if (!SetCursorPos(p.X, p.Y)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            Send(new Input { Type=0, MouseFlags=2 }, new Input { Type=0, MouseFlags=4 });
+        } finally { SetThreadDpiAwarenessContext(prior); }
+    }
+    public static void Key(IntPtr hwnd, ushort key) {
+        RequireForeground(hwnd);
+        Send(new Input { Type=1, Key=key }, new Input { Type=1, Key=key, KeyFlags=2 });
+    }
+    private static void Send(Input first, Input second) {
+        if (SendInput(2, new Input[] { first, second }, Marshal.SizeOf(typeof(Input))) != 2)
+            throw new InvalidOperationException("Win32 rejected SendInput; check desktop, focus and process integrity level.");
+    }
+}
+'@
+
+if (!$NoScreenshots) { Add-Type -AssemblyName System.Drawing }
+
+function Read-Trace([string]$Path) {
+    # The renderer may append as we poll; consume complete lines only.
+    if (!(Test-Path -LiteralPath $Path)) { return }
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try {
+        $reader = [IO.StreamReader]::new($stream)
+        try {
+            $lines = $reader.ReadToEnd() -split "\n"
+            for ($i = 0; $i -lt $lines.Count - 1; $i++) { $lines[$i].Trim() }
+        } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
+function Wait-Smoke($Process, [scriptblock]$Condition, [string]$Failure, [int]$TimeoutMs = 20000) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($Process.HasExited) { throw "$Failure The program exited with code $($Process.ExitCode)." }
+        $result = & $Condition
+        if ($result) { return $result }
+        Start-Sleep -Milliseconds 10
+    } while ($timer.ElapsedMilliseconds -lt $TimeoutMs)
+    throw $Failure
+}
+
+function Save-Capture([IntPtr]$Hwnd, [string]$Path, [int[]]$ExpectedRgb) {
+    if ($NoScreenshots) { return }
+    [GpuiSmoke]::RequireForeground($Hwnd)
+    $rect = [GpuiSmoke]::ScreenClient($Hwnd)
+    $area = [GpuiSmoke]::WorkArea($Hwnd)
+    if ($rect.Left -lt $area.Left -or $rect.Top -lt $area.Top -or $rect.Right -gt $area.Right -or $rect.Bottom -gt $area.Bottom) {
+        throw 'Client exceeds monitor work area. Increase the desktop resolution or rerun with -NoScreenshots.'
+    }
+    $dpi = [GpuiSmoke]::GetDpiForWindow($Hwnd)
+    $swatchX = [int](130 * $dpi / 96)
+    $swatchY = [int](235 * $dpi / 96)
+    $bitmap = [Drawing.Bitmap]::new(($rect.Right - $rect.Left), ($rect.Bottom - $rect.Top))
+    try {
+        $canvas = [Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                [GpuiSmoke]::RequireForeground($Hwnd)
+                [void][GpuiSmoke]::DwmFlush()
+                $canvas.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
+                $color = $bitmap.GetPixel($swatchX, $swatchY)
+                # Compare the middle of the solid GPUI state swatch, allowing
+                # a small tolerance for desktop compositing and color handling.
+                $matched = [math]::Abs([int]$color.R - $ExpectedRgb[0]) -le 6 -and
+                    [math]::Abs([int]$color.G - $ExpectedRgb[1]) -le 6 -and
+                    [math]::Abs([int]$color.B - $ExpectedRgb[2]) -le 6
+                if (!$matched) { Start-Sleep -Milliseconds 25 }
+            } while (!$matched -and $timer.ElapsedMilliseconds -lt 4000)
+        } finally { $canvas.Dispose() }
+        $bitmap.Save($Path, [Drawing.Imaging.ImageFormat]::Png)
+        if (!$matched) { throw "Expected visible GPUI state at ($swatchX,$swatchY), got RGB ($($color.R),$($color.G),$($color.B)): $Path" }
+    } finally { $bitmap.Dispose() }
+}
+
+function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
+    $prefix = Join-Path $evidence "$Kind-$Trial"
+    $trace = "$prefix.trace"
+    if (Test-Path -LiteralPath $trace) { Remove-Item -LiteralPath $trace }
+    $info = [Diagnostics.ProcessStartInfo]::new($Exe)
+    $info.UseShellExecute = $false
+    $info.WorkingDirectory = Split-Path -Parent $Exe
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.EnvironmentVariables['LOCALAPPDATA'] = (New-Item -ItemType Directory -Path (Join-Path $scratch "$Kind-$Trial")).FullName
+    if ($Kind -eq 'gpui') {
+        $info.EnvironmentVariables['MPEI_GPUI_TRACE'] = $trace
+    } else {
+        [void]$info.EnvironmentVariables.Remove('MPEI_GPUI_TRACE')
+        [void]$info.EnvironmentVariables.Remove('MPEI_WEBVIEW_SYNTHETIC')
+        if ([GpuiSmoke]::Find(0, $null, 'MPEI.Lite.Win.Main') -ne [IntPtr]::Zero) {
+            throw 'Close your existing MPEI Lite Win instance before running the baseline.'
+        }
+    }
+
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $proc = [Diagnostics.Process]::Start($info)
+    if (!$proc) { throw "Could not start $Kind trial $Trial." }
+    $stdout = $proc.StandardOutput.ReadToEndAsync()
+    $stderr = $proc.StandardError.ReadToEndAsync()
+    $hwnd = [IntPtr]::Zero
+    try {
+        $hwnd = Wait-Smoke $proc {
+            $window = if ($Kind -eq 'gpui') {
+                [GpuiSmoke]::Find($proc.Id, $Title, $null)
+            } else {
+                [GpuiSmoke]::Find($proc.Id, $null, 'MPEI.Lite.Win.Main')
+            }
+            if ($window -ne [IntPtr]::Zero) { $window }
+        } "$Kind never showed its own window."
+        $windowMs = [math]::Round($timer.Elapsed.TotalMilliseconds, 2)
+        $renderMs = $null
+        if ($Kind -eq 'gpui') {
+            [void](Wait-Smoke $proc { @(Read-Trace $trace) -match '^render\s+[1-9]\d*(?:\.\d+)?\s+[1-9]\d*(?:\.\d+)?$' } 'No real GPUI render event.')
+            $renderMs = [math]::Round($timer.Elapsed.TotalMilliseconds, 2)
+        }
+        $dpi = [GpuiSmoke]::GetDpiForWindow($hwnd)
+        if ($ExpectedDpi -ne 0 -and $ExpectedDpi -ne $dpi) {
+            throw "Expected $ExpectedDpi DPI; $Kind window reported $dpi."
+        }
+        $idle = [Diagnostics.Stopwatch]::StartNew()
+        $cpuStart = $proc.TotalProcessorTime.TotalMilliseconds
+        Start-Sleep -Seconds $IdleSeconds
+        $proc.Refresh()
+        if ($proc.HasExited) { throw "$Kind exited before the idle measurement completed." }
+        $cpu = $proc.TotalProcessorTime.TotalMilliseconds - $cpuStart
+        $work = [GpuiSmoke]::WorkArea($hwnd)
+        $metrics = [ordered]@{
+            trial = $Trial
+            dpi = $dpi
+            monitor_work_area_px = @(($work.Right - $work.Left), ($work.Bottom - $work.Top))
+            startup_to_visible_window_ms = $windowMs
+            startup_to_render_trace_ms = $renderMs
+            idle_wall_ms = [math]::Round($idle.Elapsed.TotalMilliseconds, 2)
+            idle_cpu_ms = [math]::Round($cpu, 2)
+            working_set_bytes = $proc.WorkingSet64
+            private_committed_bytes = $proc.PrivateMemorySize64
+        }
+        if ($Kind -eq 'gpui' -and $Trial -eq 1) {
+            [GpuiSmoke]::Place($hwnd, 0, 0)
+            [GpuiSmoke]::BringFront($hwnd, $proc.Id)
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-before.png') @(0x42, 0x60, 0xB8)
+            [GpuiSmoke]::Click($hwnd, 110, 112)
+            [void](Wait-Smoke $proc { @(Read-Trace $trace) -match '^click\s+1$' } 'The real mouse click did not reach GPUI.')
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-clicked.png') @(0x19, 0x75, 0x57)
+            [GpuiSmoke]::Key($hwnd, 0x4B) # K virtual key; no Shift
+            [void](Wait-Smoke $proc { @(Read-Trace $trace) -cmatch '^key\s+k$' } 'The real K key did not reach GPUI; use an English keyboard layout.')
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-keyboard.png') @(0xAE, 0x5E, 0x19)
+            [GpuiSmoke]::Place($hwnd, 760, 510)
+            [void](Wait-Smoke $proc {
+                foreach ($line in @(Read-Trace $trace)) {
+                    if ($line -match '^render\s+([0-9.]+)\s+([0-9.]+)$' -and
+                        [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) -ge 750 -and
+                        [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture) -ge 500) { return $true }
+                }
+            } 'GPUI did not render a resized layout of at least 750 by 500.')
+            $final = [GpuiSmoke]::ScreenClient($hwnd)
+            $metrics['resized_client_px'] = @(($final.Right - $final.Left), ($final.Bottom - $final.Top))
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-after.png') @(0xAE, 0x5E, 0x19)
+        }
+        $metrics
+    } finally {
+        if (!$proc.HasExited) {
+            if ($hwnd -ne [IntPtr]::Zero) {
+                [void][GpuiSmoke]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
+            }
+            if (!$proc.WaitForExit(5000)) { $proc.Kill(); $proc.WaitForExit() }
+        }
+        [IO.File]::WriteAllText("$prefix.stdout.log", $stdout.GetAwaiter().GetResult())
+        [IO.File]::WriteAllText("$prefix.stderr.log", $stderr.GetAwaiter().GetResult())
+        $proc.Dispose()
+    }
+}
+
+try {
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem
+    $video = @(Get-CimInstance -ClassName Win32_VideoController | Select-Object Name, DriverVersion, VideoProcessor)
+    $info = [ordered]@{
+        platform = [ordered]@{
+            os = $os.Caption
+            version = $os.Version
+            build = $os.BuildNumber
+            os_architecture = $os.OSArchitecture
+            server = ($os.ProductType -ne 1)
+            runner_image = $env:ImageOS
+            runner_image_version = $env:ImageVersion
+            video_adapters_reported_by_wmi = $video
+        }
+        caveat = 'Windows Server runner results do not establish Windows 10 desktop compatibility or laptop performance. The adapter list does not prove which GPU/backend GPUI selected.'
+        sampling = 'Sequential launches with normal OS caching and empty isolated app data; first launch may be colder. Visible window is shared across executables; the render trace is GPUI-only. Memory counters are process-only, not GPU memory.'
+        gpui_release_exe_bytes = (Get-Item -LiteralPath $gpuiPath).Length
+        baseline_release_exe_bytes = if ($baselinePath) { (Get-Item -LiteralPath $baselinePath).Length } else { $null }
+        gpui = @()
+        baseline = @()
+    }
+    $metricsPath = Join-Path $evidence 'windows-metrics.json'
+    for ($i = 1; $i -le $Samples; $i++) {
+        $info.gpui += Measure-Launch $gpuiPath gpui $i
+        if ($baselinePath) { $info.baseline += Measure-Launch $baselinePath baseline $i }
+        $info | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $metricsPath -Encoding UTF8
+    }
+    Get-Content -LiteralPath $metricsPath -Raw
+} finally {
+    Remove-Item -LiteralPath $scratch -Recurse -Force
+}

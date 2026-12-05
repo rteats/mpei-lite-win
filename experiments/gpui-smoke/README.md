@@ -1,0 +1,70 @@
+# Issue #18: disposable GPUI feasibility app
+
+This independent Cargo workspace contains only a synthetic counter, keyboard
+input echo and viewport indicator. It does not import the MPEI core, open a
+BARS/browser session, read production files, or change the Windows release.
+See [ADR 0009](../../docs/adr/0009-gpui-shared-presentation.md). Production work
+waits for #5 acceptance and review of this evidence.
+
+## Pin and known build caveat
+
+- Exact published package `gpui = "=0.2.2"`; Cargo.lock pins its package
+  checksum and transitive graph. The crate's source archive identifies
+  `69e2130295c2649963eb639fc70b4f2ee8ea1624` as its VCS origin and marks it
+  dirty. Do not equate that checkout with the published artifact.
+- GPUI declares [Apache 2.0](https://docs.rs/crate/gpui/0.2.2/source/Cargo.toml.orig).
+  This is feasibility, not clearance for distribution: validate third-party
+  notices, licenses and baked assets before adopting this graph for release.
+- An unrestricted resolution compiled `xattr 0.2.3` against `libc 0.2.191`
+  and failed on Linux because the old xattr still names the removed Linux
+  ENOATTR alias. This lock preserves `libc 0.2.189` and `mio 1.2.4`, which
+  does not require the newer libc. This is a spike workaround, not a reason
+  to ship old transitive versions indefinitely. Related:
+  [libc ENOATTR discussion](https://github.com/rust-lang/libc/issues/1356).
+- This experiment's release flags use thin LTO and symbol stripping; the
+  size comparison is against the accepted app's own release profile.
+
+## Repeat the GUI test
+
+From the repository root on x64 Linux (Ubuntu 24.04 in CI):
+
+```sh
+cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked
+bash experiments/gpui-smoke/smoke-linux.sh \
+  experiments/gpui-smoke/target/release/mpei-gpui-smoke gpui-evidence-linux
+```
+
+Install the packages listed in [the workflow](../../.github/workflows/gpui-feasibility.yml).
+The harness starts a dedicated Xvfb display, selects the Mesa lavapipe Vulkan
+ICD, sends real X11 mouse and keyboard events, resizes the window, captures
+the rendered client pixels and checks the expected visual states. It also
+asserts synthetic event traces. Do not use the existing-display mode on a
+personal desktop. Selenium and model-only tests would not validate this
+rendering/input path.
+
+From an unlocked, interactive x64 Windows desktop:
+
+```powershell
+cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked
+./experiments/gpui-smoke/smoke-windows.ps1 `
+  -Executable experiments/gpui-smoke/target/release/mpei-gpui-smoke.exe `
+  -OutputDirectory gpui-evidence-windows
+```
+
+Pass `-BaselineExecutable path/to/accepted/mpei-lite-win.exe` to measure the
+accepted Win32 shell on the same host. The baseline uses isolated temporary
+application data. Leave the input devices alone during the brief synthetic
+interaction; the script moves the pointer, sends a key and resizes its window.
+Captured images and traces contain only synthetic data. Optionally require
+a DPI with `-ExpectedDpi 96` or `-ExpectedDpi 192`. A script launched without
+an interactive desktop cannot supply screenshot evidence.
+
+## What this proves, and what it does not
+
+Linux success proves the **virtual display + GPUI renderer + input automation**
+path, not cross-platform parity of the finished app. The hosted Windows job
+runs on Server 2022, not Windows 10 22H2 or Windows 11 desktop. It is an
+independent runtime check and overhead comparison, not client OS
+certification. Run the same script on Windows 10 22H2 x64 and Windows 11 x64
+before rollout, then check WebView2, DPAPI, Windows DPI/accessibility, IME,
+tray/lifecycle and physical GPU behavior during the actual migration.

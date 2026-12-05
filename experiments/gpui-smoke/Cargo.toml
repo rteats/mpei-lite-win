@@ -1,0 +1,19 @@
+[package]
+name = "mpei-gpui-smoke"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Deliberately outside the production workspace and lockfile.
+[workspace]
+resolver = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["x11"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

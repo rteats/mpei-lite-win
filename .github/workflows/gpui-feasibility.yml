@@ -1,0 +1,74 @@
+name: GPUI feasibility
+on:
+  pull_request:
+    paths:
+      - experiments/gpui-smoke/**
+      - .github/workflows/gpui-feasibility.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Linux display and software Vulkan support
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth xdotool x11-utils imagemagick vulkan-tools mesa-vulkan-drivers fonts-dejavu-core \
+            pkg-config libx11-dev libxcb1-dev libx11-xcb-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev
+      - name: Build locked synthetic release
+        run: |
+          rustup show active-toolchain
+          cargo fmt --manifest-path experiments/gpui-smoke/Cargo.toml -- --check
+          cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked
+      - name: Drive real X11 input and inspect rendered pixels
+        run: >-
+          bash experiments/gpui-smoke/smoke-linux.sh
+          experiments/gpui-smoke/target/release/mpei-gpui-smoke
+          gpui-evidence-linux
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: gpui-linux-evidence
+          path: gpui-evidence-linux/
+          if-no-files-found: warn
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build synthetic GPUI app and accepted Win32 baseline
+        shell: powershell
+        run: |
+          rustup show active-toolchain
+          cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Drive hosted Windows window and measure the baseline
+        shell: powershell
+        run: |
+          ./experiments/gpui-smoke/smoke-windows.ps1 `
+            -Executable experiments/gpui-smoke/target/release/mpei-gpui-smoke.exe `
+            -BaselineExecutable target/release/mpei-lite-win.exe `
+            -OutputDirectory gpui-evidence-windows
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: gpui-windows-evidence
+          path: |
+            gpui-evidence-windows/
+            experiments/gpui-smoke/target/release/mpei-gpui-smoke.exe
+          if-no-files-found: warn
