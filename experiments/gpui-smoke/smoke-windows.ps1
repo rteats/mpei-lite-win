@@ -9,10 +9,12 @@ param(
     [ValidateRange(1, 25)][int]$Samples = 5,
     [ValidateRange(1, 30)][int]$IdleSeconds = 2,
     [ValidateRange(0, 480)][int]$ExpectedDpi = 0,
+    [switch]$Schedule,
     [switch]$NoScreenshots
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Schedule) { $Title = 'MPEI GPUI Schedule' }
 if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitProcess) {
     throw 'This smoke needs 64-bit PowerShell on an interactive Windows desktop.'
 }
@@ -324,7 +326,11 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
         $windowMs = [math]::Round($timer.Elapsed.TotalMilliseconds, 2)
         $renderMs = $null
         if ($Kind -eq 'gpui') {
-            [void](Wait-Smoke $proc { @(Read-Trace $trace) -match '^render\s+[1-9]\d*(?:\.\d+)?\s+[1-9]\d*(?:\.\d+)?$' } 'No real GPUI render event.')
+            [void](Wait-Smoke $proc {
+                $line = Last-Trace $trace 'render '
+                if ($Schedule) { $line -match '^render [1-9]\d* [1-9]\d* (compact|wide)$' }
+                else { $line -match '^render\s+[1-9]\d*(?:\.\d+)?\s+[1-9]\d*(?:\.\d+)?$' }
+            } 'No real GPUI render event.')
             $renderMs = [math]::Round($timer.Elapsed.TotalMilliseconds, 2)
         }
         $dpi = [GpuiSmoke]::GetDpiForWindow($hwnd)
@@ -350,7 +356,21 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
             private_working_set_bytes = [GpuiSmoke]::PrivateWorkingSet($proc.Handle)
             private_committed_bytes = $proc.PrivateMemorySize64
         }
-        if ($Kind -eq 'gpui' -and $Trial -eq 1) {
+        if ($Kind -eq 'gpui' -and $Trial -eq 1 -and $Schedule) {
+            [GpuiSmoke]::BringFront($hwnd, $proc.Id)
+            [GpuiSmoke]::Key($hwnd, 0x22) # Page Down
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'state ') -eq 'state schedule 2026-10-12 none closed' } 'Page Down did not advance the timetable.')
+            [GpuiSmoke]::Key($hwnd, 0x24) # Home
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'state ') -eq 'state schedule 2026-10-05 none closed' } 'Home did not restore the synthetic current week.')
+            [GpuiSmoke]::Key($hwnd, 0x28) # Down selects the first populated slot
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'state ') -eq 'state schedule 2026-10-05 1:09:05 closed' } 'Down did not select the first populated slot.')
+            [GpuiSmoke]::Key($hwnd, 0x0D) # Return opens its details
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'state ') -like 'state schedule 2026-10-05 1:09:05 *' -and (Last-Trace $trace 'state ') -notlike '* closed' } 'Enter did not open the selected lesson.')
+            [GpuiSmoke]::ControlKey($hwnd, 0x32, $false)
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'state ') -like 'state bars 2026-10-05 1:09:05 *' } 'Ctrl+2 did not switch service.')
+            [GpuiSmoke]::ControlKey($hwnd, 0x31, $false)
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'state ') -like 'state schedule 2026-10-05 1:09:05 *' -and (Last-Trace $trace 'state ') -notlike '* closed' } 'Ctrl+1 did not restore the lesson.')
+        } elseif ($Kind -eq 'gpui' -and $Trial -eq 1) {
             [GpuiSmoke]::Place($hwnd, 0, 0)
             [GpuiSmoke]::BringFront($hwnd, $proc.Id)
             Save-Capture $hwnd (Join-Path $evidence 'gpui-before.png') @(0x42, 0x60, 0xB8) 0

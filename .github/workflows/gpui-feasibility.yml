@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - experiments/gpui-smoke/**
+      - crates/core/**
       - .github/workflows/gpui-feasibility.yml
   workflow_dispatch:
 
@@ -10,6 +11,18 @@ permissions:
   contents: read
 
 jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Audit the independent GPUI lockfile
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit --file experiments/gpui-smoke/Cargo.lock --deny yanked
+
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -22,24 +35,33 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             xvfb xauth xdotool x11-utils imagemagick vulkan-tools mesa-vulkan-drivers fonts-dejavu-core \
-            pkg-config libx11-dev libxcb1-dev libx11-xcb-dev \
+            pkg-config libssl-dev libx11-dev libxcb1-dev libx11-xcb-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev
       - name: Build locked synthetic release
         run: |
           rustup show active-toolchain
-          cargo fmt --manifest-path experiments/gpui-smoke/Cargo.toml -- --check
+          cargo fmt --manifest-path experiments/gpui-smoke/Cargo.toml --all -- --check
+          cargo test --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked
+          cargo clippy --manifest-path experiments/gpui-smoke/Cargo.toml --release --all-targets --locked -- -D warnings
           cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked
       - name: Drive real X11 input and inspect rendered pixels
         run: >-
           bash experiments/gpui-smoke/smoke-linux.sh
           experiments/gpui-smoke/target/release/mpei-gpui-smoke
           gpui-evidence-linux
+      - name: Drive the fixture timetable under X11
+        run: >-
+          bash experiments/gpui-smoke/smoke-linux.sh --schedule
+          experiments/gpui-smoke/target/release/mpei-gpui-schedule
+          gpui-evidence-schedule-linux
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: gpui-linux-evidence
-          path: gpui-evidence-linux/
+          path: |
+            gpui-evidence-linux/
+            gpui-evidence-schedule-linux/
           if-no-files-found: warn
 
   windows:
@@ -64,11 +86,20 @@ jobs:
             -Executable experiments/gpui-smoke/target/release/mpei-gpui-smoke.exe `
             -BaselineExecutable target/release/mpei-lite-win.exe `
             -OutputDirectory gpui-evidence-windows
+      - name: Smoke-test the fixture timetable on the hosted Windows desktop
+        shell: powershell
+        run: |
+          ./experiments/gpui-smoke/smoke-windows.ps1 `
+            -Executable experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe `
+            -Schedule -Samples 1 -NoScreenshots `
+            -OutputDirectory gpui-evidence-schedule-windows
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: gpui-windows-evidence
           path: |
             gpui-evidence-windows/
+            gpui-evidence-schedule-windows/
+            experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe
             experiments/gpui-smoke/target/release/mpei-gpui-smoke.exe
           if-no-files-found: warn

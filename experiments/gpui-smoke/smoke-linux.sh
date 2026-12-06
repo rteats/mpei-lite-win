@@ -1,24 +1,35 @@
 #!/usr/bin/env bash
-# Run only against the synthetic issue #18 demo. A fresh server is the default;
+# Run only against the synthetic issue #18 or #20 app. A fresh server is the default;
 # --existing-display is for a dedicated virtual display created by the caller.
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [--existing-display] /path/to/gpui-smoke /path/to/evidence" >&2
+    echo "Usage: $0 [--schedule] [--existing-display] /path/to/app /path/to/evidence" >&2
     exit 2
 }
 
+mode=()
+title='MPEI GPUI Feasibility'
+if [[ ${1:-} == --schedule ]]; then
+    mode=(--schedule)
+    title='MPEI GPUI Schedule'
+    shift
+fi
 if [[ ${1:-} != --existing-display ]]; then
     [[ $# == 2 ]] || usage
     exec xvfb-run -a -e /dev/stderr -s "-screen 0 1280x800x24 -nolisten tcp" \
-        "$0" --existing-display "$@"
+        "$0" "${mode[@]}" --existing-display "$@"
 fi
 shift
 [[ $# == 2 && -x "$1" && -n ${DISPLAY:-} ]] || usage
 app=$(realpath "$1")
 mkdir -p "$2"
 out=$(realpath "$2")
-rm -f -- "$out"/{01-initial,02-clicked,03-keyboard,04-resized,04-bars,05-bars-clicked,06-mail,07-schedule-return,08-mail-reverse,09-schedule-direct,10-mail-direct,11-bars-mouse,12-schedule-restored,13-resized,14-compact-again,last-frame-on-failure}.png
+if (( ${#mode[@]} )); then
+    rm -f -- "$out"/{schedule-*,last-frame-on-failure}.png
+else
+    rm -f -- "$out"/{01-initial,02-clicked,03-keyboard,04-resized,04-bars,05-bars-clicked,06-mail,07-schedule-return,08-mail-reverse,09-schedule-direct,10-mail-direct,11-bars-mouse,12-schedule-restored,13-resized,14-compact-again,last-frame-on-failure}.png
+fi
 
 for command in xdotool xdpyinfo import identify convert vulkaninfo timeout; do
     command -v "$command" >/dev/null || { echo "Missing command: $command" >&2; exit 1; }
@@ -58,7 +69,9 @@ grep -q -E 'deviceType + = PHYSICAL_DEVICE_TYPE_CPU' "$out/vulkan.log"
 grep -q -E 'deviceName + = llvmpipe' "$out/vulkan.log"
 
 export MPEI_GPUI_TRACE="$out/events.log"
+rm -f -- "$out/linux-metrics.txt"
 : >"$MPEI_GPUI_TRACE"
+started_ms=$(date +%s%3N)
 "$app" >"$out/app.log" 2>&1 &
 pid=$!
 
@@ -79,9 +92,18 @@ wait_for() {
     done
 }
 
+record_first_frame() {
+    local frame_ms=$(( $(date +%s%3N) - started_ms ))
+    {
+        printf 'release_binary_bytes=%s\n' "$(stat -c %s "$app")"
+        printf 'launch_to_first_verified_frame_ms=%s\n' "$frame_ms"
+        printf 'process_rss_at_first_frame_kib=%s\n' "$(ps -o rss= -p "$pid" | tr -d ' ')"
+    } | tee "$out/linux-metrics.txt"
+}
+
 window() {
     local ids
-    ids=$(xdotool search --onlyvisible --name '^MPEI GPUI Feasibility$') || return 1
+    ids=$(xdotool search --onlyvisible --name "^$title\$") || return 1
     [[ $ids != *$'\n'* ]] || return 1
     wid=$ids
 }
@@ -127,8 +149,15 @@ painted() {
 
 wait_for "visible GPUI window" window
 timeout 5s xdotool windowfocus --sync "$wid"
+if (( ${#mode[@]} )); then
+    # shellcheck source=./smoke-schedule-x11.sh
+    source "$(dirname -- "$0")/smoke-schedule-x11.sh"
+    run_schedule_scenario
+    exit 0
+fi
 wait_for "initial UI render" render_at_least 560 360
 wait_for "initial indicator pixels" painted 4260b8 3b4b6a 0 01-initial.png 560 360
+record_first_frame
 
 xdotool mousemove --window "$wid" 110 112 click 1
 wait_for "native mouse click" trace_line 'click 1'
