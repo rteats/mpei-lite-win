@@ -1,10 +1,10 @@
 use mpei_core::schedule::{
-    Lesson, MoscowScheduleTime, ScheduleWeek, Target, TargetType, TimetableDirection, WeekStart,
+    Lesson, MoscowScheduleTime, ScheduleWeek, Target, TimetableDirection, WeekStart,
     next_timetable_slot, parse_week, timetable_rows,
 };
 use time::OffsetDateTime;
 
-const FIXTURE: &[u8] = include_bytes!("../../fixtures/weekly-schedule.json");
+pub const FIXTURE: &[u8] = include_bytes!("../../fixtures/weekly-schedule.json");
 pub type Slot = (usize, usize);
 
 pub struct Row {
@@ -35,20 +35,19 @@ pub enum Detail {
 
 impl FixtureSchedule {
     /// Build immutable synthetic weeks and rows before starting the event loop.
+    #[cfg(test)]
     pub fn load() -> Self {
+        Self::for_target(super::search::targets()[0].clone(), FIXTURE)
+    }
+
+    pub fn for_target(target: Target, data: &[u8]) -> Self {
         // Sunday 22:30 UTC is Monday 01:30 in Moscow.
         let instant =
             OffsetDateTime::from_unix_timestamp(1_791_153_000).expect("fixed fixture instant");
         let today = WeekStart::at_moscow(instant);
-        let target = Target {
-            id: 1,
-            name: "ТЕСТ-01".into(),
-            description: String::new(),
-            kind: TargetType::Group,
-        };
         let weeks = [-1, 0, 1].map(|offset| {
             let monday = today.offset(offset).expect("fixture week");
-            let snapshot = parse_week(FIXTURE, target.clone(), monday, 0).expect("synthetic week");
+            let snapshot = parse_week(data, target.clone(), monday, 0).expect("synthetic week");
             let rows = timetable_rows(&snapshot)
                 .into_iter()
                 .map(|row| Row {

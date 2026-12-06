@@ -150,3 +150,23 @@ The hosted Windows Schedule smoke checks window launch, week/slot keyboard
 navigation and tab restoration; Linux supplies the screenshot/pixel evidence.
 The Windows 10/11 desktop, DPI, IME, accessibility and physical-GPU gates
 remain separate. No changes are made to Win32, the release, or the #5 gate.
+
+## Issue #22: fixture target search
+
+The Schedule binary now starts in an unauthenticated search. Type ТЕСТ-01,
+a mixed-script equivalent, or Т-206; select a group, lecturer, or room with
+Up/Down and Enter or by clicking. Ctrl+F (or the timetable's search button)
+returns to the same query, filter and highlighted result. Escape returns
+to the existing timetable when one has been opened. A different target
+starts on its own current fixture week and clears the old lesson selection.
+
+A small embedded index supplies immediate results. Core search ranking and
+request tokens are shared with Win32. The fake worker is deterministic:
+unfiltered requests are slower than filtered requests, lecturer requests
+report an error, and group ТЕСТ-02 is only discovered after a successful
+response. Nothing contacts the university, reads credentials or persists
+the search profile. The X11 script checks editable input including a
+mixed Cyrillic/Latin query, out-of-order completion, empty and offline
+results, selection and compact/wide restoration before replaying the
+original timetable scenarios. Hosted Windows checks ASCII search and
+timetable navigation; client input/IME and accessibility remain unverified.

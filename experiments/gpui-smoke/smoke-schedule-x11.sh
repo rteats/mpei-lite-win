@@ -29,16 +29,91 @@ schedule_frame() {
     printf 'Timetable screenshot %s: %s, %s independent color samples\n' "$label" "$resolution" "$#"
 }
 
+search_state() {
+    [[ $(grep '^search ' "$MPEI_GPUI_TRACE" | tail -n 1) == "search $1" ]]
+}
+
+run_search_scenario() {
+    # Give the first-run view a quick, red-capable check against the old app.
+    wait_for "first-run search editor and filters" schedule_frame search-01-first-run 800 740 \
+        100,139,182338 65,185,365782 70,260,101827
+    wait_for "first-run without a selected target" search_state 'schedule open all idle "" []'
+    record_first_frame
+
+    xdotool key --clearmodifiers U0422 E C U0422 minus 0 1
+    wait_for "mixed-script local group before fake completion" search_state 'schedule open all searching "ТECТ-01" [ТЕСТ-01]'
+    wait_for "debounced query dispatched" trace_line 'dispatch all "ТECТ-01"'
+    # Select a different filter while the first fake result is in flight.
+    schedule_click 335 197
+    wait_for "room filter finishes first" trace_line 'completion auditorium true "ТECТ-01"'
+    wait_for "superseded search is rejected" trace_line 'completion all false "ТECТ-01"'
+    wait_for "filtered empty state not overwritten" search_state 'schedule open auditorium empty "ТECТ-01" []'
+    wait_for "empty result screen and selected room filter" schedule_frame search-02-empty 800 740 \
+        336,190,365782 90,280,101827
+
+    xdotool key --clearmodifiers ctrl+a
+    xdotool type --clearmodifiers 'T-206'
+    wait_for "local room and settled result" search_state 'schedule open auditorium ready "T-206" [Т-206]'
+    wait_for "visible selected room result" schedule_frame search-03-room 800 740 \
+        90,265,245d67 336,190,365782
+    schedule_click 104 270
+    wait_for "mouse opens the auditorium target" trace_line 'target auditorium Т-206'
+    xdotool key --clearmodifiers Down Return
+    wait_for "room has its own lesson, not the group fixture" schedule_state 'schedule 2026-10-05 2:13:45 Стендовые измерения'
+    wait_for "room timetable selection screenshot" schedule_frame search-04-room-week 800 740 \
+        280,309,245d67 96,218,101827
+
+    xdotool key --clearmodifiers ctrl+f ctrl+2 ctrl+Tab ctrl+1
+    wait_for "search input and filter preserved across service tabs" search_state 'schedule open auditorium ready "T-206" [Т-206]'
+    timeout 5s xdotool windowmove "$wid" 12 12
+    xdotool windowsize --sync "$wid" 1150 740
+    wait_for "search retained at wide size" schedule_render '1150 740 wide'
+    wait_for "wide search frame" schedule_frame search-05-wide 1150 740 \
+        270,139,182338 260,265,245d67
+    xdotool windowsize --sync "$wid" 800 740
+    wait_for "compact search restored" schedule_render '800 740 compact'
+    wait_for "compact search frame" schedule_frame search-06-compact 800 740 \
+        90,265,245d67 336,190,365782
+    xdotool key --clearmodifiers Escape
+    wait_for "returning without changing target keeps lesson open" schedule_state 'schedule 2026-10-05 2:13:45 Стендовые измерения'
+
+    xdotool key --clearmodifiers ctrl+f
+    schedule_click 215 197
+    xdotool key --clearmodifiers ctrl+a
+    xdotool type --clearmodifiers '2'
+    wait_for "fake search error preserves local lecturer" search_state 'schedule open lecturer error "2" [Учебный преподаватель 2]'
+    wait_for "error and local result visible together" schedule_frame search-07-error 800 740 \
+        208,190,365782 90,265,245d67
+    xdotool key --clearmodifiers ctrl+a
+    xdotool type --clearmodifiers 'zzzzzzz'
+    wait_for "explicit search error with no local result" search_state 'schedule open lecturer error "zzzzzzz" []'
+    wait_for "full error with no result visible" schedule_frame search-08-error-empty 800 740 \
+        208,190,365782 90,265,101827
+
+    schedule_click 118 197
+    xdotool key --clearmodifiers ctrl+a
+    xdotool type --clearmodifiers 'TECT'
+    wait_for "remote discovery extends the ranked local list" search_state 'schedule open group ready "TECT" [ТЕСТ-01|ТЕСТ-02]'
+    xdotool key --clearmodifiers Down
+    wait_for "Down highlights the second target" schedule_frame search-09-keyboard-result 800 740 \
+        100,266,182338 100,322,245d67
+    xdotool key --clearmodifiers Return
+    wait_for "Enter opens the second group" trace_line 'target group ТЕСТ-02'
+    xdotool key --clearmodifiers Down Return
+    wait_for "second group has a different timetable" schedule_state 'schedule 2026-10-05 2:15:35 Термодинамика'
+    xdotool key --clearmodifiers ctrl+f Up Return
+    wait_for "returning to search retains highlighted target and Up selects the first" trace_line 'target group ТЕСТ-01'
+}
+
 run_schedule_scenario() {
     local current=2026-10-05 next=2026-10-12 previous=2026-09-28
     wait_for "compact layout" schedule_render '800 740 compact'
+    run_search_scenario
     wait_for "fixed Moscow week" schedule_state "schedule $current none closed"
     # Pixel coordinates are in the client. Check the visible late, off-slot
     # and Sunday cells, empty center grid, and the current-day column header.
     wait_for "weekly grid and current day pixels" schedule_frame 01-initial 800 740 \
         96,171,264664 96,218,243b55 777,266,243b55 420,315,101827 186,555,243b55
-    record_first_frame
-
     timeout 5s xdotool windowsize --sync "$wid" 680 500
     wait_for "minimum viewport" schedule_render '680 500 compact'
     wait_for "late lesson not yet visible at minimum height" schedule_frame 12-min-before 680 500 \
@@ -126,5 +201,5 @@ run_schedule_scenario() {
     wait_for "normal window shutdown" closed
     wait "$pid"
     pid=
-    printf 'Linux GPUI Schedule passed (real X11 input, fixture weeks, details, tab state, resize and screenshots).\n'
+    printf 'Linux GPUI Schedule passed (real X11 search, fixture weeks, details, tab state, resize and screenshots).\n'
 }

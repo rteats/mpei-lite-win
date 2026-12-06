@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run only against the synthetic issue #18 or #20 app. A fresh server is the default;
+# Run only against the synthetic GPUI experiment. A fresh server is the default;
 # --existing-display is for a dedicated virtual display created by the caller.
 set -euo pipefail
 
