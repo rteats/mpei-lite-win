@@ -358,6 +358,12 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
         }
         if ($Kind -eq 'gpui' -and $Trial -eq 1 -and $Schedule) {
             [GpuiSmoke]::BringFront($hwnd, $proc.Id)
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'search ') -like 'search schedule open all idle *' } 'The synthetic Schedule did not start in search.')
+            [GpuiSmoke]::Key($hwnd, 0x30) # 0
+            [GpuiSmoke]::Key($hwnd, 0x31) # 1
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'search ') -like 'search schedule open all ready "01"*' } 'The search editor did not find the fixture group.')
+            [GpuiSmoke]::Key($hwnd, 0x0D) # Return opens the group timetable
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'state ') -eq 'state schedule 2026-10-05 none closed' } 'Return did not open the fixture group.')
             [GpuiSmoke]::Key($hwnd, 0x22) # Page Down
             [void](Wait-Smoke $proc { (Last-Trace $trace 'state ') -eq 'state schedule 2026-10-12 none closed' } 'Page Down did not advance the timetable.')
             [GpuiSmoke]::Key($hwnd, 0x24) # Home

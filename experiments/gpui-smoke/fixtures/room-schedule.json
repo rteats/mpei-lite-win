@@ -1,0 +1,5 @@
+[
+  {"date":"2026.09.29","beginLesson":"13:45","endLesson":"15:20","discipline":"Введение: Стендовые измерения","kindOfWork":"пр","auditorium":"Т-206","lecturer":"Учебный преподаватель 2","group":"ТЕСТ-01"},
+  {"date":"2026.10.06","beginLesson":"13:45","endLesson":"15:20","discipline":"Стендовые измерения","kindOfWork":"пр","auditorium":"Т-206","lecturer":"Учебный преподаватель 2","group":"ТЕСТ-01"},
+  {"date":"2026.10.13","beginLesson":"13:45","endLesson":"15:20","discipline":"Продолжение: Стендовые измерения","kindOfWork":"пр","auditorium":"Т-206","lecturer":"Учебный преподаватель 2","group":"ТЕСТ-01"}
+]

@@ -1,15 +1,23 @@
 //! Isolated, synthetic GPUI timetable. No production service or storage adapter.
+#[path = "../schedule/input.rs"]
+mod input;
 #[path = "../schedule/model.rs"]
 mod model;
+#[path = "../schedule/search.rs"]
+mod search;
 
 use gpui::{
-    App, Application, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle,
-    Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    App, Application, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent,
+    ScrollHandle, Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    prelude::*, px, rgb, size,
 };
+use input::QueryInput;
 use model::{Detail, FixtureSchedule, Slot};
-use mpei_core::schedule::{Lesson, ScheduleProfile, TimetableDirection};
-use std::io::Write;
+use mpei_core::schedule::{
+    Lesson, SearchRequest, Target, TargetKey, TargetType, TimetableDirection,
+};
 use std::sync::mpsc::{Sender, channel};
+use std::{collections::HashMap, io::Write, time::Duration};
 
 const TITLE: &str = "MPEI GPUI Schedule";
 const TABS: [(&str, &str); 3] = [
@@ -30,7 +38,11 @@ const TODAY: u32 = 0x264664;
 
 struct Timetable {
     schedule: FixtureSchedule,
-    profile: ScheduleProfile,
+    fixtures: HashMap<TargetKey, FixtureSchedule>,
+    search: search::Search,
+    query: Entity<QueryInput>,
+    search_open: bool,
+    debounce: Option<Task<()>>,
     focus: FocusHandle,
     trace: Option<Sender<String>>,
     active: usize,
@@ -70,8 +82,13 @@ impl Timetable {
     }
 
     fn changed(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window);
+        if self.search_open && self.active == 0 {
+            self.query.read(cx).focus.focus(window);
+        } else {
+            self.focus.focus(window);
+        }
         self.trace_state();
+        self.trace_search();
         cx.notify();
     }
 
@@ -101,6 +118,11 @@ impl Timetable {
                 ("tab", true) => Some((self.active + TABS.len() - 1) % TABS.len()),
                 _ => None,
             };
+            if key == "f" && !mods.shift && self.active == 0 {
+                self.open_search(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             if let Some(index) = index {
                 self.select_tab(index);
                 self.changed(window, cx);
@@ -112,6 +134,25 @@ impl Timetable {
             return;
         }
         if self.active != 0 {
+            return;
+        }
+        if self.search_open {
+            match key {
+                "up" => self.search.move_highlight(-1),
+                "down" => self.search.move_highlight(1),
+                "enter" => {
+                    if let Some(target) = self.search.selected_result() {
+                        self.open_target(target, window, cx);
+                    }
+                }
+                "escape" if self.search.profile.selected().is_some() => {
+                    self.search_open = false;
+                    self.reveal_slot = true;
+                }
+                _ => return,
+            }
+            self.changed(window, cx);
+            cx.stop_propagation();
             return;
         }
         match key {
@@ -134,6 +175,234 @@ impl Timetable {
         }
         self.changed(window, cx);
         cx.stop_propagation();
+    }
+
+    fn trace_search(&self) {
+        let kind = self.search.kind.map_or("all", TargetType::api_name);
+        let status = if self.search.state.search_pending() {
+            "searching"
+        } else if self.search.offline {
+            "error"
+        } else if self.search.query.trim().is_empty() {
+            "idle"
+        } else if self.search.state.search_results().is_empty() {
+            "empty"
+        } else {
+            "ready"
+        };
+        let choices = self
+            .search
+            .state
+            .search_results()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+        self.trace(format_args!(
+            "search {} {} {kind} {status} {:?} [{choices}]",
+            TABS[self.active].0,
+            if self.search_open { "open" } else { "closed" },
+            self.search.query
+        ));
+    }
+
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = true;
+        self.changed(window, cx);
+    }
+
+    fn query_changed(&mut self, input: Entity<QueryInput>, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = input.read(cx).committed()
+            && self.search.query != text
+        {
+            self.search.query = text.to_owned();
+            self.begin_search(SearchRequest::TYPING_DEBOUNCE, cx);
+        }
+    }
+
+    fn begin_search(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        // Dropping the task cancels a superseded debounce. Once dispatched,
+        // fake work can complete out of order; only core may accept a token.
+        self.debounce.take();
+        if let Some(request) = self.search.begin() {
+            let executor = cx.background_executor().clone();
+            self.debounce = Some(cx.spawn(async move |this, cx| {
+                executor.timer(delay).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.trace(format_args!(
+                        "dispatch {} {:?}",
+                        request.kind.map_or("all", TargetType::api_name),
+                        request.query
+                    ));
+                    let executor = cx.background_executor().clone();
+                    let work = executor.clone().spawn(async move {
+                        executor.timer(search::delay(&request)).await;
+                        let result = search::respond(&request);
+                        (request, result)
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let (request, result) = work.await;
+                        let _ = this.update(cx, |this, cx| {
+                            let query = request.query.clone();
+                            let kind = request.kind.map_or("all", TargetType::api_name);
+                            let accepted = this.search.finish(request, result);
+                            this.trace(format_args!("completion {kind} {accepted} {query:?}"));
+                            if accepted {
+                                this.trace_search();
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                });
+            }));
+        }
+        self.trace_search();
+        cx.notify();
+    }
+
+    fn open_target(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.schedule.week().snapshot.target.key();
+        let wanted = target.key();
+        if current != wanted {
+            let Some(mut next) = self.fixtures.remove(&wanted) else {
+                return;
+            };
+            next.show_week(1);
+            next.selected = None;
+            next.detail = Detail::Closed;
+            self.fixtures
+                .insert(current, std::mem::replace(&mut self.schedule, next));
+            self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        self.search.highlighted = Some(wanted);
+        self.search.profile.select(target.clone());
+        self.search_open = false;
+        self.reveal_slot = true;
+        self.trace(format_args!(
+            "target {} {}",
+            target.kind.api_name(),
+            target.name
+        ));
+        self.changed(window, cx);
+    }
+
+    fn search_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let status = if self.search.state.search_pending() {
+            "Ищем расписания…"
+        } else if self.search.state.search_error().is_some() {
+            "Поиск недоступен. Измените запрос или выберите другой тип."
+        } else if self.search.offline {
+            "Поиск недоступен. Показаны результаты из локального списка."
+        } else if self.search.query.trim().is_empty() {
+            "Введите название или код. Например, ТЕСТ-01 или Т-206."
+        } else if self.search.state.search_results().is_empty() {
+            "Ничего не найдено."
+        } else {
+            "↑ ↓ выбрать   ·   Enter открыть"
+        };
+        div()
+            .id("target-search")
+            .flex()
+            .flex_col()
+            .items_center()
+            .size_full()
+            .overflow_y_scroll()
+            .p(px(20.))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(680.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Найти расписание"),
+                            )
+                            .when(self.search.profile.selected().is_some(), |line| {
+                                line.child(
+                                    button("back-to-timetable", "К расписанию", true).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.search_open = false;
+                                            this.reveal_slot = true;
+                                            this.changed(window, cx);
+                                        }),
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(self.query.clone())
+                    .child(
+                        div().flex().gap(px(6.)).children(
+                            [
+                                (None, "Все"),
+                                (Some(TargetType::Group), "Группы"),
+                                (Some(TargetType::Lecturer), "Преподаватели"),
+                                (Some(TargetType::Room), "Аудитории"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (kind, name))| {
+                                button(("search-filter", i), name, true)
+                                    .when(self.search.kind == kind, |b| b.bg(rgb(TAB_ACTIVE)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.search.kind = kind;
+                                        this.query.read(cx).focus.focus(window);
+                                        this.begin_search(Duration::ZERO, cx);
+                                    }))
+                            }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(if self.search.offline { 0xffc28c } else { MUTED }))
+                            .child(status),
+                    )
+                    .children(
+                        self.search
+                            .state
+                            .search_results()
+                            .iter()
+                            .cloned()
+                            .enumerate()
+                            .map(|(i, target)| {
+                                let active = self.search.highlighted == Some(target.key());
+                                div()
+                                    .id(("search-result", i))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .h(px(45.))
+                                    .px(px(12.))
+                                    .bg(rgb(if active { SELECTED } else { PANEL }))
+                                    .hover(|style| style.bg(rgb(0x415879)))
+                                    .child(div().text_size(px(16.)).child(target.name.clone()))
+                                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(
+                                        match target.kind {
+                                            TargetType::Group => "Группа",
+                                            TargetType::Lecturer => "Преподаватель",
+                                            TargetType::Room => "Аудитория",
+                                            TargetType::Person => "Персона",
+                                        },
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_target(target.clone(), window, cx)
+                                    }))
+                            }),
+                    ),
+            )
     }
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> Div {
@@ -298,7 +567,7 @@ impl Timetable {
         let name = if wide || lesson.name.chars().count() <= 13 {
             lesson.name.clone()
         } else {
-            self.profile.compact_subject(&lesson.name)
+            self.search.profile.compact_subject(&lesson.name)
         };
         let more = lessons.len().saturating_sub(1);
         let selected = self.schedule.selected == Some(slot);
@@ -595,7 +864,9 @@ impl Render for Timetable {
                     )
                     .child(self.tab_bar(cx)),
             )
-            .child(
+            .child(if self.active == 0 && self.search_open {
+                self.search_view(cx).flex_1().min_h_0().into_any_element()
+            } else {
                 div()
                     .id("service-content")
                     .flex_1()
@@ -613,9 +884,23 @@ impl Render for Timetable {
                             .child(self.week_bar(cx))
                             .child(
                                 div()
+                                    .flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .h(px(18.))
                                     .text_size(px(12.))
                                     .text_color(rgb(MUTED))
-                                    .child("ТЕСТ-01 · Московское время"),
+                                    .child(format!(
+                                        "{} · Московское время",
+                                        self.schedule.week().snapshot.target.name
+                                    ))
+                                    .child(
+                                        button("open-search", "Поиск · Ctrl+F", true)
+                                            .h(px(18.))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_search(window, cx)
+                                            })),
+                                    ),
                             )
                             .child(self.grid(wide, reveal, cx));
                         div()
@@ -633,14 +918,18 @@ impl Render for Timetable {
                             "{} · не входит в этот эксперимент",
                             TABS[self.active].1
                         ))
-                    }),
-            )
+                    })
+                    .into_any_element()
+            })
     }
 }
 
 fn main() {
     // Parse the bounded embedded data before starting the GPUI event loop.
-    let schedule = FixtureSchedule::load();
+    let mut fixtures = search::timetables();
+    let schedule = fixtures
+        .remove(&search::targets()[0].key())
+        .expect("primary fixture");
     // Only the harness enables tracing; keep file I/O off the UI thread.
     let (trace, writer) = if let Some(path) = std::env::var_os("MPEI_GPUI_TRACE") {
         let mut file = std::fs::File::create(path).expect("open fixture trace");
@@ -678,10 +967,17 @@ fn main() {
                 }
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
-                    focus.focus(window);
+                    let query = cx.new(QueryInput::new);
+                    query.read(cx).focus.focus(window);
+                    cx.observe_in(&query, window, Timetable::query_changed)
+                        .detach();
                     let app = Timetable {
                         schedule,
-                        profile: ScheduleProfile::default(),
+                        fixtures,
+                        search: search::Search::new(),
+                        query,
+                        search_open: true,
+                        debounce: None,
                         focus,
                         trace,
                         active: 0,
@@ -689,7 +985,7 @@ fn main() {
                         scroll: ScrollHandle::new(),
                         reveal_slot: false,
                     };
-                    app.trace_state();
+                    app.trace_search();
                     app
                 })
             },
