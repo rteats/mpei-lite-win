@@ -8,6 +8,10 @@ publish = false
 [workspace]
 resolver = "3"
 
+[dependencies]
+mpei-core = { path = "../../crates/core" }
+time = "0.3"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui = { version = "=0.2.2", default-features = false, features = ["x11"] }
 

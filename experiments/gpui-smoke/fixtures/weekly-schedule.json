@@ -1,0 +1,13 @@
+[
+  {"date":"2026.09.28","beginLesson":"09:20","endLesson":"10:55","discipline":"Вводное занятие","kindOfWork":"лек","auditorium":"Т-101","lecturer":"Учебный преподаватель 1","group":"ТЕСТ-01"},
+  {"date":"2026.10.05","beginLesson":"09:05","endLesson":"10:10","discipline":"Вне сетки","kindOfWork":"пр","auditorium":"Т-102","group":"ТЕСТ-01"},
+  {"date":"2026.10.05","beginLesson":"20:30","endLesson":"21:55","discipline":"Алгебра","kindOfWork":"лек","auditorium":"Т-101","lecturer":"Учебный преподаватель 1","group":"ТЕСТ-01"},
+  {"date":"2026.10.05","beginLesson":"20:30","endLesson":"21:55","discipline":"Эксперимент","kindOfWork":"лб","auditorium":"Т-206","lecturer":"Учебный преподаватель 2","group":"ТЕСТ-01","subGroup":"Подгруппа 2"},
+  {"date":"2026.10.06","beginLesson":"09:20","endLesson":"10:55","discipline":"Схемы","kindOfWork":"пр","auditorium":"Т-103","group":"ТЕСТ-01"},
+  {"date":"2026.10.07","beginLesson":"11:10","endLesson":"12:45","discipline":"Механика","kindOfWork":"лек","auditorium":"Т-104","group":"ТЕСТ-01"},
+  {"date":"2026.10.08","beginLesson":"13:45","endLesson":"15:20","discipline":"Физика","kindOfWork":"лб","auditorium":"Т-105","group":"ТЕСТ-01"},
+  {"date":"2026.10.09","beginLesson":"15:35","endLesson":"17:10","discipline":"Геометрия","kindOfWork":"пр","auditorium":"Т-106","group":"ТЕСТ-01"},
+  {"date":"2026.10.10","beginLesson":"17:20","endLesson":"18:45","discipline":"Инженерия","kindOfWork":"лек","auditorium":"Т-107","group":"ТЕСТ-01"},
+  {"date":"2026.10.11","beginLesson":"09:20","endLesson":"10:55","discipline":"Практикум","kindOfWork":"пр","auditorium":"Т-108","group":"ТЕСТ-01"},
+  {"date":"2026.10.12","beginLesson":"11:10","endLesson":"12:45","discipline":"Моделирование","kindOfWork":"лб","auditorium":"Т-206","lecturer":"Учебный преподаватель 2","group":"ТЕСТ-01"}
+]
