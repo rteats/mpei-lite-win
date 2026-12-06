@@ -49,13 +49,13 @@ run_search_scenario() {
     wait_for "superseded search is rejected" trace_line 'completion all false "ТECТ-01"'
     wait_for "filtered empty state not overwritten" search_state 'schedule open auditorium empty "ТECТ-01" []'
     wait_for "empty result screen and selected room filter" schedule_frame search-02-empty 800 740 \
-        304,190,365782 90,280,101827
+        336,190,365782 90,280,101827
 
     xdotool key --clearmodifiers ctrl+a
     xdotool type --clearmodifiers 'T-206'
     wait_for "local room and settled result" search_state 'schedule open auditorium ready "T-206" [Т-206]'
     wait_for "visible selected room result" schedule_frame search-03-room 800 740 \
-        90,265,245d67 304,190,365782
+        90,265,245d67 336,190,365782
     schedule_click 104 270
     wait_for "mouse opens the auditorium target" trace_line 'target auditorium Т-206'
     xdotool key --clearmodifiers Down Return
@@ -73,7 +73,7 @@ run_search_scenario() {
     xdotool windowsize --sync "$wid" 800 740
     wait_for "compact search restored" schedule_render '800 740 compact'
     wait_for "compact search frame" schedule_frame search-06-compact 800 740 \
-        90,265,245d67 304,190,365782
+        90,265,245d67 336,190,365782
     xdotool key --clearmodifiers Escape
     wait_for "returning without changing target keeps lesson open" schedule_state 'schedule 2026-10-05 2:13:45 Стендовые измерения'
 
@@ -83,12 +83,12 @@ run_search_scenario() {
     xdotool type --clearmodifiers '2'
     wait_for "fake search error preserves local lecturer" search_state 'schedule open lecturer error "2" [Учебный преподаватель 2]'
     wait_for "error and local result visible together" schedule_frame search-07-error 800 740 \
-        186,190,365782 90,265,245d67
+        208,190,365782 90,265,245d67
     xdotool key --clearmodifiers ctrl+a
     xdotool type --clearmodifiers 'zzzzzzz'
     wait_for "explicit search error with no local result" search_state 'schedule open lecturer error "zzzzzzz" []'
     wait_for "full error with no result visible" schedule_frame search-08-error-empty 800 740 \
-        186,190,365782 90,265,101827
+        208,190,365782 90,265,101827
 
     schedule_click 118 197
     xdotool key --clearmodifiers ctrl+a

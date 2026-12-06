@@ -18,6 +18,13 @@ selects the second group from the keyboard, and replays all 16 earlier timetable
 frames. Moving the test window into the Xvfb screen before enlarging it corrected
 a clipped capture; the full-width window is required by the assertion.
 
+The first hosted [Linux run](https://github.com/rteats/mpei-lite-win/actions/runs/47671781583)
+retained [this correct empty-search frame](ci-filter-before.png), but the
+test sampled the neighboring filter: Ubuntu's font made the selected control
+start farther right than on Debian. The check now samples the overlapping
+interior of the selected controls on both runners. The state and screenshot
+assertions are unchanged in purpose; the runtime UI did not need a change.
+
 ## Reproduction
 
 ```sh
