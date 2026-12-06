@@ -18,7 +18,7 @@ shift
 app=$(realpath "$1")
 mkdir -p "$2"
 out=$(realpath "$2")
-rm -f -- "$out"/{01-initial,02-clicked,03-keyboard,04-resized}.png
+rm -f -- "$out"/{01-initial,02-clicked,03-keyboard,04-resized,04-bars,05-bars-clicked,06-mail,07-schedule-return,08-mail-reverse,09-schedule-direct,10-mail-direct,11-bars-mouse,12-schedule-restored,13-resized,14-compact-again,last-frame-on-failure}.png
 
 for command in xdotool xdpyinfo import identify convert vulkaninfo timeout; do
     command -v "$command" >/dev/null || { echo "Missing command: $command" >&2; exit 1; }
@@ -88,6 +88,15 @@ window() {
 trace_line() {
     grep -Fxq "$1" "$MPEI_GPUI_TRACE"
 }
+trace_count() {
+    [[ $(grep -Fxc "$1" "$MPEI_GPUI_TRACE") == "$2" ]]
+}
+latest_tab() {
+    [[ $(grep '^tab ' "$MPEI_GPUI_TRACE" | tail -n 1) == "$1" ]]
+}
+latest_render_is() {
+    [[ $(grep '^render ' "$MPEI_GPUI_TRACE" | tail -n 1) == "render $1 $2" ]]
+}
 render_at_least() {
     awk -v width="$1" -v height="$2" \
         '$1 == "render" && $2 >= width && $3 >= height { ok=1 } END { exit !ok }' "$MPEI_GPUI_TRACE"
@@ -98,43 +107,86 @@ pixel() {
     convert "$1" -alpha off -colorspace sRGB -depth 8 -format "%[hex:p{$2,$3}]" info:
 }
 painted() {
-    local rgb=$1 badge=$2 dest=$3 min_w=$4 min_h=$5 w h actual badge_actual
+    local rgb=$1 badge=$2 active=$3 dest=$4 min_w=$5 min_h=$6
+    local w h actual badge_actual index expected tab_actual
     timeout 5s import -silent -window "$wid" "$scratch/frame.png" 2>/dev/null || return 1
     read -r w h < <(identify -format '%w %h\n' "$scratch/frame.png") || return 1
     (( w >= min_w && h >= min_h )) || return 1
     actual=$(pixel "$scratch/frame.png" 65 235) || return 1
     badge_actual=$(pixel "$scratch/frame.png" "$((w - 43))" 49) || return 1
     [[ ${actual,,} == "$rgb" && ${badge_actual,,} == "$badge" ]] || return 1
+    for index in 0 1 2; do
+        expected=243650
+        if [[ $index == "$active" ]]; then expected=597cbe; fi
+        tab_actual=$(pixel "$scratch/frame.png" "$((248 + index * 100))" 130) || return 1
+        [[ ${tab_actual,,} == "$expected" ]] || return 1
+    done
     cp "$scratch/frame.png" "$out/$dest"
-    printf 'Screenshot %s: %sx%s, indicator #%s, layout #%s\n' "$dest" "$w" "$h" "$actual" "$badge_actual"
+    printf 'Screenshot %s: %sx%s, indicator #%s, layout #%s, active tab %s\n' "$dest" "$w" "$h" "$actual" "$badge_actual" "$active"
 }
 
 wait_for "visible GPUI window" window
 timeout 5s xdotool windowfocus --sync "$wid"
 wait_for "initial UI render" render_at_least 560 360
-wait_for "initial indicator pixels" painted 4260b8 3b4b6a 01-initial.png 560 360
+wait_for "initial indicator pixels" painted 4260b8 3b4b6a 0 01-initial.png 560 360
 
 xdotool mousemove --window "$wid" 110 112 click 1
 wait_for "native mouse click" trace_line 'click 1'
-wait_for "click indicator pixels" painted 197557 3b4b6a 02-clicked.png 560 360
+wait_for "click indicator pixels" painted 197557 3b4b6a 0 02-clicked.png 560 360
 
 xdotool key --clearmodifiers k
 wait_for "native keyboard input" trace_line 'key k'
-wait_for "keyboard indicator pixels" painted ae5e19 3b4b6a 03-keyboard.png 560 360
+wait_for "keyboard indicator pixels" painted ae5e19 3b4b6a 0 03-keyboard.png 560 360
+
+# Use only OS input and rendered pixels at the already-agreed UI seam.
+# Each selection must show the expected active tab AND the isolated tab state.
+xdotool key --clearmodifiers ctrl+2
+wait_for "Ctrl+2 selects BARS" latest_tab 'tab bars clicks 0 keys -'
+wait_for "BARS starts empty" painted 4260b8 3b4b6a 1 04-bars.png 560 360
+
+xdotool mousemove --window "$wid" 110 112 click 1
+wait_for "second independent click" trace_count 'click 1' 2
+wait_for "BARS counter changes" painted 197557 3b4b6a 1 05-bars-clicked.png 560 360
+
+xdotool key --clearmodifiers ctrl+Tab
+wait_for "Ctrl+Tab selects Mail" latest_tab 'tab mail clicks 0 keys -'
+wait_for "Mail starts empty" painted 4260b8 3b4b6a 2 06-mail.png 560 360
+
+xdotool key --clearmodifiers ctrl+Tab
+wait_for "Ctrl+Tab wraps to Schedule" latest_tab 'tab schedule clicks 1 keys k'
+wait_for "Schedule state restored" painted ae5e19 3b4b6a 0 07-schedule-return.png 560 360
+
+xdotool key --clearmodifiers ctrl+shift+Tab
+wait_for "Ctrl+Shift+Tab wraps to Mail" latest_tab 'tab mail clicks 0 keys -'
+wait_for "Mail selected in reverse" painted 4260b8 3b4b6a 2 08-mail-reverse.png 560 360
+
+xdotool key --clearmodifiers ctrl+1
+wait_for "Ctrl+1 selects Schedule" latest_tab 'tab schedule clicks 1 keys k'
+wait_for "Schedule direct selection" painted ae5e19 3b4b6a 0 09-schedule-direct.png 560 360
+
+xdotool key --clearmodifiers ctrl+3
+wait_for "Ctrl+3 selects Mail" latest_tab 'tab mail clicks 0 keys -'
+wait_for "Mail direct selection" painted 4260b8 3b4b6a 2 10-mail-direct.png 560 360
+
+xdotool mousemove --window "$wid" 387 112 click 1
+wait_for "Mouse selects BARS" latest_tab 'tab bars clicks 1 keys -'
+wait_for "BARS state restored" painted 197557 3b4b6a 1 11-bars-mouse.png 560 360
+
+xdotool key --clearmodifiers ctrl+1
+wait_for "Return to Schedule" latest_tab 'tab schedule clicks 1 keys k'
+wait_for "Schedule before resize" painted ae5e19 3b4b6a 0 12-schedule-restored.png 560 360
 
 timeout 5s xdotool windowsize --sync "$wid" 800 520
-wait_for "resized UI render" render_at_least 750 500
-wait_for "resized window pixels" painted ae5e19 76ad64 04-resized.png 750 500
+wait_for "resized UI render" latest_render_is 800 520
+wait_for "resized window pixels" painted ae5e19 76ad64 0 13-resized.png 800 520
 
-for stage in 02-clicked 03-keyboard 04-resized; do
-    if cmp -s "$out/01-initial.png" "$out/$stage.png"; then
-        echo "Screenshot did not change: $stage" >&2
-        exit 1
-    fi
-done
+timeout 5s xdotool windowsize --sync "$wid" 560 360
+wait_for "compact UI render again" latest_render_is 560 360
+wait_for "compact layout restores state" painted ae5e19 3b4b6a 0 14-compact-again.png 560 360
+
 xdotool key --clearmodifiers Escape
 closed() { ! kill -0 "$pid" 2>/dev/null; }
 wait_for "normal window shutdown" closed
 wait "$pid"
 pid=
-printf 'Linux GPUI X11 smoke passed (software Vulkan, click, keyboard, resize, screenshots).\n'
+printf 'Linux GPUI X11 smoke passed (software Vulkan, tab shortcuts, state retention, reversible resize, screenshots).\n'

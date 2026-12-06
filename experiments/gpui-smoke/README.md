@@ -1,8 +1,9 @@
 # Issue #18: disposable GPUI feasibility app
 
-This independent Cargo workspace contains only a synthetic counter, keyboard
-input echo and viewport indicator. It does not import the MPEI core, open a
-BARS/browser session, read production files, or change the Windows release.
+This independent Cargo workspace contains only synthetic per-tab counters,
+keyboard input echoes and a viewport indicator under three Russian service
+labels. It does not import the MPEI core, open a BARS/browser session, read
+production files, or change the Windows release.
 See [ADR 0009](../../docs/adr/0009-gpui-shared-presentation.md). Production work
 waits for #5 acceptance and review of this evidence.
 
@@ -44,6 +45,23 @@ rendering/input path. Focus the actual X11 window before asking for the
 first visible frame: on bare Xvfb without a window manager, the probe
 can receive a layout callback yet remain black while unfocused.
 The harness treats a trace without matching rendered pixels as failure.
+Both harnesses exercise the same synthetic presentation scenario:
+
+1. Schedule is selected by default; click the counter and type `k`.
+2. Ctrl+2 selects BARS with empty state; increment its own counter.
+3. Ctrl+Tab selects empty Mail, then wraps to Schedule with its original
+   counter and keyboard input restored.
+4. Ctrl+Shift+Tab wraps back to Mail; Ctrl+1 and Ctrl+3 select their
+   respective tabs; clicking BARS restores its independent counter.
+5. Return to Schedule, resize wide and then compact, checking visible layout,
+   selection and retained state after each transition.
+
+Each capture checks the state swatch, all three tab fills and the layout
+badge. The trace confirms synthetic event ordering. This checks shortcut
+delivery and in-memory state preservation, not actual Schedule/BARS/Mail
+functionality, accessibility semantics or Cyrillic input/IME. The Russian
+labels are static, not evidence that Cyrillic keyboard entry works.
+
 On the Debian 13 cloud host, Unix display sockets were unavailable in
 the sandbox; the isolated local trial used a loopback-only X11 connection
 with Xauthority authentication, Mesa 25.0.7 and llvmpipe. CI uses the
@@ -62,7 +80,8 @@ Pass `-BaselineExecutable path/to/accepted/mpei-lite-win.exe` to measure the
 accepted Win32 shell on the same host. The baseline uses isolated temporary
 application data. Leave the input devices alone during the brief synthetic
 interaction; the script moves the pointer, sends a key and resizes its window.
-Captured images and traces contain only synthetic data. Optionally require
+Captured images and traces contain only synthetic data. Use the English
+keyboard layout for the ASCII echo step. Optionally require
 a DPI with `-ExpectedDpi 96` or `-ExpectedDpi 192`. A script launched without
 an interactive desktop cannot supply screenshot evidence.
 
@@ -76,8 +95,10 @@ certification. Run the same script on Windows 10 22H2 x64 and Windows 11 x64
 before rollout, then check WebView2, DPAPI, Windows DPI/accessibility, IME,
 tray/lifecycle and physical GPU behavior during the actual migration.
 
-## Local evidence (Debian 13, x64)
+## Prior local evidence (Debian 13, x64)
 
+The following evidence predates the extended tab/navigation scenario, at
+`7f35fbe`; it verifies only the original counter, keyboard and resize probe.
 The release binary was 16,272,600 bytes. The local virtual display recorded
 `render 560 360`, `click 1`, `key k`, and `render 800 520`. All four
 screenshots passed pixel checks, including the wide-layout badge; the

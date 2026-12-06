@@ -7,12 +7,23 @@ use std::fs::File;
 use std::io::Write;
 
 const TITLE: &str = "MPEI GPUI Feasibility";
+const TABS: [(&str, &str); 3] = [
+    ("schedule", "Расписание"),
+    ("bars", "БАРС"),
+    ("mail", "Почта"),
+];
+
+#[derive(Default)]
+struct TabState {
+    clicks: u32,
+    typed: String,
+}
 
 struct Probe {
     focus: FocusHandle,
     trace: Option<File>,
-    clicks: u32,
-    typed: String,
+    active: usize,
+    tabs: [TabState; 3],
     viewport: (u32, u32),
 }
 
@@ -23,15 +34,50 @@ impl Probe {
         }
     }
 
+    fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window);
+        self.active = index;
+        let name = TABS[index].0;
+        let count = self.tabs[index].clicks;
+        let text = self.tabs[index].typed.clone();
+        let text = if text.is_empty() { "-" } else { &text };
+        self.event(format_args!("tab {name} clicks {count} keys {text}"));
+        cx.notify();
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key == "escape" {
+        let modifiers = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        if key == "escape" && !modifiers.modified() {
             window.remove_window();
             return;
         }
-        let key = event.keystroke.key.as_bytes();
-        if key.len() == 1 && key[0].is_ascii_lowercase() && self.typed.len() < 30 {
-            self.typed.push(key[0] as char);
-            let text = self.typed.clone();
+        // Exercise the agreed application shortcuts via real OS key events.
+        // This is a throwaway probe, not the production keymap.
+        if modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.function {
+            let index = match (key, modifiers.shift) {
+                ("1", false) => Some(0),
+                ("2", false) => Some(1),
+                ("3", false) => Some(2),
+                ("tab", false) => Some((self.active + 1) % TABS.len()),
+                ("tab", true) => Some((self.active + TABS.len() - 1) % TABS.len()),
+                _ => None,
+            };
+            if let Some(index) = index {
+                self.select(index, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let key = key.as_bytes();
+        let tab = &mut self.tabs[self.active];
+        if !modifiers.modified()
+            && key.len() == 1
+            && key[0].is_ascii_lowercase()
+            && tab.typed.len() < 30
+        {
+            tab.typed.push(key[0] as char);
+            let text = tab.typed.clone();
             self.event(format_args!("key {text}"));
             cx.notify();
         }
@@ -39,8 +85,9 @@ impl Probe {
 
     fn click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window);
-        self.clicks += 1;
-        let count = self.clicks;
+        let tab = &mut self.tabs[self.active];
+        tab.clicks += 1;
+        let count = tab.clicks;
         self.event(format_args!("click {count}"));
         cx.notify();
     }
@@ -55,14 +102,40 @@ impl Render for Probe {
             self.viewport = (width, height);
             self.event(format_args!("render {width} {height}"));
         }
-        let color = if !self.typed.is_empty() {
+        let tab = &self.tabs[self.active];
+        let color = if !tab.typed.is_empty() {
             0xae5e19
-        } else if self.clicks > 0 {
+        } else if tab.clicks > 0 {
             0x197557
         } else {
             0x4260b8
         };
         let wide = width >= 750;
+        let active = self.active;
+        let state_text = format!("Clicks: {}  |  Keys: {}", tab.clicks, tab.typed);
+        let tabs = TABS
+            .iter()
+            .enumerate()
+            .map(|(index, &(id, label))| {
+                div()
+                    .id(id)
+                    .absolute()
+                    .left(px(240.0 + index as f32 * 100.0))
+                    .top(px(89.0))
+                    .w(px(94.0))
+                    .h(px(50.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .bg(rgb(if index == active { 0x597cbe } else { 0x243650 }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select(index, window, cx);
+                    }))
+                    .child(label)
+            })
+            .collect::<Vec<_>>();
 
         div()
             .id("probe")
@@ -108,12 +181,13 @@ impl Render for Probe {
                     .on_click(cx.listener(|this, _, window, cx| this.click(window, cx)))
                     .child("Increment counter"),
             )
+            .children(tabs)
             .child(
                 div()
                     .absolute()
                     .left(px(28.0))
                     .top(px(159.0))
-                    .child(format!("Clicks: {}  |  Keys: {}", self.clicks, self.typed)),
+                    .child(state_text),
             )
             .child(
                 div()
@@ -181,8 +255,8 @@ fn main() {
                     Probe {
                         focus,
                         trace,
-                        clicks: 0,
-                        typed: String::new(),
+                        active: 0,
+                        tabs: Default::default(),
                         viewport: (0, 0),
                     }
                 })

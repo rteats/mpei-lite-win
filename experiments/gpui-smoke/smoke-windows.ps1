@@ -186,8 +186,19 @@ public static class GpuiSmoke {
         RequireForeground(hwnd);
         Send(new Input { Type=1, Key=key }, new Input { Type=1, Key=key, KeyFlags=2 });
     }
-    private static void Send(Input first, Input second) {
-        if (SendInput(2, new Input[] { first, second }, Marshal.SizeOf(typeof(Input))) != 2)
+    public static void ControlKey(IntPtr hwnd, ushort key, bool shift) {
+        RequireForeground(hwnd);
+        var inputs = new System.Collections.Generic.List<Input>();
+        inputs.Add(new Input { Type=1, Key=0x11 }); // Ctrl down
+        if (shift) inputs.Add(new Input { Type=1, Key=0x10 });
+        inputs.Add(new Input { Type=1, Key=key });
+        inputs.Add(new Input { Type=1, Key=key, KeyFlags=2 });
+        if (shift) inputs.Add(new Input { Type=1, Key=0x10, KeyFlags=2 });
+        inputs.Add(new Input { Type=1, Key=0x11, KeyFlags=2 });
+        Send(inputs.ToArray());
+    }
+    private static void Send(params Input[] inputs) {
+        if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Input))) != (uint)inputs.Length)
             throw new InvalidOperationException("Win32 rejected SendInput; check desktop, focus and process integrity level.");
     }
 }
@@ -219,7 +230,18 @@ function Wait-Smoke($Process, [scriptblock]$Condition, [string]$Failure, [int]$T
     throw $Failure
 }
 
-function Save-Capture([IntPtr]$Hwnd, [string]$Path, [int[]]$ExpectedRgb) {
+function Last-Trace([string]$Path, [string]$Prefix) {
+    Read-Trace $Path | Where-Object { $_.StartsWith($Prefix) } | Select-Object -Last 1
+}
+
+function Test-Pixel($Color, [int[]]$ExpectedRgb) {
+    # Tolerance accommodates minor desktop compositing/color differences.
+    return ([math]::Abs([int]$Color.R - $ExpectedRgb[0]) -le 6 -and
+        [math]::Abs([int]$Color.G - $ExpectedRgb[1]) -le 6 -and
+        [math]::Abs([int]$Color.B - $ExpectedRgb[2]) -le 6)
+}
+
+function Save-Capture([IntPtr]$Hwnd, [string]$Path, [int[]]$ExpectedRgb, [int]$ActiveTab, [bool]$Wide = $false) {
     if ($NoScreenshots) { return }
     [GpuiSmoke]::RequireForeground($Hwnd)
     $rect = [GpuiSmoke]::ScreenClient($Hwnd)
@@ -231,6 +253,10 @@ function Save-Capture([IntPtr]$Hwnd, [string]$Path, [int[]]$ExpectedRgb) {
     $swatchX = [int](130 * $dpi / 96)
     $swatchY = [int](235 * $dpi / 96)
     $bitmap = [Drawing.Bitmap]::new(($rect.Right - $rect.Left), ($rect.Bottom - $rect.Top))
+    $badgeX = $bitmap.Width - [int](43 * $dpi / 96)
+    $badgeY = [int](49 * $dpi / 96)
+    $tabY = [int](130 * $dpi / 96)
+    $expectedBadge = if ($Wide) { @(0x76, 0xAD, 0x64) } else { @(0x3B, 0x4B, 0x6A) }
     try {
         $canvas = [Drawing.Graphics]::FromImage($bitmap)
         try {
@@ -240,16 +266,19 @@ function Save-Capture([IntPtr]$Hwnd, [string]$Path, [int[]]$ExpectedRgb) {
                 [void][GpuiSmoke]::DwmFlush()
                 $canvas.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
                 $color = $bitmap.GetPixel($swatchX, $swatchY)
-                # Compare the middle of the solid GPUI state swatch, allowing
-                # a small tolerance for desktop compositing and color handling.
-                $matched = [math]::Abs([int]$color.R - $ExpectedRgb[0]) -le 6 -and
-                    [math]::Abs([int]$color.G - $ExpectedRgb[1]) -le 6 -and
-                    [math]::Abs([int]$color.B - $ExpectedRgb[2]) -le 6
+                $badge = $bitmap.GetPixel($badgeX, $badgeY)
+                $matched = (Test-Pixel $color $ExpectedRgb) -and (Test-Pixel $badge $expectedBadge)
+                for ($index = 0; $index -lt 3; $index++) {
+                    $tabX = [int]((248 + 100 * $index) * $dpi / 96)
+                    $tabColor = $bitmap.GetPixel($tabX, $tabY)
+                    $expectedTab = if ($index -eq $ActiveTab) { @(0x59, 0x7C, 0xBE) } else { @(0x24, 0x36, 0x50) }
+                    $matched = $matched -and (Test-Pixel $tabColor $expectedTab)
+                }
                 if (!$matched) { Start-Sleep -Milliseconds 25 }
             } while (!$matched -and $timer.ElapsedMilliseconds -lt 4000)
         } finally { $canvas.Dispose() }
         $bitmap.Save($Path, [Drawing.Imaging.ImageFormat]::Png)
-        if (!$matched) { throw "Expected visible GPUI state at ($swatchX,$swatchY), got RGB ($($color.R),$($color.G),$($color.B)): $Path" }
+        if (!$matched) { throw "Expected visible GPUI state, tab $ActiveTab and wide=$Wide. Got swatch $color and badge $badge; see $Path." }
     } finally { $bitmap.Dispose() }
 }
 
@@ -324,24 +353,64 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
         if ($Kind -eq 'gpui' -and $Trial -eq 1) {
             [GpuiSmoke]::Place($hwnd, 0, 0)
             [GpuiSmoke]::BringFront($hwnd, $proc.Id)
-            Save-Capture $hwnd (Join-Path $evidence 'gpui-before.png') @(0x42, 0x60, 0xB8)
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-before.png') @(0x42, 0x60, 0xB8) 0
             [GpuiSmoke]::Click($hwnd, 110, 112)
             [void](Wait-Smoke $proc { @(Read-Trace $trace) -match '^click\s+1$' } 'The real mouse click did not reach GPUI.')
-            Save-Capture $hwnd (Join-Path $evidence 'gpui-clicked.png') @(0x19, 0x75, 0x57)
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-clicked.png') @(0x19, 0x75, 0x57) 0
             [GpuiSmoke]::Key($hwnd, 0x4B) # K virtual key; no Shift
             [void](Wait-Smoke $proc { @(Read-Trace $trace) -cmatch '^key\s+k$' } 'The real K key did not reach GPUI; use an English keyboard layout.')
-            Save-Capture $hwnd (Join-Path $evidence 'gpui-keyboard.png') @(0xAE, 0x5E, 0x19)
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-keyboard.png') @(0xAE, 0x5E, 0x19) 0
+            [GpuiSmoke]::ControlKey($hwnd, 0x32, $false) # Ctrl+2
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'tab ') -eq 'tab bars clicks 0 keys -' } 'Ctrl+2 did not select empty BARS.')
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-bars.png') @(0x42, 0x60, 0xB8) 1
+            [GpuiSmoke]::Click($hwnd, 110, 112)
+            [void](Wait-Smoke $proc { @(Read-Trace $trace | Where-Object { $_ -eq 'click 1' }).Count -eq 2 } 'BARS counter did not change independently.')
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-bars-clicked.png') @(0x19, 0x75, 0x57) 1
+
+            [GpuiSmoke]::ControlKey($hwnd, 0x09, $false) # Ctrl+Tab
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'tab ') -eq 'tab mail clicks 0 keys -' } 'Ctrl+Tab did not select empty Mail.')
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-mail.png') @(0x42, 0x60, 0xB8) 2
+            [GpuiSmoke]::ControlKey($hwnd, 0x09, $false)
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'tab ') -eq 'tab schedule clicks 1 keys k' } 'Ctrl+Tab did not wrap to Schedule and restore its state.')
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-schedule-return.png') @(0xAE, 0x5E, 0x19) 0
+            [GpuiSmoke]::ControlKey($hwnd, 0x09, $true) # Ctrl+Shift+Tab
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'tab ') -eq 'tab mail clicks 0 keys -' } 'Ctrl+Shift+Tab did not wrap to Mail.')
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-mail-reverse.png') @(0x42, 0x60, 0xB8) 2
+
+            [GpuiSmoke]::ControlKey($hwnd, 0x31, $false) # Ctrl+1
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'tab ') -eq 'tab schedule clicks 1 keys k' } 'Ctrl+1 did not select Schedule.')
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-schedule-direct.png') @(0xAE, 0x5E, 0x19) 0
+            [GpuiSmoke]::ControlKey($hwnd, 0x33, $false) # Ctrl+3
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'tab ') -eq 'tab mail clicks 0 keys -' } 'Ctrl+3 did not select Mail.')
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-mail-direct.png') @(0x42, 0x60, 0xB8) 2
+            [GpuiSmoke]::Click($hwnd, 387, 112)
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'tab ') -eq 'tab bars clicks 1 keys -' } 'Mouse did not select BARS and restore its counter.')
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-bars-mouse.png') @(0x19, 0x75, 0x57) 1
+            [GpuiSmoke]::ControlKey($hwnd, 0x31, $false)
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'tab ') -eq 'tab schedule clicks 1 keys k' } 'Schedule state was not retained.')
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-schedule-restored.png') @(0xAE, 0x5E, 0x19) 0
+
             [GpuiSmoke]::Place($hwnd, 760, 510)
             [void](Wait-Smoke $proc {
-                foreach ($line in @(Read-Trace $trace)) {
-                    if ($line -match '^render\s+([0-9.]+)\s+([0-9.]+)$' -and
-                        [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) -ge 750 -and
-                        [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture) -ge 500) { return $true }
+                $line = Last-Trace $trace 'render '
+                if ($line -match '^render\s+([0-9.]+)\s+([0-9.]+)$') {
+                    [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) -ge 750 -and
+                        [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture) -ge 500
                 }
             } 'GPUI did not render a resized layout of at least 750 by 500.')
             $final = [GpuiSmoke]::ScreenClient($hwnd)
             $metrics['resized_client_px'] = @(($final.Right - $final.Left), ($final.Bottom - $final.Top))
-            Save-Capture $hwnd (Join-Path $evidence 'gpui-after.png') @(0xAE, 0x5E, 0x19)
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-after.png') @(0xAE, 0x5E, 0x19) 0 $true
+
+            [GpuiSmoke]::Place($hwnd, 560, 360)
+            [void](Wait-Smoke $proc {
+                $line = Last-Trace $trace 'render '
+                if ($line -match '^render\s+([0-9.]+)\s+([0-9.]+)$') {
+                    $width = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
+                    $width -ge 540 -and $width -lt 750
+                }
+            } 'GPUI did not render a compact layout again.')
+            Save-Capture $hwnd (Join-Path $evidence 'gpui-compact-again.png') @(0xAE, 0x5E, 0x19) 0
         }
         $metrics
     } finally {
