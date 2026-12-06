@@ -1,9 +1,10 @@
-# Issue #18: disposable GPUI feasibility app
+# Isolated GPUI experiments
 
-This independent Cargo workspace contains only synthetic per-tab counters,
-keyboard input echoes and a viewport indicator under three Russian service
-labels. It does not import the MPEI core, open a BARS/browser session, read
-production files, or change the Windows release.
+This independent Cargo workspace builds two synthetic apps. The original issue
+#18 counter and keyboard probe uses no MPEI core code at runtime. The issue #20
+Schedule experiment reuses the portable core for its embedded timetable; neither
+app opens a BARS/browser session, uses production files, or changes the Windows
+release.
 See [ADR 0009](../../docs/adr/0009-gpui-shared-presentation.md). Production work
 waits for #5 acceptance and review of this evidence.
 
@@ -127,7 +128,9 @@ The experiment has three fixed weeks, with a clock on a Sunday UTC / Monday
 Moscow boundary. Next/previous and Today are also available via Page Down,
 Page Up and Home. Click an occupied cell, or use the arrow keys and Enter,
 to open details. A shared-time cell opens the list with both lessons; Escape
-returns from a lesson to its list, or closes the panel. Ctrl+1/2/3 and
+returns from a lesson to the same highlighted list entry, or closes the panel.
+Up/Down and Enter operate the grouped list, and timetable arrows scroll a newly
+selected cell into view if needed. Ctrl+1/2/3 and
 Ctrl+[Shift+]Tab switch services without discarding Schedule state. BARS
 and Mail are placeholders. Ctrl+Q closes this experiment.
 
@@ -140,7 +143,9 @@ bash experiments/gpui-smoke/smoke-linux.sh --schedule \
 This harness repeats the proved X11/Vulkan path and saves actual client frames,
 event traces, and the last frame on a failed pixel check. It checks Sunday,
 an off-period start and two lessons in the 20:30 slot, mouse and keyboard week
-changes, fixed Today, service state restoration, and compact/wide/compact.
+changes, fixed Today, service state restoration, compact/wide/compact, and
+keyboard selection that reveals the 20:30 slot in the 680×500 minimum client.
+It also checks the second lesson is highlighted when returning to its group.
 The hosted Windows Schedule smoke checks window launch, week/slot keyboard
 navigation and tab restoration; Linux supplies the screenshot/pixel evidence.
 The Windows 10/11 desktop, DPI, IME, accessibility and physical-GPU gates

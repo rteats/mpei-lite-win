@@ -29,7 +29,7 @@ pub struct FixtureSchedule {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Detail {
     Closed,
-    List,
+    List(usize),
     Lesson(usize),
 }
 
@@ -94,7 +94,7 @@ impl FixtureSchedule {
         self.detail = match self.lessons(slot).len() {
             0 => return,
             1 => Detail::Lesson(0),
-            _ => Detail::List,
+            _ => Detail::List(0),
         };
         self.selected = Some(slot);
     }
@@ -120,9 +120,28 @@ impl FixtureSchedule {
         self.detail = Detail::Closed;
     }
 
+    pub fn move_group_selection(&mut self, step: isize) {
+        if let (Detail::List(index), Some(slot)) = (self.detail, self.selected) {
+            let count = self.lessons(slot).len();
+            if let Some(next) = index.checked_add_signed(step).filter(|&next| next < count) {
+                self.detail = Detail::List(next);
+            }
+        }
+    }
+
+    pub fn open_selection(&mut self) {
+        if let Detail::List(index) = self.detail {
+            self.detail = Detail::Lesson(index);
+        } else if let Some(slot) = self.selected {
+            self.open_slot(slot);
+        }
+    }
+
     pub fn close_detail(&mut self) {
         self.detail = match (self.detail, self.selected) {
-            (Detail::Lesson(_), Some(slot)) if self.lessons(slot).len() > 1 => Detail::List,
+            (Detail::Lesson(index), Some(slot)) if self.lessons(slot).len() > 1 => {
+                Detail::List(index)
+            }
             _ => Detail::Closed,
         };
     }
@@ -151,11 +170,15 @@ mod tests {
         assert_eq!(model.lessons((7, 0))[1].name, "Эксперимент");
 
         model.open_slot((7, 0));
-        assert!(model.detail == Detail::List);
-        model.detail = Detail::Lesson(1);
+        assert!(model.detail == Detail::List(0));
+        model.move_group_selection(1);
+        model.open_selection();
+        assert!(model.detail == Detail::Lesson(1));
         model.close_detail();
-        assert!(model.detail == Detail::List);
+        assert!(model.detail == Detail::List(1));
         assert_eq!(model.selected, Some((7, 0)));
+        model.open_selection();
+        assert!(model.detail == Detail::Lesson(1));
     }
 
     #[test]

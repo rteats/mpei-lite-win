@@ -11,6 +11,18 @@ permissions:
   contents: read
 
 jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Audit the independent GPUI lockfile
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit --file experiments/gpui-smoke/Cargo.lock --deny yanked
+
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

@@ -39,6 +39,21 @@ run_schedule_scenario() {
         96,171,264664 96,218,243b55 777,266,243b55 420,315,101827 186,555,243b55
     record_first_frame
 
+    timeout 5s xdotool windowsize --sync "$wid" 680 500
+    wait_for "minimum viewport" schedule_render '680 500 compact'
+    wait_for "late lesson not yet visible at minimum height" schedule_frame 12-min-before 680 500 \
+        164,493,101827 164,216,243b55
+    xdotool key --clearmodifiers Down
+    wait_for "first occupied slot selected" schedule_state "schedule $current 1:09:05 closed"
+    xdotool key --clearmodifiers Down
+    wait_for "off-screen 20:30 slot selected" schedule_state "schedule $current 1:20:30 closed"
+    wait_for "20:30 highlight scrolled fully into view" schedule_frame 13-min-revealed 680 500 \
+        96,456,245d67 164,493,245d67
+    timeout 5s xdotool windowsize --sync "$wid" 800 740
+    wait_for "default compact viewport restored" schedule_render '800 740 compact'
+    wait_for "late selection retained when enlarging" schedule_frame 14-min-return 800 740 \
+        186,555,245d67 777,266,243b55
+
     schedule_click 745 94
     wait_for "mouse advances week" schedule_state "schedule $next none closed"
     wait_for "next week's different grid and no current-day highlight" schedule_frame 02-next 800 740 \
@@ -60,7 +75,7 @@ run_schedule_scenario() {
     xdotool key --clearmodifiers Down
     wait_for "Down selects the late lesson period" schedule_state "schedule $current 1:20:30 closed"
     xdotool key --clearmodifiers Return
-    wait_for "keyboard selects the late multi-lesson slot" schedule_state "schedule $current 1:20:30 list:2"
+    wait_for "keyboard selects the late multi-lesson slot" schedule_state "schedule $current 1:20:30 list:2 active:1"
     wait_for "multi-lesson slot and list pixels" schedule_frame 05-slot-list 800 740 \
         186,555,245d67 24,603,182338
     schedule_click 132 697
@@ -99,7 +114,13 @@ run_schedule_scenario() {
     [[ $(convert "$out/schedule-09-restored.png" -format '%#' info:) == "$lesson_frame" ]]
     [[ $(convert "$out/schedule-11-compact.png" -format '%#' info:) == "$lesson_frame" ]]
     xdotool key --clearmodifiers Escape
-    wait_for "Esc returns from details to the same group" schedule_state "schedule $current 1:20:30 list:2"
+    wait_for "Esc restores the second lesson in the group" schedule_state "schedule $current 1:20:30 list:2 active:2"
+    wait_for "second lesson is highlighted, not the first" schedule_frame 15-group-restored 800 740 \
+        750,655,293950 750,693,245d67
+    xdotool key --clearmodifiers Return
+    wait_for "Enter reopens the restored second lesson" schedule_state "schedule $current 1:20:30 Эксперимент"
+    wait_for "reopened detail is visible" schedule_frame 16-group-reopened 800 740 \
+        186,555,245d67 24,603,182338 24,738,101827
     xdotool key --clearmodifiers ctrl+q
     closed() { ! kill -0 "$pid" 2>/dev/null; }
     wait_for "normal window shutdown" closed

@@ -3,8 +3,8 @@
 mod model;
 
 use gpui::{
-    App, Application, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Stateful,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    App, Application, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle,
+    Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use model::{Detail, FixtureSchedule, Slot};
 use mpei_core::schedule::{Lesson, ScheduleProfile, TimetableDirection};
@@ -35,6 +35,8 @@ struct Timetable {
     trace: Option<Sender<String>>,
     active: usize,
     viewport: (u32, u32),
+    scroll: ScrollHandle,
+    reveal_slot: bool,
 }
 
 impl Timetable {
@@ -51,7 +53,13 @@ impl Timetable {
             |(row, day)| format!("{}:{}", day + 1, self.schedule.week().rows[row].start),
         );
         let detail = match (self.schedule.detail, self.schedule.selected) {
-            (Detail::List, Some(slot)) => format!("list:{}", self.schedule.lessons(slot).len()),
+            (Detail::List(index), Some(slot)) => {
+                format!(
+                    "list:{} active:{}",
+                    self.schedule.lessons(slot).len(),
+                    index + 1
+                )
+            }
             (Detail::Lesson(index), Some(slot)) => self.schedule.lessons(slot)[index].name.clone(),
             _ => "closed".into(),
         };
@@ -65,6 +73,16 @@ impl Timetable {
         self.focus.focus(window);
         self.trace_state();
         cx.notify();
+    }
+
+    fn select_tab(&mut self, index: usize) {
+        self.reveal_slot |= self.active != index && index == 0;
+        self.active = index;
+    }
+
+    fn move_selection(&mut self, direction: TimetableDirection) {
+        self.schedule.move_slot(direction);
+        self.reveal_slot = true;
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -84,7 +102,7 @@ impl Timetable {
                 _ => None,
             };
             if let Some(index) = index {
-                self.active = index;
+                self.select_tab(index);
                 self.changed(window, cx);
                 cx.stop_propagation();
             }
@@ -100,15 +118,17 @@ impl Timetable {
             "pageup" => self.schedule.step_week(-1),
             "pagedown" => self.schedule.step_week(1),
             "home" => self.schedule.show_week(1),
-            "left" => self.schedule.move_slot(TimetableDirection::Left),
-            "right" => self.schedule.move_slot(TimetableDirection::Right),
-            "up" => self.schedule.move_slot(TimetableDirection::Up),
-            "down" => self.schedule.move_slot(TimetableDirection::Down),
-            "enter" => {
-                if let Some(slot) = self.schedule.selected {
-                    self.schedule.open_slot(slot);
-                }
+            "up" if matches!(self.schedule.detail, Detail::List(_)) => {
+                self.schedule.move_group_selection(-1);
             }
+            "down" if matches!(self.schedule.detail, Detail::List(_)) => {
+                self.schedule.move_group_selection(1);
+            }
+            "left" => self.move_selection(TimetableDirection::Left),
+            "right" => self.move_selection(TimetableDirection::Right),
+            "up" => self.move_selection(TimetableDirection::Up),
+            "down" => self.move_selection(TimetableDirection::Down),
+            "enter" => self.schedule.open_selection(),
             "escape" => self.schedule.close_detail(),
             _ => return,
         }
@@ -129,7 +149,7 @@ impl Timetable {
                         PANEL
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.active = index;
+                        this.select_tab(index);
                         this.changed(window, cx);
                     }))
             }))
@@ -195,7 +215,7 @@ impl Timetable {
             )
     }
 
-    fn grid(&self, wide: bool, cx: &mut Context<Self>) -> Div {
+    fn grid(&self, wide: bool, reveal: Option<usize>, cx: &mut Context<Self>) -> Div {
         let week = self.schedule.week();
         let today = self.schedule.clock.day_in(week.snapshot.week);
         let header = div()
@@ -224,6 +244,33 @@ impl Timetable {
             .border_color(rgb(BORDER))
             .overflow_hidden()
             .child(header)
+            .when_some(reveal, |grid, row_index| {
+                let scroll = self.scroll.clone();
+                grid.on_children_prepainted(move |children, window, _| {
+                    let Some(row) = children.get(row_index + 1) else {
+                        return;
+                    };
+                    let viewport = scroll.bounds();
+                    let delta = if row.top() < viewport.top() {
+                        viewport.top() - row.top()
+                    } else if row.bottom() > viewport.bottom() {
+                        viewport.bottom() - row.bottom()
+                    } else {
+                        return;
+                    };
+                    let offset = scroll.offset();
+                    let next = (offset.y + delta).clamp(-scroll.max_offset().height, px(0.));
+                    if next != offset.y {
+                        // Apply after the current frame; this pass has already laid out the
+                        // scroll container at its old offset. A reveal is a one-shot request.
+                        let scroll = scroll.clone();
+                        window.on_next_frame(move |window, _| {
+                            scroll.set_offset(gpui::point(offset.x, next));
+                            window.refresh();
+                        });
+                    }
+                })
+            })
             .children(week.rows.iter().enumerate().map(|(row_index, row)| {
                 let time = row.period.map_or_else(
                     || row.start.clone(),
@@ -343,7 +390,7 @@ impl Timetable {
         let selected = self.schedule.detail;
         let title = match selected {
             Detail::Closed => "Занятие",
-            Detail::List => "Занятия в это время",
+            Detail::List(_) => "Занятия в это время",
             Detail::Lesson(_) => "Подробности",
         };
         let panel = panel.child(
@@ -378,7 +425,7 @@ impl Timetable {
                     .text_color(rgb(MUTED))
                     .child("Нажмите Enter, чтобы открыть выбранное занятие."),
             ),
-            Detail::List => panel
+            Detail::List(active) => panel
                 .child(div().text_color(rgb(MUTED)).child(format!(
                     "{date} · {}",
                     self.schedule.week().rows[slot.0].start
@@ -386,6 +433,11 @@ impl Timetable {
                 .children(lessons.iter().enumerate().map(|(index, lesson)| {
                     button(("lesson", index), lesson.name.clone(), true)
                         .justify_start()
+                        .when(index == active, |button| {
+                            button
+                                .bg(rgb(SELECTED))
+                                .hover(|style| style.bg(rgb(SELECTED)))
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.schedule.detail = Detail::Lesson(index);
                             this.changed(window, cx);
@@ -493,6 +545,7 @@ impl Render for Timetable {
         let wide = dimensions.0 >= 1000;
         if self.viewport != dimensions {
             self.viewport = dimensions;
+            self.reveal_slot = true;
             self.trace(format_args!(
                 "render {} {} {}",
                 dimensions.0,
@@ -500,6 +553,10 @@ impl Render for Timetable {
                 if wide { "wide" } else { "compact" },
             ));
         }
+        let reveal = std::mem::take(&mut self.reveal_slot)
+            .then_some(self.schedule.selected)
+            .flatten()
+            .map(|(row, _)| row);
         div()
             .id("timetable")
             .track_focus(&self.focus)
@@ -544,6 +601,7 @@ impl Render for Timetable {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .p(px(16.))
                     .child(if self.active == 0 {
                         let grid = div()
@@ -559,7 +617,7 @@ impl Render for Timetable {
                                     .text_color(rgb(MUTED))
                                     .child("ТЕСТ-01 · Московское время"),
                             )
-                            .child(self.grid(wide, cx));
+                            .child(self.grid(wide, reveal, cx));
                         div()
                             .flex()
                             .gap(px(12.))
@@ -628,6 +686,8 @@ fn main() {
                         trace,
                         active: 0,
                         viewport: (0, 0),
+                        scroll: ScrollHandle::new(),
+                        reveal_slot: false,
                     };
                     app.trace_state();
                     app
