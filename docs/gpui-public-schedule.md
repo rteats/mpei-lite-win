@@ -75,10 +75,11 @@ GPUI test executable stays available at its versioned filename while the
 ordinary download and updater point at the newer build. Verify the app finds,
 installs, and opens that newer build with consent before sending a test link.
 
-The manual **Publish signed GPUI release** workflow is the production executor.
-It builds on Windows with the public repository variable
+The **Publish signed GPUI release** workflow runs on pushes to this repository's
+`main` branch. A manual run on `main` remains available for recovery. Only a
+manual run can opt into a retained starter. It builds on Windows with the public repository variable
 `GPUI_UPDATE_PUBLIC_KEY_HEX`. Only the protected `gpui-release` environment
 supplies `GPUI_UPDATE_PRIVATE_KEY_PEM` to the separate signing step. Set the
 environment to allow deployments from main only before storing the key. PRs,
-pushes, non-main refs, and other repositories cannot publish. Do not copy the
+non-main refs (including tags), and other repositories cannot publish. Do not copy the
 private key into a repository variable, chat, or a PR artifact.
