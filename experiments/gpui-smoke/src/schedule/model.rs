@@ -37,6 +37,8 @@ pub struct FixtureSchedule {
     pub weeks: [Week; 3],
     current: usize,
     empty: Option<Week>,
+    public: bool,
+    today: WeekStart,
     pub selected: Option<Slot>,
     pub detail: Detail,
 }
@@ -70,8 +72,51 @@ impl FixtureSchedule {
             weeks,
             current: 1,
             empty: None,
+            public: false,
+            today,
             selected: None,
             detail: Detail::Closed,
+        }
+    }
+
+    pub fn public(instant: OffsetDateTime) -> Self {
+        let today = WeekStart::at_moscow(instant);
+        let target = Target {
+            id: 0,
+            kind: mpei_core::schedule::TargetType::Group,
+            name: "Выберите группу".into(),
+            description: String::new(),
+        };
+        Self {
+            clock: MoscowScheduleTime::from_instant(instant),
+            weeks: std::array::from_fn(|_| Self::blank(&target, today)),
+            current: 1,
+            empty: None,
+            public: true,
+            today,
+            selected: None,
+            detail: Detail::Closed,
+        }
+    }
+
+    fn blank(target: &Target, week: WeekStart) -> Week {
+        Week::from_snapshot(ScheduleWeek {
+            target: target.clone(),
+            week,
+            days: Vec::new(),
+            fetched_at_ms: 0,
+        })
+    }
+
+    pub fn today(&self) -> WeekStart {
+        self.today
+    }
+
+    pub fn select_public(&mut self, target: Target, week: WeekStart) {
+        if self.week().snapshot.target.key() != target.key() || self.week().snapshot.week != week {
+            self.weeks[self.current] = Self::blank(&target, week);
+            self.selected = None;
+            self.detail = Detail::Closed;
         }
     }
 
@@ -80,6 +125,10 @@ impl FixtureSchedule {
     }
 
     pub fn show_week(&mut self, index: usize) {
+        if self.public {
+            self.select_public(self.week().snapshot.target.clone(), self.today);
+            return;
+        }
         if index < self.weeks.len() && (index != self.current || self.empty.is_some()) {
             self.empty = None;
             self.current = index;
@@ -94,6 +143,10 @@ impl FixtureSchedule {
         else {
             return;
         };
+        if self.public {
+            self.select_public(self.week().snapshot.target.clone(), week);
+            return;
+        }
         if let Some(index) = self
             .weeks
             .iter()
@@ -102,12 +155,7 @@ impl FixtureSchedule {
             self.show_week(index);
         } else if week != self.week().snapshot.week {
             let target = self.week().snapshot.target.clone();
-            self.empty = Some(Week::from_snapshot(ScheduleWeek {
-                target,
-                week,
-                days: Vec::new(),
-                fetched_at_ms: 0,
-            }));
+            self.empty = Some(Self::blank(&target, week));
             self.selected = None;
             self.detail = Detail::Closed;
         }
@@ -123,7 +171,7 @@ impl FixtureSchedule {
     }
 
     pub fn can_step_week(&self, delta: isize) -> bool {
-        if self.empty.is_some() {
+        if self.public || self.empty.is_some() {
             self.padded_week(delta).is_some()
         } else {
             self.current
@@ -133,7 +181,7 @@ impl FixtureSchedule {
     }
 
     pub fn step_week(&mut self, delta: isize) {
-        if self.empty.is_some() {
+        if self.public || self.empty.is_some() {
             if let Some(week) = self.padded_week(delta) {
                 let date = if week.date().year() < 2000 {
                     week.sunday()
@@ -148,7 +196,7 @@ impl FixtureSchedule {
     }
 
     pub fn outside_fixtures(&self) -> bool {
-        self.empty.is_some()
+        !self.public && self.empty.is_some()
     }
 
     pub fn replace_current(&mut self, snapshot: ScheduleWeek) {
@@ -226,6 +274,29 @@ impl FixtureSchedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_timetable_starts_empty_and_never_uses_an_old_group_or_week() {
+        let now = OffsetDateTime::from_unix_timestamp(1_791_153_000).unwrap();
+        let mut model = FixtureSchedule::public(now);
+        assert_eq!(model.week().snapshot.week.date().to_string(), "2026-10-05");
+        assert!(model.week().snapshot.days.is_empty());
+        let [first, _, _, second] = super::super::search::targets();
+        let monday = model.week().snapshot.week;
+        model.select_public(first.clone(), monday);
+        let old = parse_week(FIXTURE, first, monday, 1).unwrap();
+        model.replace_current(old.clone());
+        assert_eq!(model.lessons((0, 0))[0].name, "Вне сетки");
+        model.step_week(1);
+        model.replace_current(old.clone());
+        assert!(model.week().snapshot.days.is_empty());
+        assert_eq!(model.week().snapshot.week.date().to_string(), "2026-10-12");
+        model.select_public(second.clone(), monday);
+        model.replace_current(old);
+        assert_eq!(model.week().snapshot.target, second);
+        assert!(model.week().snapshot.days.is_empty());
+        assert!(!model.outside_fixtures());
+    }
 
     #[test]
     fn fixed_clock_selects_moscow_monday_not_utc_sunday() {

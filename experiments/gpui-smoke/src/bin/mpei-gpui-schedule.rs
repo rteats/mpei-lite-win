@@ -1,4 +1,4 @@
-//! Isolated, synthetic GPUI timetable. No production service or storage adapter.
+//! GPUI timetable with isolated fixture builds and a public Schedule build.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 #[path = "../schedule/app_update.rs"]
@@ -17,6 +17,8 @@ mod profile;
 mod refresh;
 #[path = "../schedule/search.rs"]
 mod search;
+#[path = "../schedule/service.rs"]
+mod service;
 
 use calendar::Calendar;
 use gpui::{
@@ -28,9 +30,10 @@ use input::QueryInput;
 use model::{Detail, FixtureSchedule, Slot};
 use mpei_core::schedule::{
     Lesson, ScheduleProfile, SearchRequest, Target, TargetKey, TargetType, TimetableDirection,
-    WeekStart, related_targets,
+    WeekKey, WeekStart, related_targets,
 };
 use mpei_update_verify_proof::consent::{Flow, OfferId, Status};
+use service::ScheduleService;
 use std::sync::mpsc::{Sender, channel};
 use std::{collections::HashMap, io::Write, time::Duration};
 
@@ -63,6 +66,8 @@ struct ScheduleUpdate {
 struct Timetable {
     update: Option<ScheduleUpdate>,
     schedule: FixtureSchedule,
+    service: Option<ScheduleService>,
+    requested_week: Option<WeekKey>,
     refresh: Option<refresh::Refresh>,
     fixtures: HashMap<TargetKey, FixtureSchedule>,
     search: search::Search,
@@ -129,6 +134,7 @@ impl Timetable {
         if let Some(refresh) = &mut self.refresh {
             refresh.select(self.schedule.week().snapshot.key());
         }
+        self.begin_public_week(false, cx);
         self.trace_state();
         self.trace_search();
         self.trace_profile();
@@ -297,6 +303,9 @@ impl Timetable {
     }
 
     fn select_tab(&mut self, index: usize) {
+        if self.service.is_some() && index != 0 {
+            return;
+        }
         self.calendar = None;
         self.reveal_slot |= self.active != index && index == 0;
         self.active = index;
@@ -377,6 +386,7 @@ impl Timetable {
             && !mods.platform
             && !mods.function
             && self.active == 0
+            && self.service.is_none()
             && !self.search_open
             && self.calendar.is_none()
             && let (Some(slot), Detail::Lesson(index)) =
@@ -583,9 +593,14 @@ impl Timetable {
                         request.query
                     ));
                     let executor = cx.background_executor().clone();
+                    let service = this.service.clone();
                     let work = executor.clone().spawn(async move {
-                        executor.timer(search::delay(&request)).await;
-                        let result = search::respond(&request);
+                        let result = if let Some(service) = service {
+                            service.search(&request).await
+                        } else {
+                            executor.timer(search::delay(&request)).await;
+                            search::respond(&request)
+                        };
                         (request, result)
                     });
                     cx.spawn(async move |this, cx| {
@@ -626,7 +641,13 @@ impl Timetable {
     ) {
         let current = self.schedule.week().snapshot.target.key();
         let wanted = target.key();
-        if current != wanted {
+        if self.service.is_some() {
+            self.schedule.select_public(
+                target.clone(),
+                week.unwrap_or_else(|| self.schedule.today()),
+            );
+            self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        } else if current != wanted {
             let Some(mut next) = self.fixtures.remove(&wanted) else {
                 return;
             };
@@ -653,6 +674,97 @@ impl Timetable {
             target.name
         ));
         self.changed(window, cx);
+    }
+
+    fn begin_public_week(&mut self, retry: bool, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let snapshot = &self.schedule.week().snapshot;
+        let key = snapshot.key();
+        if snapshot.target.id <= 0 || (!retry && self.requested_week == Some(key)) {
+            return;
+        }
+        self.requested_week = Some(key);
+        let request = self
+            .search
+            .state
+            .begin_week(key, None, true)
+            .expect("forced Schedule request");
+        let target = snapshot.target.clone();
+        self.trace(format_args!(
+            "public-week loading {} {}",
+            key.target.id,
+            key.week.date()
+        ));
+        let executor = cx.background_executor().clone();
+        let work = executor.clone().spawn(async move {
+            if matches!(service, ScheduleService::WireReplay)
+                && target.id == 701
+                && key.week.date().day() == 5
+            {
+                executor.timer(Duration::from_millis(1000)).await;
+            }
+            service.week(target, key.week).await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.search.state.finish_week(request, result) {
+                    this.trace(format_args!("public-week stale"));
+                    return;
+                }
+                if let Some(week) = this.search.state.visible_week() {
+                    this.schedule.replace_current(week.week.clone());
+                }
+                this.trace(format_args!(
+                    "public-week {} {} {}",
+                    key.target.id,
+                    key.week.date(),
+                    if this.search.state.week_error().is_some() {
+                        "error"
+                    } else {
+                        "ready"
+                    }
+                ));
+                this.trace_state();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn public_week_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.service.as_ref()?;
+        let snapshot = &self.schedule.week().snapshot;
+        let message =
+            if snapshot.target.id <= 0 {
+                "Найдите свою группу через поиск."
+            } else if self.search.state.week_pending() {
+                "Загружаем расписание…"
+            } else if self.search.state.week_error().is_some() {
+                return Some(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child("Не удалось загрузить расписание.")
+                        .child(button("retry-public-week", "Повторить", true).on_click(
+                            cx.listener(|this, _, _, cx| this.begin_public_week(true, cx)),
+                        )),
+                );
+            } else if snapshot.days.iter().all(|day| day.lessons.is_empty()) {
+                "На эту неделю занятий нет."
+            } else {
+                return None;
+            };
+        Some(
+            div()
+                .text_size(px(13.))
+                .text_color(rgb(MUTED))
+                .child(message),
+        )
     }
 
     fn save_profile(&self) {
@@ -867,7 +979,11 @@ impl Timetable {
         } else if self.search.offline {
             "Поиск недоступен. Показаны результаты из локального списка."
         } else if self.search.query.trim().is_empty() {
-            "Введите название или код. Например, ТЕСТ-01 или Т-206."
+            if self.service.is_some() {
+                "Введите название или код группы, преподавателя или аудитории."
+            } else {
+                "Введите название или код. Например, ТЕСТ-01 или Т-206."
+            }
         } else if self.search.state.search_results().is_empty() {
             "Ничего не найдено."
         } else {
@@ -1447,6 +1563,9 @@ impl Timetable {
         cx: &mut Context<Self>,
     ) -> Div {
         let text = format!("{label}: {}", if value.is_empty() { "—" } else { value });
+        if self.service.is_some() {
+            return div().child(text);
+        }
         let Some(target) = related_target(value, kind) else {
             return div().child(text);
         };
@@ -1727,14 +1846,15 @@ impl Render for Timetable {
                                     .font_weight(FontWeight::BOLD)
                                     .child("МЭИ Лайт"),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(MUTED))
-                                    .child("Эксперимент GPUI · тестовые данные"),
-                            ),
+                            .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
+                                if self.service.is_some() {
+                                    "Расписание МЭИ"
+                                } else {
+                                    "Эксперимент GPUI · тестовые данные"
+                                },
+                            )),
                     )
-                    .child(self.tab_bar(cx)),
+                    .when(self.service.is_none(), |bar| bar.child(self.tab_bar(cx))),
             )
             .children(self.app_update_bar(cx))
             .child(if self.active == 0 && self.search_open {
@@ -1794,6 +1914,7 @@ impl Render for Timetable {
                                         .child("Нет тестовых данных на эту неделю."),
                                 )
                             })
+                            .children(self.public_week_notice(cx))
                             .child(self.grid(wide, reveal, cx));
                         div()
                             .flex()
@@ -1817,10 +1938,14 @@ impl Render for Timetable {
 }
 
 fn main() {
-    // Parse the bounded embedded data before starting the GPUI event loop.
-    let mut fixtures = search::timetables();
-    let fixture_path = std::env::var_os("MPEI_GPUI_PROFILE_DIR").map(std::path::PathBuf::from);
-    if std::env::args().nth(1).as_deref() == Some("--seed-week-cache") {
+    let mode = std::env::args().nth(1);
+    let wire_replay = mode.as_deref() == Some("--schedule-wire-test");
+    let service = ScheduleService::from_launch(wire_replay);
+    let fixture_path = service
+        .is_none()
+        .then(|| std::env::var_os("MPEI_GPUI_PROFILE_DIR").map(std::path::PathBuf::from))
+        .flatten();
+    if service.is_none() && mode.as_deref() == Some("--seed-week-cache") {
         refresh::seed(
             fixture_path
                 .as_deref()
@@ -1829,7 +1954,7 @@ fn main() {
         .expect("seed the disposable week cache");
         return;
     }
-    let update = if std::env::args().nth(1).as_deref() == Some("--app-update-fixture") {
+    let update = if service.is_none() && mode.as_deref() == Some("--app-update-fixture") {
         let inbox = app_update::Inbox::from_current_install().expect("private Schedule rehearsal");
         let flow = Flow::new(app_update::VERSION, inbox.key);
         Some(ScheduleUpdate {
@@ -1847,11 +1972,24 @@ fn main() {
         std::process::exit(24);
     }
     let (saved, save, profile_worker) = profile::start(fixture_path.clone());
-    let search = search::Search::with_profile(saved);
+    let search = if service.is_none() {
+        search::Search::with_profile(saved)
+    } else {
+        search::Search::default()
+    };
     let restored = search.profile.selected().map(Target::key);
-    let mut schedule = fixtures
-        .remove(&restored.unwrap_or_else(|| search::targets()[0].key()))
-        .expect("canonical fixture");
+    let mut fixtures = if service.is_none() {
+        search::timetables()
+    } else {
+        HashMap::new()
+    };
+    let mut schedule = if let Some(service) = &service {
+        FixtureSchedule::public(service.now())
+    } else {
+        fixtures
+            .remove(&restored.unwrap_or_else(|| search::targets()[0].key()))
+            .expect("canonical fixture")
+    };
     let (refresh, refresh_writer) = match (
         fixture_path.as_deref(),
         std::env::var("MPEI_GPUI_WEEK_SMOKE"),
@@ -1871,7 +2009,12 @@ fn main() {
         _ => (None, None),
     };
     // Only the harness enables tracing; keep file I/O off the UI thread.
-    let (trace, writer) = if let Some(path) = std::env::var_os("MPEI_GPUI_TRACE") {
+    let trace_path = if cfg!(feature = "public-schedule") {
+        None
+    } else {
+        std::env::var_os("MPEI_GPUI_TRACE")
+    };
+    let (trace, writer) = if let Some(path) = trace_path {
         let mut file = std::fs::File::create(path).expect("open fixture trace");
         let (sender, receiver) = channel::<String>();
         let writer = std::thread::spawn(move || {
@@ -1919,6 +2062,8 @@ fn main() {
                     let mut app = Timetable {
                         update,
                         schedule,
+                        service,
+                        requested_week: None,
                         refresh,
                         fixtures,
                         search,

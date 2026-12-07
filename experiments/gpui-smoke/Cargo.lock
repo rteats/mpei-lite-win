@@ -3384,6 +3384,7 @@ dependencies = [
  "ring",
  "tempfile",
  "time",
+ "tokio",
 ]
 
 [[package]]
