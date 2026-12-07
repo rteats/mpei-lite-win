@@ -44,13 +44,9 @@ key before writing the bundle. Keep the key file off the build computer,
 repository, CI pull requests, chats, and artifacts. The initial download is
 not Authenticode-signed; do not bypass SmartScreen.
 
-Stage and verify both GPUI bundles before the release switch.
-Keep the first GPUI executable available as a separate versioned test download
-while the normal release offers the signed newer build. Retain the previous
-bytes only as a temporary transaction backup until the replacement is verified. Do not publish a second Win32 download.
-Do not hand off either GPUI build as an acceptance download until the released
-assets and a real in-app consent/restart check have been verified. This draft
-seals assets without publishing; it does not provision signing or move a tag.
+GPUI is the only Windows release. During the first rollout the versioned
+starter was kept to test the signed update from the real feed. Temporary
+transaction backups are not an additional Win32 download.
 
 ### Publish a sealed update
 
