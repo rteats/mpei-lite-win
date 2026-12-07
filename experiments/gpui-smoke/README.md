@@ -253,3 +253,12 @@ The portable request token rejects a reply after the tester changes group or
 week. Successful updates go through a serialized cache writer. No endpoint,
 real profile or default production path is used. Cache retention and historic
 days are outside this fixed current-week test.
+
+## Copy a timetable slot (#50)
+
+With a timetable slot selected, use **Ctrl+C** to copy every lesson in that
+slot, even when one lesson is open in the details panel. The text follows the
+existing Schedule format, with the date, Moscow time and full available fields.
+An empty selection leaves the clipboard unchanged. In search or alias editing,
+the input retains its ordinary selected-text copy behavior. The Linux Schedule
+smoke uses `xclip` on its isolated display to verify the exact synthetic text.
