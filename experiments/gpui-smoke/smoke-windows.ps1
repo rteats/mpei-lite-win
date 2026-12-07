@@ -4,6 +4,7 @@
 param(
     [Parameter(Mandatory)][string]$Executable,
     [string]$BaselineExecutable,
+    [string]$AutomationProbe,
     [string]$UpdateSupervisor,
     [string]$UpdateCandidate,
     [string]$OutputDirectory = 'gpui-windows-evidence',
@@ -26,6 +27,7 @@ if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitProcess) {
 if (![Environment]::UserInteractive) { throw 'No interactive Windows desktop.' }
 $gpuiPath = (Resolve-Path -LiteralPath $Executable).ProviderPath
 $baselinePath = if ($BaselineExecutable) { (Resolve-Path -LiteralPath $BaselineExecutable).ProviderPath }
+$automationPath = if ($AutomationProbe) { (Resolve-Path -LiteralPath $AutomationProbe).ProviderPath }
 $evidence = (New-Item -Path $OutputDirectory -ItemType Directory -Force).FullName
 $scratch = (New-Item -Path (Join-Path ([IO.Path]::GetTempPath()) "mpei-gpui-$([Guid]::NewGuid())") -ItemType Directory).FullName
 
@@ -563,7 +565,7 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $info.EnvironmentVariables['LOCALAPPDATA'] = (New-Item -ItemType Directory -Path (Join-Path $scratch "$Kind-$Trial")).FullName
-    if ($CompareSchedule) {
+    if ($CompareSchedule -or $automationPath) {
         $info.EnvironmentVariables['APPDATA'] = $info.EnvironmentVariables['LOCALAPPDATA']
         [void]$info.EnvironmentVariables.Remove('MPEI_GPUI_PROFILE_DIR')
         [void]$info.EnvironmentVariables.Remove('MPEI_GPUI_WEEK_SMOKE')
@@ -657,7 +659,14 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
             }
             if ($remaining -ne $hwnd) { throw "$Kind did not keep its original window open." }
         }
-        if (!$CompareSchedule -and $Kind -eq 'gpui' -and $Trial -eq 1 -and $Schedule) {
+        if ($automationPath) {
+            # The actual edited controls already have their own native input
+            # smoke. Here only read the tree from this exact top-level window.
+            $reading = & $automationPath ([string]($hwnd.ToInt64())) ([string]$proc.Id)
+            if ($LASTEXITCODE -ne 0) { throw "Native UI Automation could not read $Kind." }
+            if (!$reading) { throw "Native UI Automation returned no evidence for $Kind." }
+            $reading | Set-Content -LiteralPath (Join-Path $evidence "$Kind-$Trial-uia.json") -Encoding UTF8
+        } elseif (!$CompareSchedule -and $Kind -eq 'gpui' -and $Trial -eq 1 -and $Schedule) {
             [GpuiSmoke]::BringFront($hwnd, $proc.Id)
             [void](Wait-Smoke $proc { (Last-Trace $trace 'search ') -like 'search schedule open all idle *' } 'The synthetic Schedule did not start in search.')
             [GpuiSmoke]::Key($hwnd, 0x30) # 0
@@ -754,6 +763,10 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
 }
 
 try {
+    if ($automationPath -and (!$Schedule -or !$baselinePath -or $Samples -ne 1 -or
+        $PortableSchedule -or $UpdateSupervisor -or $UpdateCandidate -or $CompareSchedule -or !$NoScreenshots)) {
+        throw 'Use -AutomationProbe with -Schedule, a Win32 baseline, -Samples 1 and -NoScreenshots.'
+    }
     if ($MeasureSettledIdle -and !$CompareSchedule) {
         throw 'Use -MeasureSettledIdle only with the paired -CompareSchedule run.'
     }
