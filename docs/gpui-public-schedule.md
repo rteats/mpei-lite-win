@@ -44,13 +44,9 @@ key before writing the bundle. Keep the key file off the build computer,
 repository, CI pull requests, chats, and artifacts. The initial download is
 not Authenticode-signed; do not bypass SmartScreen.
 
-Stage and verify both GPUI bundles before the release switch.
-Keep the first GPUI executable available as a separate versioned test download
-while the normal release offers the signed newer build. Retain the previous
-bytes only as a temporary transaction backup until the replacement is verified. Do not publish a second Win32 download.
-Do not hand off either GPUI build as an acceptance download until the released
-assets and a real in-app consent/restart check have been verified. This draft
-seals assets without publishing; it does not provision signing or move a tag.
+GPUI is the only Windows release. During the first rollout the versioned
+starter was kept to test the signed update from the real feed. Temporary
+transaction backups are not an additional Win32 download.
 
 ### Publish a sealed update
 
@@ -75,10 +71,11 @@ GPUI test executable stays available at its versioned filename while the
 ordinary download and updater point at the newer build. Verify the app finds,
 installs, and opens that newer build with consent before sending a test link.
 
-The manual **Publish signed GPUI release** workflow is the production executor.
-It builds on Windows with the public repository variable
+The **Publish signed GPUI release** workflow runs on pushes to this repository's
+`main` branch. A manual run on `main` remains available for recovery. Only a
+manual run can opt into a retained starter. It builds on Windows with the public repository variable
 `GPUI_UPDATE_PUBLIC_KEY_HEX`. Only the protected `gpui-release` environment
 supplies `GPUI_UPDATE_PRIVATE_KEY_PEM` to the separate signing step. Set the
 environment to allow deployments from main only before storing the key. PRs,
-pushes, non-main refs, and other repositories cannot publish. Do not copy the
+non-main refs (including tags), and other repositories cannot publish. Do not copy the
 private key into a repository variable, chat, or a PR artifact.

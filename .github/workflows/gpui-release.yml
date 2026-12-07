@@ -1,6 +1,8 @@
 name: Publish signed GPUI release
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       retain_starter:
@@ -17,7 +19,10 @@ concurrency:
 
 jobs:
   build:
-    if: github.repository == 'rteats/mpei-lite-win' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'rteats/mpei-lite-win' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: windows-2022
     outputs:
       version: ${{ steps.version.outputs.value }}
@@ -54,7 +59,10 @@ jobs:
 
   publish:
     needs: build
-    if: github.repository == 'rteats/mpei-lite-win' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'rteats/mpei-lite-win' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     environment: gpui-release
     permissions:
@@ -90,7 +98,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GPUI_PUBLIC_KEY: ${{ vars.GPUI_UPDATE_PUBLIC_KEY_HEX }}
           VERSION: ${{ needs.build.outputs.version }}
-          RETAIN_STARTER: ${{ inputs.retain_starter }}
+          RETAIN_STARTER: ${{ github.event_name == 'workflow_dispatch' && inputs.retain_starter }}
         run: |
           set -euo pipefail
           args=()

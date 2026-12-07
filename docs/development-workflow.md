@@ -12,10 +12,11 @@ All implementation changes through PRs. Windows CI: format check, Clippy, regres
 
 The rolling Latest Windows download is the standalone GPUI Schedule executable
 `MPEI-Lite-Win.exe`, with `update.json` and `update.json.sig`. There is no
-maintained Win32 download after cutover and no installer. Main merges run
-checks only. An explicit [GPUI release run](gpui-public-schedule.md#publish-a-sealed-update)
-builds the exact main commit, sets its independent Moscow-time version,
-and signs it in the main-only release environment. Pull requests cannot publish.
+maintained Win32 download and no installer. Pushes to `main` start the
+[GPUI release workflow](gpui-public-schedule.md#publish-a-sealed-update). It builds
+the exact commit, sets its Moscow-time version, and signs it in the main-only
+release environment. Pull requests cannot publish. A manual run on `main`
+is available for recovery.
 
 The publisher verifies the full staged bundle, then promotes the executable,
 signature and manifest. Mixed assets fail verification during an interruption.
