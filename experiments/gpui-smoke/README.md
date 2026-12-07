@@ -232,3 +232,13 @@ disk, source, or a CI artifact. The window owns the received packet read-only
 and uses the existing verifier on its worker thread; it never signs an offer.
 This is a trusted local bootstrap for test data, not a production trust
 anchor, update transport, or public feed.
+
+## Direct Schedule date selection (#46)
+
+Click the week range or press **Ctrl+G** on the timetable. Browse months with
+Page Up / Page Down and select a day with arrows or mouse. Enter or
+**Открыть неделю** opens the selected date's Moscow week. Escape or **Отмена**
+returns to the previous timetable and lesson without loading another week.
+Dates outside the embedded fixture data show a labeled empty timetable for
+the same target; no live data is loaded. The X11 Schedule test drives
+cancellation, the September/October boundary and return to Today.

@@ -1,4 +1,6 @@
 //! Isolated, synthetic GPUI timetable. No production service or storage adapter.
+#[path = "../schedule/calendar.rs"]
+mod calendar;
 #[path = "../schedule/input.rs"]
 mod input;
 #[path = "../schedule/model.rs"]
@@ -8,6 +10,7 @@ mod profile;
 #[path = "../schedule/search.rs"]
 mod search;
 
+use calendar::Calendar;
 use gpui::{
     App, Application, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent,
     ScrollHandle, Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
@@ -47,6 +50,7 @@ struct Timetable {
     editing: Option<TargetKey>,
     save: Option<Sender<ScheduleProfile>>,
     search_open: bool,
+    calendar: Option<Calendar>,
     debounce: Option<Task<()>>,
     focus: FocusHandle,
     trace: Option<Sender<String>>,
@@ -106,6 +110,7 @@ impl Timetable {
     }
 
     fn select_tab(&mut self, index: usize) {
+        self.calendar = None;
         self.reveal_slot |= self.active != index && index == 0;
         self.active = index;
     }
@@ -139,6 +144,11 @@ impl Timetable {
                 && let Some(target) = self.search.selected_result()
             {
                 self.toggle_favorite(target, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "g" && !mods.shift && self.active == 0 && !self.search_open {
+                self.open_calendar(window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -198,6 +208,33 @@ impl Timetable {
             cx.stop_propagation();
             return;
         }
+        if let Some(calendar) = &mut self.calendar {
+            match key {
+                "pageup" => calendar.step_month(false),
+                "pagedown" => calendar.step_month(true),
+                "left" => calendar.step_days(-1),
+                "right" => calendar.step_days(1),
+                "up" => calendar.step_days(-7),
+                "down" => calendar.step_days(7),
+                "home" => calendar.selected = calendar.first(),
+                "end" => calendar.selected = calendar.last(),
+                "enter" => {
+                    self.confirm_calendar(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "escape" => {
+                    self.calendar = None;
+                    self.changed(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => return,
+            }
+            self.calendar_changed(cx);
+            cx.stop_propagation();
+            return;
+        }
         match key {
             "pageup" => self.schedule.step_week(-1),
             "pagedown" => self.schedule.step_week(1),
@@ -250,6 +287,7 @@ impl Timetable {
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.calendar = None;
         self.search_open = true;
         self.search_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.changed(window, cx);
@@ -714,6 +752,126 @@ impl Timetable {
             }))
     }
 
+    fn open_calendar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.calendar = Some(Calendar::from_week(
+            self.schedule.week().snapshot.week.date(),
+        ));
+        self.focus.focus(window);
+        self.calendar_changed(cx);
+    }
+
+    fn calendar_changed(&self, cx: &mut Context<Self>) {
+        if let Some(calendar) = self.calendar {
+            self.trace(format_args!("calendar {}", calendar.selected));
+        }
+        cx.notify();
+    }
+
+    fn confirm_calendar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(calendar) = self.calendar.take() {
+            self.schedule.show_date(calendar.selected);
+            self.reveal_slot = true;
+            self.changed(window, cx);
+        }
+    }
+
+    fn calendar_view(&self, calendar: Calendar, cx: &mut Context<Self>) -> Div {
+        div().p(px(16.)).child(
+            div()
+                .w(px(350.))
+                .p(px(12.))
+                .bg(rgb(PANEL))
+                .rounded_lg()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(17.))
+                        .font_weight(FontWeight::BOLD)
+                        .child("Выбор даты"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            button("calendar-prev", "‹", true)
+                                .w(px(42.))
+                                .on_click(cx.listener(|me, _, _, cx| {
+                                    if let Some(calendar) = &mut me.calendar {
+                                        calendar.step_month(false);
+                                    }
+                                    me.calendar_changed(cx);
+                                })),
+                        )
+                        .child(calendar.title())
+                        .child(button("calendar-next", "›", true).w(px(42.)).on_click(
+                            cx.listener(|me, _, _, cx| {
+                                if let Some(calendar) = &mut me.calendar {
+                                    calendar.step_month(true);
+                                }
+                                me.calendar_changed(cx);
+                            }),
+                        )),
+                )
+                .child(div().flex().gap(px(4.)).children(DAYS.map(|day| {
+                    div()
+                        .flex()
+                        .justify_center()
+                        .w(px(42.))
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED))
+                        .child(day)
+                })))
+                .children(calendar.cells().map(|row| {
+                    div().flex().gap(px(4.)).children(row.map(|date| {
+                        if let Some(date) = date {
+                            button(
+                                ("calendar-day", date.day() as usize),
+                                date.day().to_string(),
+                                true,
+                            )
+                            .w(px(42.))
+                            .when(date == calendar.selected, |b| b.bg(rgb(SELECTED)))
+                            .on_click(cx.listener(move |me, _, _, cx| {
+                                if let Some(calendar) = &mut me.calendar {
+                                    calendar.selected = date;
+                                }
+                                me.calendar_changed(cx);
+                            }))
+                            .into_any_element()
+                        } else {
+                            div().w(px(42.)).h(px(31.)).into_any_element()
+                        }
+                    }))
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(
+                            button("calendar-cancel", "Отмена", true).on_click(cx.listener(
+                                |me, _, window, cx| {
+                                    me.calendar = None;
+                                    me.changed(window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            button("calendar-confirm", "Открыть неделю", true)
+                                .bg(rgb(TAB_ACTIVE))
+                                .on_click(
+                                    cx.listener(|me, _, window, cx| {
+                                        me.confirm_calendar(window, cx)
+                                    }),
+                                ),
+                        ),
+                ),
+        )
+    }
+
     fn week_bar(&self, cx: &mut Context<Self>) -> Div {
         let week = self.schedule.week().snapshot.week;
         let first = week.date();
@@ -726,18 +884,18 @@ impl Timetable {
             u8::from(last.month()),
             last.year()
         );
-        let can_prev = self.schedule.current > 0;
-        let can_next = self.schedule.current + 1 < self.schedule.weeks.len();
+        let can_prev = self.schedule.can_step_week(-1);
+        let can_next = self.schedule.can_step_week(1);
         div()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(10.))
             .child(
-                div()
+                button("open-calendar", format!("{label} ▾"), true)
                     .text_size(px(17.))
                     .font_weight(FontWeight::BOLD)
-                    .child(label),
+                    .on_click(cx.listener(|this, _, window, cx| this.open_calendar(window, cx))),
             )
             .child(
                 div()
@@ -1160,6 +1318,11 @@ impl Render for Timetable {
                     .flex_1()
                     .min_h_0()
                     .into_any_element()
+            } else if let Some(calendar) = self.calendar {
+                self.calendar_view(calendar, cx)
+                    .flex_1()
+                    .min_h_0()
+                    .into_any_element()
             } else {
                 div()
                     .id("service-content")
@@ -1196,6 +1359,14 @@ impl Render for Timetable {
                                             })),
                                     ),
                             )
+                            .when(self.schedule.outside_fixtures(), |grid| {
+                                grid.child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(rgb(MUTED))
+                                        .child("Нет тестовых данных на эту неделю."),
+                                )
+                            })
                             .child(self.grid(wide, reveal, cx));
                         div()
                             .flex()
@@ -1283,6 +1454,7 @@ fn main() {
                         editing: None,
                         save,
                         search_open: restored.is_none(),
+                        calendar: None,
                         debounce: None,
                         focus,
                         trace,

@@ -61,7 +61,7 @@ jobs:
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-profile-linux
       - name: Drive the disposable update demo under X11
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/43-offline-signed-feed'
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/46-gpui-date-picker'
         run: |
           cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
           bash experiments/gpui-smoke/smoke-update-linux.sh \
@@ -107,7 +107,7 @@ jobs:
             -Schedule -Samples 1 -NoScreenshots `
             -OutputDirectory gpui-evidence-schedule-windows
       - name: Test proof and open the disposable updater window
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/43-offline-signed-feed'
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/46-gpui-date-picker'
         shell: powershell
         run: |
           cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
@@ -158,7 +158,7 @@ jobs:
 
   signal-update-demo:
     needs: [audit, linux, windows]
-    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/43-offline-signed-feed'
+    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/46-gpui-date-picker'
     permissions:
       pull-requests: write
     runs-on: ubuntu-24.04
