@@ -93,13 +93,16 @@ stop() {
     exit 1
 }
 start accepted
-frame 01-ready
-xdotool key c
 await_state 'checking 1'
 xdotool key h
 await_state 'responsive'
+frame 01-checking
 await_state 'offered 2026.12.07.2'
 frame 02-offer offered
+awk '/^checking 1$/{a=NR}
+     /^responsive$/{b=NR}
+     /^offered 2026\.12\.07\.2$/{c=NR}
+     END{exit !(a && a<b && b<c)}' "$current"
 assert_no_stage
 click 67 284
 await_state 'declined 2026.12.07.1'
@@ -121,19 +124,16 @@ awk '/^specimen exited 2026\.12\.07\.1$/{a=NR}
 frame 04-applied
 stop
 start rejected --unsigned
-xdotool key c
 await_state 'rejected'
 if grep -q '^offered ' "$current"; then echo 'Unsigned fixture exposed an update' >&2; exit 1; fi
 assert_no_stage
 frame 05-rejected
 stop
 start unavailable --none
-xdotool key c
 await_state 'unavailable'
 frame 06-unavailable
 stop
 start rollback --failed-relaunch
-xdotool key c
 await_state 'offered 2026.12.07.2'
 click 173 284
 await_state 'restored executable 2026.12.07.1'
@@ -141,4 +141,14 @@ await_state 'launch failed 2026.12.07.1'
 if grep -q '^installed 2026.12.07.2' "$current"; then echo 'Launch failure reported success' >&2; exit 1; fi
 frame 07-restored
 stop
-echo 'Linux GPUI updater passed input, consent, real restart and rollback.'
+start tampered --tampered
+await_state 'rejected'
+assert_no_stage
+frame 08-tampered
+stop
+start wrong --wrong-key
+await_state 'rejected'
+assert_no_stage
+frame 09-wrong-key
+stop
+echo 'Linux GPUI updater passed automatic discovery, consent, restart and separate trust cases.'

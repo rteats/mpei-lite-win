@@ -201,7 +201,7 @@ cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked
 experiments/gpui-smoke/target/release/mpei-gpui-updater
 ```
 
-Check for an offer, then choose **Позже** to leave the synthetic installation
+The window checks automatically. Choose **Позже** to leave the synthetic installation
 unchanged or **Обновить** to apply the authenticated fixture. Two tiny programs
 with distinct compiled versions are embedded at build time. The old one runs
 while the offer is displayed. The sealed worker verifies the staged bytes, then
@@ -209,7 +209,7 @@ the demo waits for the old process to exit before promoting into its own
 temporary executable path. The current version changes only after the new
 process itself reports the expected version. `--failed-relaunch` exercises a
 new process that fails at startup; the controller restores and checks the old
-copy once. `--unsigned` and `--none` demonstrate rejection and lack of an offer.
+copy once. `--unsigned`, `--wrong-key`, `--tampered` and `--none` demonstrate rejection or lack of an offer.
 
 Closing the demo removes its temporary files, and re-opening starts a new
 old-version rehearsal. The fixture accepts no launch paths, commands, real
@@ -221,3 +221,14 @@ On Linux, `smoke-update-linux.sh <binary> <evidence-directory>` drives actual
 keyboard and mouse input, confirms a stale result is ignored, validates the
 old-exit → replacement → new-launch sequence and captures the rollback state.
 Hosted Windows runs both genuine process tests and a GPUI startup/close smoke.
+
+### Offline publisher and trust (#43)
+
+A one-shot child of the compiled fixture runs in publisher mode before the
+window opens. It generates an ephemeral key in memory, supplies its public
+trust value on a separate pipe, writes bounded manifest/signature/build fields
+to the bundle pipe, and exits. The private key never reaches the UI process,
+disk, source, or a CI artifact. The window owns the received packet read-only
+and uses the existing verifier on its worker thread; it never signs an offer.
+This is a trusted local bootstrap for test data, not a production trust
+anchor, update transport, or public feed.
