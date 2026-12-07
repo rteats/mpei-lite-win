@@ -10,7 +10,13 @@ mkdir -p "$2"
 out=$(realpath "$2")
 unset WAYLAND_DISPLAY WAYLAND_SOCKET
 export XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 LC_ALL=C.UTF-8
-export VK_DRIVER_FILES=${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.x86_64.json}
+if [[ -z ${VK_DRIVER_FILES:-} ]]; then
+    # Debian and Ubuntu package lavapipe under different JSON filenames.
+    shopt -s nullglob
+    icds=(/usr/share/vulkan/icd.d/lvp_icd*.json /etc/vulkan/icd.d/lvp_icd*.json)
+    [[ ${#icds[@]} -gt 0 ]] || { echo "Install the Mesa lavapipe Vulkan ICD." >&2; exit 1; }
+    export VK_DRIVER_FILES="${icds[0]}"
+fi
 current=
 pid=
 scratch=$(mktemp -d)
@@ -34,7 +40,20 @@ start() {
     shift
     TMPDIR="$scratch" "$app" "$@" > "$current" 2>&1 &
     pid=$!
-    wid=$(timeout 8s xdotool search --sync --onlyvisible --name '^MPEI Update Fixture$' | head -n1)
+    wid=
+    for ((attempt=0; attempt<160; attempt++)); do
+        if ! kill -0 "$pid" 2>/dev/null; then break; fi
+        if wid=$(xdotool search --onlyvisible --pid "$pid" --name '^MPEI Update Fixture$' | head -n1) &&
+            [[ -n $wid ]]; then
+            break
+        fi
+        sleep 0.05
+    done
+    if [[ -z $wid ]]; then
+        cat "$current" >&2
+        echo 'Updater window did not appear' >&2
+        exit 1
+    fi
     xdotool windowfocus --sync "$wid"
     await_state 'ready 2026.12.07.1'
 }

@@ -114,7 +114,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = Resolve-Path experiments/gpui-smoke/target/release/mpei-gpui-updater.exe
           $log = Join-Path (Resolve-Path gpui-evidence-windows) 'update-fixture.log'
-          $app = Start-Process $exe.Path -RedirectStandardError $log -PassThru
+          $start = [Diagnostics.ProcessStartInfo]::new($exe.Path)
+          $start.UseShellExecute = $false
+          $start.WorkingDirectory = Split-Path -Parent $exe.Path
+          $start.RedirectStandardError = $true
+          $app = [Diagnostics.Process]::Start($start)
+          $stderr = $app.StandardError.ReadToEndAsync()
           try {
               $deadline = [DateTime]::UtcNow.AddSeconds(20)
               do {
@@ -123,14 +128,17 @@ jobs:
                   if ($app.HasExited) { throw 'Synthetic updater exited at startup.' }
                   $visible = $app.MainWindowHandle -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq 'MPEI Update Fixture'
               } until ($visible -or [DateTime]::UtcNow -gt $deadline)
-              if (!$visible -or !(Select-String -Quiet -SimpleMatch 'ready 2026.12.07.1' $log)) {
-                  throw 'Synthetic updater did not open its ready window.'
-              }
-              if (!$app.CloseMainWindow() -or !$app.WaitForExit(5000) -or $app.ExitCode -ne 0) {
-                  throw 'Synthetic updater did not close normally.'
+              if (!$visible) { throw 'Synthetic updater window did not appear.' }
+              if (!$app.CloseMainWindow()) { throw 'Could not post WM_CLOSE to the updater window.' }
+              if (!$app.WaitForExit(5000)) { throw 'Synthetic updater did not exit after WM_CLOSE.' }
+              if ($app.ExitCode -ne 0) { throw "Synthetic updater exited with code $($app.ExitCode)." }
+              if ($stderr.GetAwaiter().GetResult() -notmatch '(?m)^ready 2026\.12\.07\.1\r?$') {
+                  throw 'Synthetic updater did not reach ready state.'
               }
           } finally {
               if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+              [IO.File]::WriteAllText($log, $stderr.GetAwaiter().GetResult())
+              $app.Dispose()
           }
       - uses: actions/upload-artifact@v6
         if: always()
