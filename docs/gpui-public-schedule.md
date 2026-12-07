@@ -51,3 +51,34 @@ bytes only as a temporary transaction backup until the replacement is verified. 
 Do not hand off either GPUI build as an acceptance download until the released
 assets and a real in-app consent/restart check have been verified. This draft
 seals assets without publishing; it does not provision signing or move a tag.
+
+### Publish a sealed update
+
+Verify the bundle without contacting GitHub first:
+
+```text
+python3 experiments/gpui-smoke/gpui_publish.py --bundle BUNDLE --version VERSION --commit SOURCE_COMMIT --public-key PUBLIC_KEY_HEX
+```
+
+Only an authenticated, authorized release executor may add `--apply`. Run
+one publication at a time, from the exact current main commit after Win32
+publication has been retired. The publisher checks the sealed bundle again,
+then verifies all staged asset hashes before moving any canonical asset.
+It serves the signed manifest last: a reader seeing partly replaced assets
+cannot install an update. If an API request is interrupted, rerun with the
+same verified bundle. Previous bytes are temporary transaction assets, not
+a maintained Win32 download.
+
+For first acceptance only, run the first GPUI publication with
+`--retain-starter`. Publish the newer signed build normally. The generated
+GPUI test executable stays available at its versioned filename while the
+ordinary download and updater point at the newer build. Verify the app finds,
+installs, and opens that newer build with consent before sending a test link.
+
+The manual **Publish signed GPUI release** workflow is the production executor.
+It builds on Windows with the public repository variable
+`GPUI_UPDATE_PUBLIC_KEY_HEX`. Only the protected `gpui-release` environment
+supplies `GPUI_UPDATE_PRIVATE_KEY_PEM` to the separate signing step. Set the
+environment to allow deployments from main only before storing the key. PRs,
+pushes, non-main refs, and other repositories cannot publish. Do not copy the
+private key into a repository variable, chat, or a PR artifact.
