@@ -112,7 +112,8 @@ impl Trial {
                 eprintln!("specimen launched {NEW}");
                 Ok(Restart::Installed)
             }
-            Err(_) => {
+            Err(error) => {
+                eprintln!("specimen launch did not attest {NEW}: {error}");
                 // Both originals are embedded. Restore once; never retry the
                 // rejected launch or report success based solely on file bytes.
                 self.install(OLD_BYTES)?;
@@ -174,7 +175,7 @@ impl Trial {
         if fail {
             command.env("MPEI_FIXTURE_FAIL_START", "1");
         }
-        let mut process = Running(command.spawn()?);
+        let mut process = Running(spawn_specimen(&mut command, || {})?);
         let deadline = Instant::now() + TIMEOUT;
         loop {
             if process.0.try_wait()?.is_some() {
@@ -192,6 +193,25 @@ impl Trial {
             thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+fn spawn_specimen(command: &mut Command, mut on_busy: impl FnMut()) -> io::Result<Child> {
+    // A concurrent Linux fork can briefly keep a write handle alive. Retry
+    // only a failed exec for this already-verified fixture, never a started
+    // child or a launch that failed its version attestation.
+    for _ in 0..10 {
+        match command.spawn() {
+            Err(error)
+                if cfg!(target_os = "linux")
+                    && error.kind() == io::ErrorKind::ExecutableFileBusy =>
+            {
+                on_busy();
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+    command.spawn()
 }
 
 fn startup_note(path: &Path) -> io::Result<String> {
@@ -217,6 +237,26 @@ mod tests {
             startup_note(&trial.directory.path().join(LAUNCH_NOTE)).unwrap(),
             NEW
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn waits_for_a_temporary_writer_before_starting_the_verified_specimen() -> io::Result<()> {
+        let trial = Trial {
+            active: None,
+            directory: tempfile::tempdir()?,
+        };
+        trial.install(NEW_BYTES)?;
+        let mut writer = Some(fs::OpenOptions::new().write(true).open(trial.program())?);
+        let mut command = Command::new(trial.program());
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .env_remove("MPEI_FIXTURE_FAIL_START");
+        let process = Running(spawn_specimen(&mut command, || drop(writer.take()))?);
+        assert!(writer.is_none());
+        assert_eq!(fs::read(trial.program())?, NEW_BYTES);
+        process.shutdown()
     }
 
     #[test]

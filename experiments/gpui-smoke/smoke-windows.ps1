@@ -356,7 +356,7 @@ function Invoke-ScheduleUpdateRehearsal {
     $oldDigest = (Get-FileHash -LiteralPath $gpuiPath -Algorithm SHA256).Hash
     $newDigest = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash
     $group = -join ([char[]]@(0x422, 0x415, 0x421, 0x422, 0x2d, 0x30, 0x31))
-    foreach ($scenario in @('bad-signature', 'signed', 'fail-launch')) {
+    foreach ($scenario in @('bad-signature', 'signed', 'fail-launch', 'blocked-replacement')) {
         $log = Join-Path $evidence "$scenario.log"
         $errorLog = Join-Path $evidence "$scenario.stderr.log"
         $arguments = '"' + $gpuiPath + '" "' + $candidate + '" ' + $scenario
@@ -407,7 +407,11 @@ function Invoke-ScheduleUpdateRehearsal {
                 [void](Wait-Smoke $controller { (Last-Trace $trace 'app-update ') -eq 'app-update offered 2026.12.07.2' } 'No verified re-check.')
                 [void](Wait-Smoke $controller { Test-RehearsalOffer $window.Handle } 'The rechecked offer controls did not paint.')
                 [GpuiSmoke]::Click($window.Handle, 745, 108)
-                $verdict = if ($scenario -eq 'signed') { 'installed 2026.12.07.2' } else { 'restored 2026.12.07.1' }
+                $verdict = switch ($scenario) {
+                    'signed' { 'installed 2026.12.07.2' }
+                    'blocked-replacement' { 'blocked 2026.12.07.1' }
+                    default { 'restored 2026.12.07.1' }
+                }
                 [void](Wait-Smoke $controller { @(Read-Trace $log) -contains $verdict } 'No verified restart outcome.' 30000)
                 if (@(Read-Trace $log) -notcontains 'old-exited 2026.12.07.1') { throw 'No original process exit evidence.' }
                 $expectedDigest = if ($scenario -eq 'signed') { $newDigest } else { $oldDigest }
@@ -422,6 +426,19 @@ function Invoke-ScheduleUpdateRehearsal {
                 $window = Wait-Smoke $controller { Find-RehearsalWindow $installation } 'Restarted Schedule window missing.'
                 if ($window.ProcessId -eq $oldProcessId) { throw 'The original process is still running.' }
                 [GpuiSmoke]::BringFront($window.Handle, $window.ProcessId)
+                if ($scenario -eq 'blocked-replacement') {
+                    if (@(Read-Trace $log) -notcontains 'held Windows executable sharing lock') {
+                        throw 'No real Windows sharing lock in the denial scenario.'
+                    }
+                    $reopened = @(Read-Trace $restartedTrace)
+                    if ($reopened -notcontains 'app-update replacement blocked' -or
+                        @($reopened -eq 'app-update window 2026.12.07.1').Count -ne 1 -or
+                        (Test-Path -LiteralPath (Join-Path $installation 'new.trace')) -or
+                        (Test-Path -LiteralPath (Join-Path $installation 'approval'))) {
+                        throw 'The old window did not reopen once with a cleared update and a blocked notice.'
+                    }
+                    Save-NativeFrame $window.Handle (Join-Path $evidence 'blocked-replacement-reopened.png')
+                }
             }
             Copy-Item -LiteralPath $trace -Destination (Join-Path $evidence "$scenario-old.trace")
             [GpuiSmoke]::ControlKey($window.Handle, 0x51, $false)
@@ -452,7 +469,7 @@ function Invoke-ScheduleUpdateRehearsal {
             $controller.Dispose()
         }
     }
-    'Hosted Windows GPUI in-app update, consent, restart and rollback passed.'
+    'Hosted Windows GPUI in-app update, consent, restart, rollback and blocked replacement passed.'
 }
 
 function Invoke-PortableSchedule {

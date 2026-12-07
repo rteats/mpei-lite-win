@@ -55,6 +55,7 @@ struct ScheduleUpdate {
     read_failed: bool,
     applying: bool,
     apply_failed: bool,
+    replacement_blocked: bool,
 }
 
 struct Timetable {
@@ -141,6 +142,7 @@ impl Timetable {
         }
         let request = update.flow.begin();
         update.apply_failed = false;
+        update.replacement_blocked = false;
         update.read_failed = false;
         let inbox = update.inbox.clone();
         self.trace(format_args!("app-update checking"));
@@ -211,6 +213,11 @@ impl Timetable {
         let update = self.update.as_ref()?;
         let text = if update.applying {
             "Подготовка проверенной сборки к перезапуску…".into()
+        } else if update.replacement_blocked {
+            format!(
+                "Обновление не установлено. Открыта прежняя версия {}.",
+                app_update::VERSION
+            )
         } else if update.apply_failed {
             "Не удалось подготовить тестовое обновление.".into()
         } else if update.read_failed {
@@ -275,7 +282,14 @@ impl Timetable {
                 .px(px(16.))
                 .py(px(4.))
                 .bg(rgb(PANEL))
-                .child(div().h(px(24.)).child(text))
+                .child(
+                    div()
+                        .h(px(24.))
+                        .when(update.replacement_blocked, |row| {
+                            row.text_color(rgb(0xffd78c))
+                        })
+                        .child(text),
+                )
                 .child(actions),
         )
     }
@@ -1660,6 +1674,13 @@ impl Render for Timetable {
         if self.viewport != dimensions {
             if self.viewport == (0, 0) && self.update.is_some() {
                 self.trace(format_args!("app-update window {}", app_update::VERSION));
+                if self
+                    .update
+                    .as_ref()
+                    .is_some_and(|update| update.replacement_blocked)
+                {
+                    self.trace(format_args!("app-update replacement blocked"));
+                }
             }
             self.viewport = dimensions;
             self.reveal_slot = true;
@@ -1815,6 +1836,7 @@ fn main() {
             read_failed: false,
             applying: false,
             apply_failed: false,
+            replacement_blocked: std::env::var_os("MPEI_FIXTURE_REPLACEMENT_BLOCKED").is_some(),
         })
     } else {
         None
