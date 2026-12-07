@@ -12,11 +12,12 @@ param(
     [ValidateRange(1, 30)][int]$IdleSeconds = 2,
     [ValidateRange(0, 480)][int]$ExpectedDpi = 0,
     [switch]$Schedule,
+    [switch]$PortableSchedule,
     [switch]$NoScreenshots
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Schedule) { $Title = 'MPEI GPUI Schedule' }
+if ($Schedule -or $PortableSchedule) { $Title = 'MPEI GPUI Schedule' }
 if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitProcess) {
     throw 'This smoke needs 64-bit PowerShell on an interactive Windows desktop.'
 }
@@ -335,7 +336,7 @@ function Test-RehearsalOffer([IntPtr]$Window, [switch]$Declined) {
     } finally { $graphics.Dispose(); $bitmap.Dispose() }
 }
 
-function Save-RehearsalFrame([IntPtr]$Window, [string]$Path) {
+function Save-NativeFrame([IntPtr]$Window, [string]$Path) {
     [GpuiSmoke]::RequireForeground($Window)
     [void][GpuiSmoke]::DwmFlush()
     $rect = [GpuiSmoke]::ScreenClient($Window)
@@ -393,7 +394,7 @@ function Invoke-ScheduleUpdateRehearsal {
                 [GpuiSmoke]::ControlKey($window.Handle, 0x55, $false)
                 [void](Wait-Smoke $controller { (Last-Trace $trace 'app-update ') -eq 'app-update offered 2026.12.07.2' } 'No verified offer.')
                 [void](Wait-Smoke $controller { Test-RehearsalOffer $window.Handle } 'The offer controls did not paint.')
-                Save-RehearsalFrame $window.Handle (Join-Path $evidence "$scenario-offer.png")
+                Save-NativeFrame $window.Handle (Join-Path $evidence "$scenario-offer.png")
                 [GpuiSmoke]::Click($window.Handle, 665, 108)
                 [GpuiSmoke]::NeutralCursor($window.Handle)
                 [void](Wait-Smoke $controller { (Last-Trace $trace 'app-update ') -eq 'app-update declined' } 'Decline did not reach the Schedule window.')
@@ -433,7 +434,7 @@ function Invoke-ScheduleUpdateRehearsal {
             }
         } catch {
             if ($window) {
-                try { Save-RehearsalFrame $window.Handle (Join-Path $evidence "$scenario-failure.png") }
+                try { Save-NativeFrame $window.Handle (Join-Path $evidence "$scenario-failure.png") }
                 catch { Write-Warning "Could not capture the failed rehearsal frame: $_" }
             }
             if ($trace -and (Test-Path -LiteralPath $trace)) {
@@ -452,6 +453,85 @@ function Invoke-ScheduleUpdateRehearsal {
         }
     }
     'Hosted Windows GPUI in-app update, consent, restart and rollback passed.'
+}
+
+function Invoke-PortableSchedule {
+    Add-Type -AssemblyName System.Drawing
+    $folderName = (-join ([char[]]@(0x41C, 0x42D, 0x418))) + ' Portable Test'
+    $folder = (New-Item -Path (Join-Path $scratch $folderName) -ItemType Directory).FullName
+    # The fixture only accepts a named direct child of the process temp root.
+    # Keep both the temp root and profile separate from the installation.
+    $profile = (New-Item -Path (Join-Path $scratch 'mpei-gpui-profile.portable') -ItemType Directory).FullName
+    $exe = Join-Path $folder 'MPEI-Lite-GPUI.exe'
+    Copy-Item -LiteralPath $gpuiPath -Destination $exe
+    $digest = (Get-FileHash -LiteralPath $gpuiPath -Algorithm SHA256).Hash
+    if (@(Get-ChildItem -LiteralPath $folder -Force).Count -ne 1 -or
+        (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $digest) {
+        throw 'Standalone folder must start with just the unchanged executable.'
+    }
+    "$digest  MPEI-Lite-GPUI.exe" | Set-Content -LiteralPath (Join-Path $evidence 'executable.sha256') -Encoding Ascii
+
+    $group = -join ([char[]]@(0x422, 0x415, 0x421, 0x422, 0x2d, 0x30, 0x31))
+    foreach ($phase in @('first', 'restored')) {
+        $trace = Join-Path $evidence "$phase.trace"
+        Remove-Item -LiteralPath $trace -ErrorAction SilentlyContinue
+        $start = [Diagnostics.ProcessStartInfo]::new($exe)
+        $start.UseShellExecute = $false
+        $start.WorkingDirectory = $folder
+        $start.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
+        $start.EnvironmentVariables['TEMP'] = $scratch
+        $start.EnvironmentVariables['TMP'] = $scratch
+        $start.EnvironmentVariables['LOCALAPPDATA'] = $profile
+        $start.EnvironmentVariables['MPEI_GPUI_PROFILE_DIR'] = $profile
+        $start.EnvironmentVariables['MPEI_GPUI_TRACE'] = $trace
+        [void]$start.EnvironmentVariables.Remove('MPEI_GPUI_WEEK_SMOKE')
+        $process = [Diagnostics.Process]::Start($start)
+        $window = [IntPtr]::Zero
+        try {
+            $window = Wait-Smoke $process {
+                $handle = [GpuiSmoke]::Find($process.Id, $Title, $null)
+                if ($handle -ne [IntPtr]::Zero) { $handle }
+            } 'Standalone executable never showed its own Schedule window.'
+            [GpuiSmoke]::Place($window, 800, 650)
+            [GpuiSmoke]::BringFront($window, $process.Id)
+            [void](Wait-Smoke $process { @(Read-Trace $trace) -contains 'render 800 650 compact' } 'Standalone window did not render.')
+            if ($phase -eq 'first') {
+                [void](Wait-Smoke $process {
+                    (Last-Trace $trace 'profile ') -eq 'profile favorites=[] recent=[] selected=-'
+                } 'The standalone profile did not start empty.')
+                Save-NativeFrame $window (Join-Path $evidence 'first-search.png')
+                [GpuiSmoke]::Key($window, 0x30)
+                [GpuiSmoke]::Key($window, 0x31)
+                [void](Wait-Smoke $process {
+                    (Last-Trace $trace 'search ') -like 'search schedule open all ready "01"*'
+                } 'No result for the fixture group.')
+                [GpuiSmoke]::ControlKey($window, 0x44, $false)
+                [GpuiSmoke]::Key($window, 0x0D)
+            }
+            [void](Wait-Smoke $process {
+                (Last-Trace $trace 'profile ') -eq "profile favorites=[$group] recent=[$group] selected=$group" -and
+                    (Last-Trace $trace 'search ') -like 'search schedule closed *'
+            } 'The standalone timetable or its favorite was not restored.')
+            # The normal startup path must not use the test updater, even if its
+            # rehearsal shortcut reaches this window.
+            [GpuiSmoke]::ControlKey($window, 0x55, $false)
+            Save-NativeFrame $window (Join-Path $evidence "$phase-timetable.png")
+            [GpuiSmoke]::ControlKey($window, 0x51, $false)
+            if (!$process.WaitForExit(10000) -or $process.ExitCode -ne 0) { throw 'Standalone client did not quit cleanly.' }
+            if (@(Read-Trace $trace) -match '^app-update ') { throw 'Normal mode exposed the test updater.' }
+            if (!(Test-Path -LiteralPath (Join-Path $profile 'profile.json') -PathType Leaf)) {
+                throw 'Standalone client did not write the isolated fixture profile.'
+            }
+        } finally {
+            if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
+            $process.Dispose()
+        }
+    }
+    if (@(Get-ChildItem -LiteralPath $folder -Force).Count -ne 1 -or
+        (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $digest) {
+        throw 'The standalone installation was changed by normal startup.'
+    }
+    'Standalone Windows GPUI reopened the saved synthetic timetable.'
 }
 
 function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
@@ -623,6 +703,13 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
 }
 
 try {
+    if ($PortableSchedule) {
+        if ($UpdateSupervisor -or $UpdateCandidate -or $BaselineExecutable) {
+            throw 'The standalone rehearsal accepts only the Schedule executable.'
+        }
+        Invoke-PortableSchedule
+        return
+    }
     if ($UpdateSupervisor -or $UpdateCandidate) {
         if (!$UpdateSupervisor -or !$UpdateCandidate) { throw 'Supply both rehearsal executables.' }
         Invoke-ScheduleUpdateRehearsal

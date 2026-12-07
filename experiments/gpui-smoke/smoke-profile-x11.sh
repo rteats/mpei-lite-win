@@ -13,8 +13,7 @@ relaunch_profile() {
     local name=$1
     export MPEI_GPUI_TRACE="$out/$name-events.log"
     started_ms=$(date +%s%3N)
-    "$app" >"$out/$name-app.log" 2>&1 &
-    pid=$!
+    launch_app "$out/$name-app.log"
     wait_for "profile window visible" window
     timeout 5s xdotool windowfocus --sync "$wid"
     wait_for "profile window rendered" schedule_render '800 740 compact'
@@ -99,4 +98,37 @@ run_profile_scenario() {
     wait "$pid"
     pid=
     echo 'Linux GPUI synthetic profile passed (favorites, recent order, restart and corrupt recovery).'
+}
+
+portable_process() {
+    [[ $(readlink "/proc/$pid/exe") == "$portable_dir/MPEI-Lite-GPUI" &&
+       $(readlink "/proc/$pid/cwd") == "$portable_dir" ]]
+}
+
+run_portable_scenario() {
+    portable_process || { echo "GPUI did not start from the standalone folder." >&2; return 1; }
+    wait_for "first run starts in search" profile_state 'favorites=[] recent=[] selected=-'
+    wait_for "first-run search painted" schedule_frame portable-first 800 740 100,139,182338 65,185,365782
+    xdotool type --clearmodifiers '01'
+    wait_for "fixture group found" search_state 'schedule open all ready "01" [ТЕСТ-01]'
+    xdotool key --clearmodifiers ctrl+d Return
+    wait_for "group and favorite recorded" profile_state 'favorites=[ТЕСТ-01] recent=[ТЕСТ-01] selected=ТЕСТ-01'
+    xdotool key --clearmodifiers ctrl+u
+    wait_for "selected timetable painted" schedule_frame portable-selected 800 740 96,171,264664 96,218,243b55 420,315,101827
+    if grep -q '^app-update ' "$MPEI_GPUI_TRACE"; then
+        echo "Ordinary standalone launch used the test updater." >&2
+        return 1
+    fi
+
+    relaunch_profile portable-restored
+    portable_process || { echo "GPUI did not reopen from the standalone folder." >&2; return 1; }
+    wait_for "standalone profile restored before input" profile_state 'favorites=[ТЕСТ-01] recent=[ТЕСТ-01] selected=ТЕСТ-01'
+    wait_for "restored timetable painted" schedule_frame portable-restored 800 740 96,171,264664 96,218,243b55 420,315,101827
+    xdotool key --clearmodifiers ctrl+q
+    wait_for "standalone client closed normally" profile_exited
+    wait "$pid"
+    pid=
+    (cd "$portable_dir"; sha256sum -c "$out/executable.sha256")
+    [[ $(find "$portable_dir" -mindepth 1 -maxdepth 1 -printf '%f\n') == MPEI-Lite-GPUI ]]
+    echo "Standalone GPUI reopened the saved synthetic timetable."
 }

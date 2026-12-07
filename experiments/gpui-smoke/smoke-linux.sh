@@ -4,13 +4,13 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [--schedule|--profile|--cache|--app-update] [--existing-display] /path/to/app /path/to/evidence" >&2
+    echo "Usage: $0 [--schedule|--profile|--portable|--cache|--app-update] [--existing-display] /path/to/app /path/to/evidence" >&2
     exit 2
 }
 
 mode=()
 title='MPEI GPUI Feasibility'
-if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --cache || ${1:-} == --app-update ]]; then
+if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --portable || ${1:-} == --cache || ${1:-} == --app-update ]]; then
     mode=("$1")
     title='MPEI GPUI Schedule'
     shift
@@ -77,7 +77,7 @@ grep -q -E 'deviceName + = llvmpipe' "$out/vulkan.log"
 
 export MPEI_GPUI_TRACE="$out/events.log"
 unset MPEI_GPUI_PROFILE_DIR MPEI_GPUI_WEEK_SMOKE
-if [[ ${mode[0]:-} == --profile || ${mode[0]:-} == --cache ]]; then
+if [[ ${mode[0]:-} == --profile || ${mode[0]:-} == --portable || ${mode[0]:-} == --cache ]]; then
     profile_dir=$(mktemp -d "${TMPDIR:-/tmp}/mpei-gpui-profile.XXXXXXXX")
     export MPEI_GPUI_PROFILE_DIR="$profile_dir"
 fi
@@ -85,6 +85,23 @@ if [[ ${mode[0]:-} == --cache ]]; then
     timeout 6s "$app" --seed-week-cache >"$out/cache-seed.log" 2>&1
     export MPEI_GPUI_WEEK_SMOKE=fail-once
 fi
+portable_dir=
+if [[ ${mode[0]:-} == --portable ]]; then
+    portable_dir="$scratch/Проверка МЭИ"
+    mkdir "$portable_dir"
+    cp -- "$app" "$portable_dir/MPEI-Lite-GPUI"
+    (cd "$portable_dir"; sha256sum MPEI-Lite-GPUI) >"$out/executable.sha256"
+    [[ $(find "$portable_dir" -mindepth 1 -maxdepth 1 -printf '%f\n') == MPEI-Lite-GPUI ]]
+fi
+launch_app() {
+    if [[ -n $portable_dir ]]; then
+        (cd "$portable_dir"; PATH=/usr/bin:/bin exec ./MPEI-Lite-GPUI) >"$1" 2>&1 &
+    else
+        "$app" >"$1" 2>&1 &
+    fi
+    pid=$!
+}
+
 rm -f -- "$out/linux-metrics.txt"
 : >"$MPEI_GPUI_TRACE"
 started_ms=$(date +%s%3N)
@@ -93,10 +110,10 @@ if [[ ${mode[0]:-} == --app-update ]]; then
     cp -- "$app" "$update_dir/schedule-fixture.exe"
     head -c 32 /dev/zero >"$update_dir/trusted-public-key"
     (cd "$update_dir"; exec ./schedule-fixture.exe --app-update-fixture) >"$out/app.log" 2>&1 &
+    pid=$!
 else
-    "$app" >"$out/app.log" 2>&1 &
+    launch_app "$out/app.log"
 fi
-pid=$!
 
 wait_for() {
     local description=$1
@@ -178,6 +195,9 @@ if (( ${#mode[@]} )); then
     if [[ ${mode[0]} == --profile ]]; then
         source "$(dirname -- "$0")/smoke-profile-x11.sh"
         run_profile_scenario
+    elif [[ ${mode[0]} == --portable ]]; then
+        source "$(dirname -- "$0")/smoke-profile-x11.sh"
+        run_portable_scenario
     elif [[ ${mode[0]} == --app-update ]]; then
         xdotool key --clearmodifiers ctrl+u
         wait_for "the actual Schedule window checks for an update" trace_line 'app-update checking'
