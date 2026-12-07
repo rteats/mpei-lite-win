@@ -55,6 +55,11 @@ jobs:
           bash experiments/gpui-smoke/smoke-linux.sh --schedule
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-schedule-linux
+      - name: Verify the synthetic Schedule profile across app restarts
+        run: >-
+          bash experiments/gpui-smoke/smoke-linux.sh --profile
+          experiments/gpui-smoke/target/release/mpei-gpui-schedule
+          gpui-evidence-profile-linux
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -62,6 +67,7 @@ jobs:
           path: |
             gpui-evidence-linux/
             gpui-evidence-schedule-linux/
+            gpui-evidence-profile-linux/
           if-no-files-found: warn
 
   windows:

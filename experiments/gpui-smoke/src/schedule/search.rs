@@ -53,10 +53,68 @@ pub struct Search {
 }
 
 impl Search {
+    #[cfg(test)]
     pub fn new() -> Self {
-        let mut this = Self::default();
-        this.profile.remember_targets(&targets()[..3]);
-        this
+        Self::with_profile(ScheduleProfile::default())
+    }
+
+    pub fn with_profile(saved: ScheduleProfile) -> Self {
+        let known = targets();
+        let mut profile = ScheduleProfile::default();
+        profile.remember_targets(&known[..3]);
+        // Never surface or rewrite unknown stored records, even if they use a
+        // fixture ID. Recover only canonical fixture targets and display names.
+        for favorite in saved
+            .favorites()
+            .iter()
+            .filter(|f| known.contains(&f.target))
+        {
+            profile.toggle_favorite(favorite.target.clone());
+            profile.rename_favorite(favorite.target.key(), favorite.name());
+        }
+        if let Some(selected) = saved.selected().filter(|t| known.contains(t)) {
+            for target in saved.recent().iter().rev().filter(|t| known.contains(t)) {
+                profile.select(target.clone());
+            }
+            profile.select(selected.clone());
+        }
+        let discovered: Vec<_> = known
+            .iter()
+            .filter(|t| saved.local_search(&t.name, Some(t.kind)).contains(t))
+            .cloned()
+            .collect();
+        profile.remember_targets(&discovered);
+        let mut search = Self {
+            profile,
+            ..Self::default()
+        };
+        search.sync_highlight();
+        search
+    }
+
+    pub fn favorites(&self) -> Vec<&mpei_core::schedule::Favorite> {
+        self.profile.matching_favorites(&self.query, self.kind)
+    }
+
+    pub fn recent(&self) -> impl Iterator<Item = &Target> {
+        self.profile.recent().iter().filter(|target| {
+            self.query.trim().is_empty() && self.kind.is_none_or(|kind| target.kind == kind)
+        })
+    }
+
+    fn choices(&self) -> Vec<&Target> {
+        let mut seen = std::collections::HashSet::new();
+        self.state
+            .search_results()
+            .iter()
+            .chain(
+                self.favorites()
+                    .into_iter()
+                    .map(|favorite| &favorite.target),
+            )
+            .chain(self.recent())
+            .filter(|target| seen.insert(target.key()))
+            .collect()
     }
 
     pub fn begin(&mut self) -> Option<SearchRequest> {
@@ -86,18 +144,18 @@ impl Search {
         true
     }
 
-    fn sync_highlight(&mut self) {
-        let results = self.state.search_results();
+    pub fn sync_highlight(&mut self) {
+        let results = self.choices();
         if !results
             .iter()
             .any(|target| Some(target.key()) == self.highlighted)
         {
-            self.highlighted = results.first().map(Target::key);
+            self.highlighted = results.first().map(|target| target.key());
         }
     }
 
     pub fn move_highlight(&mut self, step: isize) {
-        let list = self.state.search_results();
+        let list = self.choices();
         if let Some(index) = list
             .iter()
             .position(|target| Some(target.key()) == self.highlighted)
@@ -110,9 +168,8 @@ impl Search {
     }
 
     pub fn selected_result(&self) -> Option<Target> {
-        self.state
-            .search_results()
-            .iter()
+        self.choices()
+            .into_iter()
             .find(|target| Some(target.key()) == self.highlighted)
             .cloned()
     }

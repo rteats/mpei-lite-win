@@ -170,3 +170,24 @@ mixed Cyrillic/Latin query, out-of-order completion, empty and offline
 results, selection and compact/wide restoration before replaying the
 original timetable scenarios. Hosted Windows checks ASCII search and
 timetable navigation; client input/IME and accessibility remain unverified.
+
+## Issue #24: favorite and recent fixture schedules
+
+Search results offer **В избранное**. Use **Имя** on a favorite (or F2 on
+its highlighted target) to give it a display name; save an empty field
+to restore the original. Ctrl+D toggles the highlighted favorite. Clear the
+query to see recently opened schedules in newest-first order. Up/Down and
+Enter also work for the saved targets. Search filters still apply, and a
+favorite changes only the display name, not the timetable's target identity.
+
+The binary is in-memory by default. The profile smoke passes a fresh
+temporary directory explicitly and exercises relaunch and invalid-profile
+recovery. Only direct temporary directories named `mpei-gpui-profile.*`
+are accepted; no production profile is discovered. The portable core
+enforces its bounded versioned format and atomic writes. A single worker
+serializes profile snapshots in UI order. Never test with real data.
+
+```sh
+bash experiments/gpui-smoke/smoke-linux.sh --profile \
+  experiments/gpui-smoke/target/release/mpei-gpui-schedule gpui-evidence-profile-linux
+```
