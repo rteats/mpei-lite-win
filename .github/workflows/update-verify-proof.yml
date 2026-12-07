@@ -1,0 +1,60 @@
+name: Synthetic signed update proof
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths:
+      - experiments/update-verify/**
+      - .github/workflows/update-verify-proof.yml
+permissions: {}
+concurrency:
+  group: update-verify-proof-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/26-signed-update-proof'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: experiments/update-verify
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - run: |
+          cargo fmt --all -- --check
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo build --release --locked
+      - name: Audit the proof lockfile
+        if: runner.os == 'Linux'
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit --deny yanked
+  signal:
+    needs: verify
+    if: always() && needs.verify.result != 'skipped' && !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/26-signed-update-proof'
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Signal exact-head verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+        run: |
+          set -euo pipefail
+          [[ $PR =~ ^[0-9]+$ && $HEAD_SHA =~ ^[0-9a-f]{40}$ ]]
+          gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            -f "body=DOT_CI_READY_V1 head=$HEAD_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT verify=$VERIFY_RESULT"

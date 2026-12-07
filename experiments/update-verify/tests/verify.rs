@@ -1,0 +1,196 @@
+use mpei_update_verify_proof::{VerifyError, verify_candidate};
+use ring::{
+    digest::{SHA256, digest},
+    rand::SystemRandom,
+    signature::{Ed25519KeyPair, KeyPair},
+};
+use serde_json::{Value, json};
+
+const INSTALLED: &str = "2026.12.05.60001";
+const OFFER: &str = "2026.12.05.60002";
+const PAYLOAD: &[u8] = b"synthetic Windows executable bytes, not a program";
+
+struct Fixture {
+    key: Ed25519KeyPair,
+    manifest: Value,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
+        let hash: String = digest(&SHA256, PAYLOAD)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Self {
+            key,
+            manifest: json!({
+                "schema": 1,
+                "version": OFFER,
+                "commit": "0123456789abcdef0123456789abcdef01234567",
+                "asset": "MPEI-Lite-Win.exe",
+                "platform": "windows-x64",
+                "size": PAYLOAD.len(),
+                "sha256": hash
+            }),
+        }
+    }
+
+    fn sign(&self, bytes: &[u8]) -> Vec<u8> {
+        self.key.sign(bytes).as_ref().to_vec()
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&self.manifest).unwrap()
+    }
+}
+
+#[test]
+fn authentic_newer_candidate_is_accepted() {
+    let f = Fixture::new();
+    let b = f.bytes();
+    let actual = verify_candidate(
+        INSTALLED,
+        f.key.public_key().as_ref(),
+        &b,
+        &f.sign(&b),
+        PAYLOAD,
+    );
+    assert_eq!(
+        actual.as_ref().map(|candidate| candidate.version()),
+        Ok(OFFER)
+    );
+}
+
+#[test]
+fn no_signature_wrong_key_or_modified_bytes_cannot_authorize() {
+    let f = Fixture::new();
+    let other = Fixture::new();
+    let key = f.key.public_key();
+    let bytes = f.bytes();
+    let sig = f.sign(&bytes);
+    assert_eq!(
+        verify_candidate(INSTALLED, key.as_ref(), &bytes, &[], PAYLOAD),
+        Err(VerifyError::UntrustedSignature)
+    );
+    assert_eq!(
+        verify_candidate(
+            INSTALLED,
+            other.key.public_key().as_ref(),
+            &bytes,
+            &sig,
+            PAYLOAD
+        ),
+        Err(VerifyError::UntrustedSignature)
+    );
+    let mut modified = bytes.clone();
+    modified.push(b' ');
+    assert_eq!(
+        verify_candidate(INSTALLED, key.as_ref(), &modified, &sig, PAYLOAD),
+        Err(VerifyError::UntrustedSignature)
+    );
+}
+
+#[test]
+fn signed_input_is_still_checked_for_schema_bounds_and_shape() {
+    let f = Fixture::new();
+    let key = f.key.public_key();
+    let invalid = [
+        (b"{".to_vec(), VerifyError::MalformedManifest),
+        (
+            b"{\"schema\":1,\"schema\":1}".to_vec(),
+            VerifyError::MalformedManifest,
+        ),
+        (vec![b' '; 16 * 1024 + 1], VerifyError::ManifestSize),
+    ];
+    for (bytes, expected) in invalid {
+        assert_eq!(
+            verify_candidate(INSTALLED, key.as_ref(), &bytes, &f.sign(&bytes), PAYLOAD),
+            Err(expected)
+        );
+    }
+
+    let mut extra = f.manifest.clone();
+    extra["unknown"] = json!(true);
+    let bytes = serde_json::to_vec(&extra).unwrap();
+    assert_eq!(
+        verify_candidate(INSTALLED, key.as_ref(), &bytes, &f.sign(&bytes), PAYLOAD),
+        Err(VerifyError::MalformedManifest)
+    );
+}
+
+#[test]
+fn signed_but_wrong_identity_or_version_is_rejected() {
+    let f = Fixture::new();
+    let key = f.key.public_key();
+    let cases = [
+        ("schema", json!(2), VerifyError::UnsupportedSchema),
+        ("asset", json!("other.exe"), VerifyError::WrongAsset),
+        ("platform", json!("windows-arm64"), VerifyError::WrongAsset),
+        ("version", json!("2026.12.04.90000"), VerifyError::NotNewer),
+        ("version", json!(INSTALLED), VerifyError::NotNewer),
+        (
+            "version",
+            json!("2026.02.29.1"),
+            VerifyError::InvalidVersion,
+        ),
+        (
+            "version",
+            json!("2026.12.05.060002"),
+            VerifyError::InvalidVersion,
+        ),
+        (
+            "version",
+            json!("2026.12.05.0"),
+            VerifyError::InvalidVersion,
+        ),
+        ("commit", json!("deadbeef"), VerifyError::InvalidCommit),
+        ("sha256", json!("00"), VerifyError::InvalidDigest),
+        ("size", json!(0), VerifyError::PayloadSize),
+    ];
+    for (field, value, expected) in cases {
+        let mut manifest = f.manifest.clone();
+        manifest[field] = value;
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        assert_eq!(
+            verify_candidate(INSTALLED, key.as_ref(), &bytes, &f.sign(&bytes), PAYLOAD),
+            Err(expected),
+            "{field}: {manifest}"
+        );
+    }
+    let bytes = f.bytes();
+    assert_eq!(
+        verify_candidate("unknown", key.as_ref(), &bytes, &f.sign(&bytes), PAYLOAD),
+        Err(VerifyError::InvalidVersion)
+    );
+    assert!(
+        verify_candidate(
+            "2026.12.05.9",
+            key.as_ref(),
+            &bytes,
+            &f.sign(&bytes),
+            PAYLOAD
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn candidate_cannot_authorize_truncated_or_changed_payload_bytes() {
+    let f = Fixture::new();
+    let b = f.bytes();
+    let sig = f.sign(&b);
+    let key = f.key.public_key();
+    assert_eq!(
+        verify_candidate(INSTALLED, key.as_ref(), &b, &sig, &PAYLOAD[..3]),
+        Err(VerifyError::PayloadSize)
+    );
+    let mut different = PAYLOAD.to_vec();
+    different[0] ^= 1;
+    assert_eq!(
+        verify_candidate(INSTALLED, key.as_ref(), &b, &sig, &different),
+        Err(VerifyError::WrongDigest)
+    );
+}
