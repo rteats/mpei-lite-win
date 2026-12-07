@@ -10,9 +10,19 @@ Stable Rust pinned with rust-toolchain.toml, x86_64-pc-windows-msvc, committed C
 
 All implementation changes through PRs. Windows CI: format check, Clippy, regression tests, release build, dependency vulnerability audit and feasible Windows smoke tests. Use sanitized fixtures rather than live university credentials. Hosted CI does not establish Windows 10 UI compatibility; local validation is necessary.
 
-On successful main merges publish one rolling latest release with MPEI-Lite-Win.exe and update.json plus its signature when update signing infrastructure is ready. Serialize release publishing, embed independent Moscow-time YYYY.MM.DD.N version and Git commit in binary and diagnostics. Do not replace a previously working release with a failed build. Static MSVC runtime where practical; verify standalone execution, no admin or mandatory JVM/.NET/browser; WebView2 optional on demand. No installer initially.
+The rolling Latest Windows download is the standalone GPUI Schedule executable
+`MPEI-Lite-Win.exe`, with `update.json` and `update.json.sig`. There is no
+maintained Win32 download after cutover and no installer. Main merges run
+checks only. An explicit [GPUI release run](gpui-public-schedule.md#publish-a-sealed-update)
+builds the exact main commit, sets its independent Moscow-time version,
+and signs it in the main-only release environment. Pull requests cannot publish.
 
-The rolling publisher stages the verified executable, explicitly moves the `latest` Git tag, and updates the release notes using the binary's build identity. During replacement it retains the previous executable under a backup name. GitHub updates the asset, tag and metadata through separate API calls, so interruption during cutover can temporarily leave the canonical download unavailable. A rerun for current main reuses a matching staged asset. A newer successful build stages and verifies its own executable before resuming the cutover. Publication completes before removing the backup and superseded staging assets. `scripts/Test-RollingRelease.ps1` exercises the recovery against a simulated GitHub API without touching releases.
+The publisher verifies the full staged bundle, then promotes the executable,
+signature and manifest. Mixed assets fail verification during an interruption.
+A temporary copy of the previous executable is available during recovery; it
+is not a separate release. The no-write publisher tests cover retries and
+stale versions. The first release is not complete until an older signed GPUI
+build can install a newer published build from inside the app with consent.
 
 ## Updates and security
 
