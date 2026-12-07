@@ -4,6 +4,8 @@
 param(
     [Parameter(Mandatory)][string]$Executable,
     [string]$BaselineExecutable,
+    [string]$UpdateSupervisor,
+    [string]$UpdateCandidate,
     [string]$OutputDirectory = 'gpui-windows-evidence',
     [string]$Title = 'MPEI GPUI Feasibility',
     [ValidateRange(1, 25)][int]$Samples = 5,
@@ -284,6 +286,101 @@ function Save-Capture([IntPtr]$Hwnd, [string]$Path, [int[]]$ExpectedRgb, [int]$A
     } finally { $bitmap.Dispose() }
 }
 
+function Find-RehearsalWindow([string]$Installation) {
+    $expected = Join-Path $Installation 'schedule-fixture.exe'
+    foreach ($process in @(Get-Process -Name 'schedule-fixture' -ErrorAction SilentlyContinue)) {
+        if ($process.Path -ne $expected) { continue }
+        $window = [GpuiSmoke]::Find($process.Id, 'MPEI GPUI Schedule', '')
+        if ($window -ne [IntPtr]::Zero) {
+            return [pscustomobject]@{ Handle = $window; ProcessId = $process.Id }
+        }
+    }
+}
+
+function Invoke-ScheduleUpdateRehearsal {
+    $supervisor = (Resolve-Path -LiteralPath $UpdateSupervisor).ProviderPath
+    $candidate = (Resolve-Path -LiteralPath $UpdateCandidate).ProviderPath
+    $oldDigest = (Get-FileHash -LiteralPath $gpuiPath -Algorithm SHA256).Hash
+    $newDigest = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash
+    $group = -join ([char[]]@(0x422, 0x415, 0x421, 0x422, 0x2d, 0x30, 0x31))
+    foreach ($scenario in @('bad-signature', 'signed', 'fail-launch')) {
+        $log = Join-Path $evidence "$scenario.log"
+        $errorLog = Join-Path $evidence "$scenario.stderr.log"
+        $arguments = '"' + $gpuiPath + '" "' + $candidate + '" ' + $scenario
+        $controller = Start-Process -FilePath $supervisor -ArgumentList $arguments -PassThru `
+            -RedirectStandardOutput $log -RedirectStandardError $errorLog
+        $installation = $null
+        try {
+            $line = Wait-Smoke $controller { Last-Trace $log 'rehearsal-ready ' } 'No disposable installation.'
+            $installation = $line.Substring('rehearsal-ready '.Length)
+            $program = Join-Path $installation 'schedule-fixture.exe'
+            $trace = Join-Path $installation 'old.trace'
+            $window = Wait-Smoke $controller { Find-RehearsalWindow $installation } 'Old Schedule window missing.'
+            [GpuiSmoke]::Place($window.Handle, 800, 650)
+            [GpuiSmoke]::BringFront($window.Handle, $window.ProcessId)
+            if ($scenario -eq 'bad-signature') {
+                [GpuiSmoke]::ControlKey($window.Handle, 0x55, $false)
+                [void](Wait-Smoke $controller { (Last-Trace $trace 'app-update ') -eq 'app-update rejected' } 'Bad signature was not rejected.')
+                if ((Test-Path -LiteralPath (Join-Path $installation 'approval')) -or
+                    (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash -ne $oldDigest) {
+                    throw 'The old executable changed without consent.'
+                }
+            } else {
+                [GpuiSmoke]::Key($window.Handle, 0x30)
+                [GpuiSmoke]::Key($window.Handle, 0x31)
+                [void](Wait-Smoke $controller { (Last-Trace $trace 'search ') -like 'search schedule open all ready "01"*' } 'Fixture group was not found.')
+                [GpuiSmoke]::ControlKey($window.Handle, 0x44, $false)
+                [GpuiSmoke]::Key($window.Handle, 0x0D)
+                [void](Wait-Smoke $controller { (Last-Trace $trace 'profile ') -like "*selected=$group" } 'Fixture selection was not saved.')
+                [GpuiSmoke]::ControlKey($window.Handle, 0x55, $false)
+                [void](Wait-Smoke $controller { (Last-Trace $trace 'app-update ') -eq 'app-update offered 2026.12.07.2' } 'No verified offer.')
+                [void][GpuiSmoke]::DwmFlush()
+                [GpuiSmoke]::Click($window.Handle, 690, 77)
+                [void](Wait-Smoke $controller { (Last-Trace $trace 'app-update ') -eq 'app-update declined' } 'Decline did not reach the Schedule window.')
+                if ((Test-Path -LiteralPath (Join-Path $installation 'approval')) -or
+                    (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash -ne $oldDigest) {
+                    throw 'Decline did not leave the old executable intact.'
+                }
+                [GpuiSmoke]::ControlKey($window.Handle, 0x55, $false)
+                [void](Wait-Smoke $controller { (Last-Trace $trace 'app-update ') -eq 'app-update offered 2026.12.07.2' } 'No verified re-check.')
+                [void][GpuiSmoke]::DwmFlush()
+                [GpuiSmoke]::Click($window.Handle, 747, 77)
+                $verdict = if ($scenario -eq 'signed') { 'installed 2026.12.07.2' } else { 'restored 2026.12.07.1' }
+                [void](Wait-Smoke $controller { @(Read-Trace $log) -contains $verdict } 'No verified restart outcome.' 30000)
+                if (@(Read-Trace $log) -notcontains 'old-exited 2026.12.07.1') { throw 'No original process exit evidence.' }
+                $expectedDigest = if ($scenario -eq 'signed') { $newDigest } else { $oldDigest }
+                if ((Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash -ne $expectedDigest) { throw 'Wrong installed executable.' }
+                $restartedTrace = Join-Path $installation $(if ($scenario -eq 'signed') { 'new.trace' } else { 'restored.trace' })
+                $profileLine = Last-Trace $restartedTrace 'profile '
+                if (!$profileLine -or !$profileLine.Contains("favorites=[$group]") -or !$profileLine.EndsWith("selected=$group")) {
+                    throw 'The Schedule profile did not survive the restart.'
+                }
+                Copy-Item -LiteralPath $restartedTrace -Destination (Join-Path $evidence "$scenario-restarted.trace")
+                $oldProcessId = $window.ProcessId
+                $window = Wait-Smoke $controller { Find-RehearsalWindow $installation } 'Restarted Schedule window missing.'
+                if ($window.ProcessId -eq $oldProcessId) { throw 'The original process is still running.' }
+                [GpuiSmoke]::BringFront($window.Handle, $window.ProcessId)
+            }
+            Copy-Item -LiteralPath $trace -Destination (Join-Path $evidence "$scenario-old.trace")
+            [GpuiSmoke]::ControlKey($window.Handle, 0x51, $false)
+            if (!$controller.WaitForExit(10000) -or $controller.ExitCode -ne 0) { throw "Rehearsal failed: $scenario." }
+            if ($scenario -eq 'bad-signature' -and @(Read-Trace $log) -notcontains 'unchanged 2026.12.07.1') {
+                throw 'No unchanged result after signature rejection.'
+            }
+        } finally {
+            if (!$controller.HasExited) {
+                if ($installation) {
+                    $window = Find-RehearsalWindow $installation
+                    if ($window) { [void][GpuiSmoke]::PostMessage($window.Handle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+                }
+                if (!$controller.WaitForExit(3000)) { $controller.Kill() }
+            }
+            $controller.Dispose()
+        }
+    }
+    'Hosted Windows GPUI in-app update, consent, restart and rollback passed.'
+}
+
 function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
     $prefix = Join-Path $evidence "$Kind-$Trial"
     $trace = "$prefix.trace"
@@ -453,6 +550,11 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
 }
 
 try {
+    if ($UpdateSupervisor -or $UpdateCandidate) {
+        if (!$UpdateSupervisor -or !$UpdateCandidate) { throw 'Supply both rehearsal executables.' }
+        Invoke-ScheduleUpdateRehearsal
+        return
+    }
     $os = Get-CimInstance -ClassName Win32_OperatingSystem
     $video = @(Get-CimInstance -ClassName Win32_VideoController | Select-Object Name, DriverVersion, VideoProcessor)
     $info = [ordered]@{

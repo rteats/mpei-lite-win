@@ -61,17 +61,29 @@ jobs:
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-profile-linux
       - name: Verify the cached timetable remains usable during refresh
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/52-gpui-related-schedule'
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/54-gpui-app-update'
         run: >-
           bash experiments/gpui-smoke/smoke-linux.sh --cache
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-cache-linux
       - name: Drive the disposable update demo under X11
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/52-gpui-related-schedule'
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/54-gpui-app-update'
         run: |
           cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
           bash experiments/gpui-smoke/smoke-update-linux.sh \
             experiments/gpui-smoke/target/release/mpei-gpui-updater gpui-evidence-update-linux
+      - name: Rehearse signed in-app replacement with two actual Schedule builds
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/54-gpui-app-update'
+        run: |
+          set -euo pipefail
+          app=experiments/gpui-smoke/target/release/mpei-gpui-schedule
+          mkdir -p gpui-schedule-builds
+          cp "$app" gpui-schedule-builds/old
+          MPEI_SCHEDULE_FIXTURE_VERSION=2026.12.07.2 cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked --bin mpei-gpui-schedule
+          cp "$app" gpui-schedule-builds/new
+          bash experiments/gpui-smoke/smoke-app-update-linux.sh \
+            experiments/gpui-smoke/target/release/mpei-gpui-app-rehearsal \
+            gpui-schedule-builds/old gpui-schedule-builds/new gpui-evidence-schedule-update-linux
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -82,6 +94,7 @@ jobs:
             gpui-evidence-profile-linux/
             gpui-evidence-cache-linux/
             gpui-evidence-update-linux/
+            gpui-evidence-schedule-update-linux/
           if-no-files-found: warn
 
   windows:
@@ -114,7 +127,7 @@ jobs:
             -Schedule -Samples 1 -NoScreenshots `
             -OutputDirectory gpui-evidence-schedule-windows
       - name: Test proof and open the disposable updater window
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/52-gpui-related-schedule'
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/54-gpui-app-update'
         shell: powershell
         run: |
           cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
@@ -152,6 +165,27 @@ jobs:
               [IO.File]::WriteAllText($log, $stderr.GetAwaiter().GetResult())
               $app.Dispose()
           }
+      - name: Rehearse signed in-app replacement on hosted Windows
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/54-gpui-app-update'
+        shell: powershell
+        run: |
+          $app = 'experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe'
+          New-Item gpui-schedule-builds -ItemType Directory -Force | Out-Null
+          Copy-Item $app gpui-schedule-builds/old.exe
+          try {
+              $env:MPEI_SCHEDULE_FIXTURE_VERSION = '2026.12.07.2'
+              cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked --bin mpei-gpui-schedule
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Copy-Item $app gpui-schedule-builds/new.exe
+          } finally {
+              Remove-Item Env:MPEI_SCHEDULE_FIXTURE_VERSION -ErrorAction SilentlyContinue
+              Copy-Item gpui-schedule-builds/old.exe $app -Force
+          }
+          ./experiments/gpui-smoke/smoke-windows.ps1 `
+            -Executable gpui-schedule-builds/old.exe `
+            -UpdateSupervisor experiments/gpui-smoke/target/release/mpei-gpui-app-rehearsal.exe `
+            -UpdateCandidate gpui-schedule-builds/new.exe -Schedule -NoScreenshots `
+            -OutputDirectory gpui-evidence-schedule-update-windows
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -159,13 +193,14 @@ jobs:
           path: |
             gpui-evidence-windows/
             gpui-evidence-schedule-windows/
+            gpui-evidence-schedule-update-windows/
             experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe
             experiments/gpui-smoke/target/release/mpei-gpui-smoke.exe
           if-no-files-found: warn
 
   signal-update-demo:
     needs: [audit, linux, windows]
-    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/52-gpui-related-schedule'
+    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/54-gpui-app-update'
     permissions:
       pull-requests: write
     runs-on: ubuntu-24.04

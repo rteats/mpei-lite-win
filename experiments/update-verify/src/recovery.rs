@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use tempfile::{NamedTempFile, TempDir};
 
-pub(crate) const LIMIT: usize = 1024 * 1024;
+pub(crate) const LIMIT: usize = crate::MAX_PAYLOAD;
 pub(crate) const INSTALLED: &str = "installed.fixture";
 const STAGED: &str = "candidate.fixture";
 const BACKUP: &str = "backup.fixture";

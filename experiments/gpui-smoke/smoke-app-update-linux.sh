@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Native GPUI updater test using only disposable, locally compiled builds.
+set -euo pipefail
+
+if [[ ${1:-} != --existing-display ]]; then
+    [[ $# == 4 ]] || exit 2
+    exec xvfb-run -a -e /dev/stderr -s "-screen 0 1280x800x24 -nolisten tcp" "$0" --existing-display "$@"
+fi
+shift
+[[ $# == 4 ]] || exit 2
+supervisor=$(realpath "$1")
+old=$(realpath "$2")
+new=$(realpath "$3")
+mkdir -p "$4"
+out=$(realpath "$4")
+scratch=$(mktemp -d)
+pid=
+win=
+cleanup() {
+    local status=$?
+    if (( status != 0 )) && [[ -n $win ]]; then
+        timeout 3s import -silent -window "$win" "$out/failure.png" 2>/dev/null || true
+        xdotool key --window "$win" --clearmodifiers ctrl+q 2>/dev/null || true
+    fi
+    if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+unset WAYLAND_DISPLAY WAYLAND_SOCKET
+export XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 LC_ALL=C.UTF-8
+export XDG_RUNTIME_DIR="$scratch/runtime" XDG_CACHE_HOME="$scratch/cache"
+mkdir -m 700 "$XDG_RUNTIME_DIR" "$XDG_CACHE_HOME"
+if [[ -z ${VK_DRIVER_FILES:-} ]]; then
+    shopt -s nullglob
+    icds=(/usr/share/vulkan/icd.d/lvp_icd*.json /etc/vulkan/icd.d/lvp_icd*.json)
+    [[ ${#icds[@]} -gt 0 ]] || exit 1
+    export VK_DRIVER_FILES="${icds[0]}"
+fi
+
+until_observed() {
+    local label=$1 deadline=$((SECONDS + 30))
+    shift
+    until "$@"; do
+        if (( SECONDS >= deadline )); then echo "Timed out: $label" >&2; return 1; fi
+        sleep 0.1
+    done
+}
+
+window() {
+    win=$(xdotool search --onlyvisible --name '^MPEI GPUI Schedule$' | tail -n 1) && [[ -n $win ]]
+}
+
+rendered() {
+    timeout 4s import -silent -window "$win" "$scratch/frame.png" 2>/dev/null || return 1
+    [[ $(identify -format '%wx%h' "$scratch/frame.png") == 800x740 ]] || return 1
+    local actual
+    actual=$(convert "$scratch/frame.png" -format '%[pixel:p{4,70}]' info:) || return 1
+    [[ $actual == 'srgb(24,35,56)' ]] || return 1
+    cp "$scratch/frame.png" "$1"
+}
+
+focus() { xdotool windowfocus --sync "$win"; }
+key() { xdotool key --clearmodifiers "$@"; }
+choose() {
+    xdotool mousemove --window "$win" "$1" "$2" click 1
+    xdotool mousemove --window "$win" 2 2
+}
+
+start() {
+    local case=$1
+    shift
+    log="$out/$case.log"
+    "$supervisor" "$old" "$new" "$case" >"$log" 2>&1 &
+    pid=$!
+    until_observed "$case readiness" grep -Fq 'rehearsal-ready ' "$log"
+    install=$(sed -n 's/^rehearsal-ready //p' "$log" | tail -n 1)
+    [[ -d $install ]]
+    old_trace="$install/old.trace"
+    until_observed "$case native window" window
+    focus
+    until_observed "$case fixture bar paints" rendered "$out/$case-old.png"
+}
+
+close_case() {
+    key ctrl+q
+    wait "$pid"
+    pid=
+    win=
+}
+
+start bad-signature
+key ctrl+u
+until_observed "bad signature is rejected" grep -Fxq 'app-update rejected' "$old_trace"
+[[ ! -e "$install/approval" ]]
+cmp -s "$old" "$install/schedule-fixture.exe"
+close_case
+grep -Fxq 'unchanged 2026.12.07.1' "$log"
+
+for case in signed fail-launch; do
+    start "$case"
+    # Set a favorite and select the group through the real search editor. The
+    # replacement must use the same profile, not return to first-run search.
+    xdotool type 'TECT'
+    until_observed "synthetic group search" grep -Fq '[ТЕСТ-01|ТЕСТ-02]' "$old_trace"
+    key ctrl+d Return
+    until_observed "source profile is selected" grep -Fq 'selected=ТЕСТ-01' "$old_trace"
+    key ctrl+u
+    until_observed "verified newer offer" grep -Fxq 'app-update offered 2026.12.07.2' "$old_trace"
+    until_observed "signed offer screenshot" rendered "$out/$case-offer.png"
+    choose 690 77
+    until_observed "decline event" grep -Fxq 'app-update declined' "$old_trace"
+    [[ ! -e "$install/approval" ]]
+    cmp -s "$old" "$install/schedule-fixture.exe"
+    key ctrl+u
+    until_observed "explicit re-check after decline" bash -c '[[ $(grep -Fxc "app-update offered 2026.12.07.2" "$1") -eq 2 ]]' sh "$old_trace"
+    choose 747 77
+    if [[ $case == signed ]]; then
+        until_observed "newer client launched" grep -Fxq 'installed 2026.12.07.2' "$log"
+        trace="$install/new.trace"
+        cmp -s "$new" "$install/schedule-fixture.exe"
+    else
+        until_observed "old client restored" grep -Fxq 'restored 2026.12.07.1' "$log"
+        trace="$install/restored.trace"
+        cmp -s "$old" "$install/schedule-fixture.exe"
+    fi
+    until_observed "new native window" window
+    focus
+    until_observed "profile survived client replacement" grep -Fq 'selected=ТЕСТ-01' "$trace"
+    grep -Fq 'favorites=[ТЕСТ-01]' "$trace"
+    until_observed "restarted window has a painted Schedule surface" rendered "$out/$case-restarted.png"
+    grep -Fxq 'old-exited 2026.12.07.1' "$log"
+    close_case
+done
+printf 'Actual GPUI client: bad signature, consent, restart and rollback passed.\n'

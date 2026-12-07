@@ -269,3 +269,27 @@ In lesson details, an underlined room or lecturer opens its own timetable
 on the displayed Moscow week. Click it or focus it with **Tab** (reverse with
 **Shift+Tab**) and press **Enter** or **Space**. Missing or unmatched names
 are plain text; the isolated client only links unambiguous synthetic targets.
+
+## Two-build GPUI Schedule update rehearsal (#54)
+
+This is the actual fixture-backed Schedule UI on both sides of the restart,
+not the separate updater demo. Build the locked release normally and copy
+`mpei-gpui-schedule` (or its `.exe`) as the old fixture. With
+`MPEI_SCHEDULE_FIXTURE_VERSION=2026.12.07.2`, rebuild the same binary and
+copy it as the candidate. Keep both separate from the shared target path.
+
+The rehearsal supervisor creates a disposable installation and a separate
+disposable Schedule profile. It signs the newer fixture offline with a fresh
+in-memory key and gives the app the independent public trust input. The app
+can only opt into this fixture under the supervisor's temporary location;
+normal launches never read a fixture feed. The proof uses the existing 64 MiB
+verifier bound for both signed payloads and staged executables.
+
+- Linux: `bash smoke-app-update-linux.sh <supervisor> <old> <new> <evidence>`
+- Windows: `.\smoke-windows.ps1 -Schedule -NoScreenshots -Executable <old> -UpdateSupervisor <supervisor> -UpdateCandidate <new> -OutputDirectory <evidence>`
+
+Each run proves signature rejection, declining without replacement, explicit
+consent and process exit before replacement, launch of the compiled newer
+version with the same profile, and rollback after an injected startup failure.
+Hosted Windows is not Windows 10/11 device acceptance. These fixture builds
+have no production feed, trusted production key, or public distribution.
