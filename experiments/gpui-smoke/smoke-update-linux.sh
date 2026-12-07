@@ -56,6 +56,7 @@ start() {
     fi
     xdotool windowfocus --sync "$wid"
     await_state 'ready 2026.12.07.1'
+    await_state 'specimen running 2026.12.07.1'
 }
 frame() {
     local path="$out/$1.png" expected=${2:-hidden} color
@@ -76,7 +77,7 @@ frame() {
     return 1
 }
 assert_no_stage() {
-    if grep -q '^staged ' "$current" || compgen -G "$scratch/mpei-worker-proof-*" >/dev/null; then
+    if grep -Eq '^(staged |specimen exited |specimen promoted )' "$current" || compgen -G "$scratch/mpei-worker-proof-*" >/dev/null; then
         echo 'A fixture was staged without consent' >&2
         exit 1
     fi
@@ -111,6 +112,11 @@ await_state 'offered 2026.12.07.2'
 click 173 284
 await_state 'verified fixture 2026.12.07.2'
 await_state 'installed 2026.12.07.2'
+awk '/^specimen exited 2026\.12\.07\.1$/{a=NR}
+     /^specimen promoted 2026\.12\.07\.2$/{b=NR}
+     /^specimen launched 2026\.12\.07\.2$/{c=NR}
+     /^installed 2026\.12\.07\.2$/{d=NR}
+     END{exit !(a && a<b && b<c && c<d)}' "$current"
 [[ $(grep -c '^staged ' "$current") == 1 ]]
 frame 04-applied
 stop
@@ -126,4 +132,13 @@ xdotool key c
 await_state 'unavailable'
 frame 06-unavailable
 stop
-echo 'Linux GPUI updater passed real input, consent and verified disposable replacement.'
+start rollback --failed-relaunch
+xdotool key c
+await_state 'offered 2026.12.07.2'
+click 173 284
+await_state 'restored executable 2026.12.07.1'
+await_state 'launch failed 2026.12.07.1'
+if grep -q '^installed 2026.12.07.2' "$current"; then echo 'Launch failure reported success' >&2; exit 1; fi
+frame 07-restored
+stop
+echo 'Linux GPUI updater passed input, consent, real restart and rollback.'

@@ -61,7 +61,7 @@ jobs:
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-profile-linux
       - name: Drive the disposable update demo under X11
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/39-update-window'
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/41-disposable-relaunch'
         run: |
           cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
           bash experiments/gpui-smoke/smoke-update-linux.sh \
@@ -107,10 +107,12 @@ jobs:
             -Schedule -Samples 1 -NoScreenshots `
             -OutputDirectory gpui-evidence-schedule-windows
       - name: Test proof and open the disposable updater window
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/39-update-window'
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/41-disposable-relaunch'
         shell: powershell
         run: |
           cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked --bin mpei-gpui-updater
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = Resolve-Path experiments/gpui-smoke/target/release/mpei-gpui-updater.exe
           $log = Join-Path (Resolve-Path gpui-evidence-windows) 'update-fixture.log'
@@ -153,7 +155,7 @@ jobs:
 
   signal-update-demo:
     needs: [audit, linux, windows]
-    if: always() && !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/39-update-window'
+    if: always() && !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/41-disposable-relaunch'
     permissions:
       pull-requests: write
     runs-on: ubuntu-24.04

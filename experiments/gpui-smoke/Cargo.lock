@@ -3382,6 +3382,7 @@ dependencies = [
  "mpei-core",
  "mpei-update-verify-proof",
  "ring",
+ "tempfile",
  "time",
 ]
 

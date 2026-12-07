@@ -12,6 +12,7 @@ resolver = "3"
 mpei-core = { path = "../../crates/core" }
 mpei-update-verify-proof = { path = "../update-verify" }
 ring = "=0.17.14"
+tempfile = "=3.27.0"
 time = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
