@@ -12,6 +12,7 @@ param(
     [ValidateRange(1, 30)][int]$IdleSeconds = 2,
     [ValidateRange(0, 480)][int]$ExpectedDpi = 0,
     [switch]$Schedule,
+    [switch]$WireSchedule,
     [switch]$PortableSchedule,
     [switch]$CompareSchedule,
     [switch]$MeasureSettledIdle,
@@ -560,6 +561,7 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
     $info = [Diagnostics.ProcessStartInfo]::new($Exe)
     $info.UseShellExecute = $false
     $info.WorkingDirectory = Split-Path -Parent $Exe
+    if ($WireSchedule) { $info.Arguments = '--schedule-wire-test' }
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $info.EnvironmentVariables['LOCALAPPDATA'] = (New-Item -ItemType Directory -Path (Join-Path $scratch "$Kind-$Trial")).FullName
@@ -657,7 +659,22 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
             }
             if ($remaining -ne $hwnd) { throw "$Kind did not keep its original window open." }
         }
-        if (!$CompareSchedule -and $Kind -eq 'gpui' -and $Trial -eq 1 -and $Schedule) {
+        if ($WireSchedule) {
+            [GpuiSmoke]::BringFront($hwnd, $proc.Id)
+            [GpuiSmoke]::Key($hwnd, 0x30)
+            [GpuiSmoke]::Key($hwnd, 0x31)
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'completion ') -eq 'completion all true "01"' } 'The replayed group was not found.')
+            [GpuiSmoke]::Key($hwnd, 0x0D)
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-10-05 ready' } 'The current week did not load.')
+            [GpuiSmoke]::Key($hwnd, 0x22)
+            [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-10-12 ready' } 'The next week did not load.')
+            [GpuiSmoke]::Key($hwnd, 0x28)
+            [GpuiSmoke]::Key($hwnd, 0x0D)
+            [void](Wait-Smoke $proc {
+                $state = Last-Trace $trace 'state '
+                $state -like 'state schedule 2026-10-12 1:11:10 *' -and $state -notlike '* closed'
+            } 'The next week did not have an open lesson from the replay.')
+        } elseif (!$CompareSchedule -and $Kind -eq 'gpui' -and $Trial -eq 1 -and $Schedule) {
             [GpuiSmoke]::BringFront($hwnd, $proc.Id)
             [void](Wait-Smoke $proc { (Last-Trace $trace 'search ') -like 'search schedule open all idle *' } 'The synthetic Schedule did not start in search.')
             [GpuiSmoke]::Key($hwnd, 0x30) # 0
@@ -754,6 +771,10 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
 }
 
 try {
+    if ($WireSchedule -and (!$Schedule -or $baselinePath -or $Samples -ne 1 -or
+        $PortableSchedule -or $UpdateSupervisor -or $UpdateCandidate -or $CompareSchedule -or !$NoScreenshots)) {
+        throw 'Use -WireSchedule with only -Schedule, -Samples 1 and -NoScreenshots.'
+    }
     if ($MeasureSettledIdle -and !$CompareSchedule) {
         throw 'Use -MeasureSettledIdle only with the paired -CompareSchedule run.'
     }

@@ -4,13 +4,13 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [--schedule|--profile|--portable|--cache|--app-update] [--existing-display] /path/to/app /path/to/evidence" >&2
+    echo "Usage: $0 [--schedule|--profile|--portable|--cache|--app-update|--wire] [--existing-display] /path/to/app /path/to/evidence" >&2
     exit 2
 }
 
 mode=()
 title='MPEI GPUI Feasibility'
-if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --portable || ${1:-} == --cache || ${1:-} == --app-update ]]; then
+if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --portable || ${1:-} == --cache || ${1:-} == --app-update || ${1:-} == --wire ]]; then
     mode=("$1")
     title='MPEI GPUI Schedule'
     shift
@@ -96,6 +96,8 @@ fi
 launch_app() {
     if [[ -n $portable_dir ]]; then
         (cd "$portable_dir"; PATH=/usr/bin:/bin exec ./MPEI-Lite-GPUI) >"$1" 2>&1 &
+    elif [[ ${mode[0]:-} == --wire ]]; then
+        "$app" --schedule-wire-test >"$1" 2>&1 &
     else
         "$app" >"$1" 2>&1 &
     fi
@@ -186,6 +188,12 @@ painted() {
     cp "$scratch/frame.png" "$out/$dest"
     printf 'Screenshot %s: %sx%s, indicator #%s, layout #%s, active tab %s\n' "$dest" "$w" "$h" "$actual" "$badge_actual" "$active"
 }
+wire_detail_painted() {
+    timeout 5s import -silent -window "$wid" "$scratch/frame.png" 2>/dev/null || return 1
+    [[ $(pixel "$scratch/frame.png" 30 645) == 182338 &&
+       $(pixel "$scratch/frame.png" 770 645) == 182338 ]] || return 1
+    cp "$scratch/frame.png" "$out/$1"
+}
 
 wait_for "visible GPUI window" window
 timeout 5s xdotool windowfocus --sync "$wid"
@@ -209,6 +217,29 @@ if (( ${#mode[@]} )); then
     elif [[ ${mode[0]} == --cache ]]; then
         source "$(dirname -- "$0")/smoke-cache-x11.sh"
         run_cache_scenario
+    elif [[ ${mode[0]} == --wire ]]; then
+        wait_for "initial Schedule window" render_at_least 680 500
+        xdotool type --clearmodifiers '01'
+        wait_for "the replayed group search" trace_line 'completion all true "01"'
+        xdotool key --clearmodifiers Return
+        wait_for "the current week" trace_line 'public-week 701 2026-10-05 ready'
+        xdotool key --clearmodifiers Down Return
+        wait_for "the current week's lesson" trace_line 'state schedule 2026-10-05 1:09:20 Учебная математика'
+        wait_for "painted current week details" wire_detail_painted schedule-wire-current.png
+        xdotool mousemove --window "$wid" 749 94 click 1
+        wait_for "the next week" trace_line 'public-week 701 2026-10-12 ready'
+        xdotool key --clearmodifiers Down Return
+        wait_for "the next week's lesson" trace_line 'state schedule 2026-10-12 1:11:10 Учебная физика'
+        wait_for "painted next week details" wire_detail_painted schedule-wire-next.png
+        xdotool key --clearmodifiers Home
+        wait_for "the deliberately delayed request" trace_count 'public-week loading 701 2026-10-05' 2
+        xdotool key --clearmodifiers Page_Down
+        wait_for "discarding the displaced reply" trace_line 'public-week stale'
+        trace_count 'public-week 701 2026-10-05 ready' 1
+        trace_count 'public-week 701 2026-10-12 ready' 2
+        xdotool key --clearmodifiers ctrl+q
+        wait "$pid"
+        pid=
     else
         xdotool key --clearmodifiers ctrl+u
         run_schedule_scenario
