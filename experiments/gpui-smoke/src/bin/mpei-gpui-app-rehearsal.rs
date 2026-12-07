@@ -92,6 +92,35 @@ fn read_build(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+const REPLACE_ATTEMPTS: usize = 21;
+
+fn persist_replacement(
+    mut staged: tempfile::NamedTempFile,
+    destination: &Path,
+    windows_retry: bool,
+    mut pause: impl FnMut(),
+    mut replace: impl FnMut(tempfile::NamedTempFile, &Path) -> Result<fs::File, tempfile::PersistError>,
+) -> io::Result<()> {
+    for attempt in 1..=REPLACE_ATTEMPTS {
+        match replace(staged, destination) {
+            Ok(_) => return Ok(()),
+            Err(failure) => {
+                // A Windows executable can remain temporarily busy even after
+                // its process exits. Never delete or overwrite the target in place.
+                if !windows_retry
+                    || !matches!(failure.error.raw_os_error(), Some(5 | 32 | 33))
+                    || attempt == REPLACE_ATTEMPTS
+                {
+                    return Err(failure.error);
+                }
+                staged = failure.file;
+                pause();
+            }
+        }
+    }
+    unreachable!("the final replacement attempt returns")
+}
+
 fn promote(root: &Path, build: &[u8]) -> io::Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
     temporary.write_all(build)?;
@@ -103,10 +132,13 @@ fn promote(root: &Path, build: &[u8]) -> io::Result<()> {
             .set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     temporary.as_file().sync_all()?;
-    temporary
-        .persist(root.join(PROGRAM))
-        .map_err(|error| error.error)?;
-    Ok(())
+    persist_replacement(
+        temporary,
+        &root.join(PROGRAM),
+        cfg!(windows),
+        || thread::sleep(Duration::from_millis(100)),
+        |file, destination| file.persist(destination),
+    )
 }
 
 fn launch(
@@ -195,7 +227,8 @@ fn rehearsal(old: &[u8], new: &[u8], case: Case) -> io::Result<()> {
         return Err(io::Error::other("no approval for this exact offer"));
     }
     println!("old-exited {OLD}");
-    promote(root, new)?;
+    promote(root, new)
+        .map_err(|error| io::Error::other(format!("promote approved build: {error}")))?;
     let upgrade_trace = root.join("new.trace");
     if let Ok(mut replacement) = launch(
         root,
@@ -214,7 +247,8 @@ fn rehearsal(old: &[u8], new: &[u8], case: Case) -> io::Result<()> {
         ));
     }
     // A non-attested child has been stopped by the guard before restoring.
-    promote(root, old)?;
+    promote(root, old)
+        .map_err(|error| io::Error::other(format!("restore original build: {error}")))?;
     fs::remove_file(root.join("manifest.json"))?;
     fs::remove_file(root.join("approval"))?;
     let rollback_trace = root.join("restored.trace");
@@ -246,4 +280,105 @@ fn main() -> io::Result<()> {
         &read_build(Path::new(new))?,
         case,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn transient_windows_denial_reuses_the_same_staged_file() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let destination = root.path().join(PROGRAM);
+        fs::write(&destination, b"old")?;
+        let mut staged = tempfile::NamedTempFile::new_in(&root)?;
+        staged.write_all(b"approved new")?;
+        let staged_path = staged.path().to_owned();
+        let calls = Cell::new(0);
+        persist_replacement(
+            staged,
+            &destination,
+            true,
+            || assert_eq!(fs::read(&destination).unwrap(), b"old"),
+            |file, destination| {
+                assert_eq!(file.path(), staged_path);
+                calls.set(calls.get() + 1);
+                match calls.get() {
+                    1 | 2 => Err(tempfile::PersistError {
+                        error: io::Error::from_raw_os_error(if calls.get() == 1 { 5 } else { 32 }),
+                        file,
+                    }),
+                    _ => file.persist(destination),
+                }
+            },
+        )?;
+        assert_eq!(calls.get(), 3);
+        assert_eq!(fs::read(destination)?, b"approved new");
+        Ok(())
+    }
+
+    #[test]
+    fn permanent_windows_denial_is_bounded_and_leaves_prior_bytes() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let destination = root.path().join(PROGRAM);
+        fs::write(&destination, b"old")?;
+        let staged = tempfile::NamedTempFile::new_in(&root)?;
+        let attempts = Cell::new(0);
+        let pauses = Cell::new(0);
+        let error = persist_replacement(
+            staged,
+            &destination,
+            true,
+            || pauses.set(pauses.get() + 1),
+            |file, _| {
+                attempts.set(attempts.get() + 1);
+                Err(tempfile::PersistError {
+                    error: io::Error::from_raw_os_error(5),
+                    file,
+                })
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert_eq!(attempts.get(), REPLACE_ATTEMPTS);
+        assert_eq!(pauses.get(), REPLACE_ATTEMPTS - 1);
+        assert_eq!(fs::read(destination)?, b"old");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn released_windows_share_lock_allows_the_atomic_replacement() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir()?;
+        let destination = root.path().join(PROGRAM);
+        fs::write(&destination, b"old")?;
+        // Simulates another process opening the old executable with read
+        // sharing but without delete sharing.
+        let mut locked = Some(
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&destination)?,
+        );
+        let mut staged = tempfile::NamedTempFile::new_in(&root)?;
+        staged.write_all(b"approved new")?;
+        let pauses = Cell::new(0);
+        persist_replacement(
+            staged,
+            &destination,
+            true,
+            || {
+                assert_eq!(fs::read(&destination).unwrap(), b"old");
+                pauses.set(pauses.get() + 1);
+                drop(locked.take());
+            },
+            |file, destination| file.persist(destination),
+        )?;
+        assert!(pauses.get() >= 1);
+        assert_eq!(fs::read(destination)?, b"approved new");
+        Ok(())
+    }
 }

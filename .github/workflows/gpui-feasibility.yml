@@ -134,6 +134,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked --bin mpei-gpui-updater
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked --bin mpei-gpui-app-rehearsal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = Resolve-Path experiments/gpui-smoke/target/release/mpei-gpui-updater.exe
           $log = Join-Path (Resolve-Path gpui-evidence-windows) 'update-fixture.log'
           $start = [Diagnostics.ProcessStartInfo]::new($exe.Path)
