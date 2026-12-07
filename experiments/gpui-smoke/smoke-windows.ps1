@@ -315,20 +315,37 @@ function Test-RehearsalOffer([IntPtr]$Window, [switch]$Declined) {
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
     try {
         $points = @(
-            @{ X = 664; Color = @(41, 57, 80) },
+            @{ X = 664; Color = @(41, 57, 80); Button = $true },
             @{ X = 701; Color = @(24, 35, 56) },
-            @{ X = 744; Color = @(41, 57, 80) },
+            @{ X = 744; Color = @(41, 57, 80); Button = $true },
             @{ X = 797; Color = @(24, 35, 56) }
         )
-        if ($Declined) { $points = @(@{ X = 701; Color = @(41, 57, 80) }) }
+        if ($Declined) { $points = @(@{ X = 701; Color = @(41, 57, 80); Button = $true }) }
         foreach ($point in $points) {
             $x = $rect.Left + [int]($point.X * $dpi / 96)
             $y = $rect.Top + [int](101 * $dpi / 96)
             $graphics.CopyFromScreen($x, $y, 0, 0, $bitmap.Size)
-            if (!(Test-Pixel ($bitmap.GetPixel(0, 0)) $point.Color)) { return $false }
+            $actual = $bitmap.GetPixel(0, 0)
+            # A stationary pointer can already be over a control when a new
+            # window opens in the same position. Hover is a painted button too.
+            if (!(Test-Pixel $actual $point.Color) -and
+                !($point.Button -and (Test-Pixel $actual @(65, 88, 121)))) { return $false }
         }
         return $true
     } finally { $graphics.Dispose(); $bitmap.Dispose() }
+}
+
+function Save-RehearsalFrame([IntPtr]$Window, [string]$Path) {
+    [GpuiSmoke]::RequireForeground($Window)
+    [void][GpuiSmoke]::DwmFlush()
+    $rect = [GpuiSmoke]::ScreenClient($Window)
+    $bitmap = [Drawing.Bitmap]::new(($rect.Right - $rect.Left), ($rect.Bottom - $rect.Top))
+    try {
+        $graphics = [Drawing.Graphics]::FromImage($bitmap)
+        try { $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size) }
+        finally { $graphics.Dispose() }
+        $bitmap.Save($Path, [Drawing.Imaging.ImageFormat]::Png)
+    } finally { $bitmap.Dispose() }
 }
 
 function Invoke-ScheduleUpdateRehearsal {
@@ -348,6 +365,8 @@ function Invoke-ScheduleUpdateRehearsal {
         # native exit code after a fast successful rehearsal.
         [void]$controller.Handle
         $installation = $null
+        $window = $null
+        $trace = $null
         try {
             $line = Wait-Smoke $controller { Last-Trace $log 'rehearsal-ready ' } 'No disposable installation.'
             $installation = $line.Substring('rehearsal-ready '.Length)
@@ -356,6 +375,7 @@ function Invoke-ScheduleUpdateRehearsal {
             $window = Wait-Smoke $controller { Find-RehearsalWindow $installation } 'Old Schedule window missing.'
             [GpuiSmoke]::Place($window.Handle, 800, 650)
             [GpuiSmoke]::BringFront($window.Handle, $window.ProcessId)
+            [GpuiSmoke]::NeutralCursor($window.Handle)
             if ($scenario -eq 'bad-signature') {
                 [GpuiSmoke]::ControlKey($window.Handle, 0x55, $false)
                 [void](Wait-Smoke $controller { (Last-Trace $trace 'app-update ') -eq 'app-update rejected' } 'Bad signature was not rejected.')
@@ -373,6 +393,7 @@ function Invoke-ScheduleUpdateRehearsal {
                 [GpuiSmoke]::ControlKey($window.Handle, 0x55, $false)
                 [void](Wait-Smoke $controller { (Last-Trace $trace 'app-update ') -eq 'app-update offered 2026.12.07.2' } 'No verified offer.')
                 [void](Wait-Smoke $controller { Test-RehearsalOffer $window.Handle } 'The offer controls did not paint.')
+                Save-RehearsalFrame $window.Handle (Join-Path $evidence "$scenario-offer.png")
                 [GpuiSmoke]::Click($window.Handle, 665, 108)
                 [GpuiSmoke]::NeutralCursor($window.Handle)
                 [void](Wait-Smoke $controller { (Last-Trace $trace 'app-update ') -eq 'app-update declined' } 'Decline did not reach the Schedule window.')
@@ -410,6 +431,15 @@ function Invoke-ScheduleUpdateRehearsal {
             if ($scenario -eq 'bad-signature' -and @(Read-Trace $log) -notcontains 'unchanged 2026.12.07.1') {
                 throw 'No unchanged result after signature rejection.'
             }
+        } catch {
+            if ($window) {
+                try { Save-RehearsalFrame $window.Handle (Join-Path $evidence "$scenario-failure.png") }
+                catch { Write-Warning "Could not capture the failed rehearsal frame: $_" }
+            }
+            if ($trace -and (Test-Path -LiteralPath $trace)) {
+                Copy-Item -LiteralPath $trace -Destination (Join-Path $evidence "$scenario-failure.trace")
+            }
+            throw
         } finally {
             if (!$controller.HasExited) {
                 if ($installation) {

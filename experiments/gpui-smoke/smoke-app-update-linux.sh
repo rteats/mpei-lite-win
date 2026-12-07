@@ -62,10 +62,14 @@ rendered() {
     local actual
     actual=$(convert "$scratch/frame.png" -format '%[pixel:p{4,70}]' info:) || return 1
     [[ $actual == 'srgb(24,35,56)' ]] || return 1
-    if [[ ${2:-} == offer ]]; then
+    if [[ ${2:-} == offer || ${2:-} == offer-hover ]]; then
         local controls
         controls=$(convert "$scratch/frame.png" -format "%[pixel:p{$((width-136)),101}] %[pixel:p{$((width-99)),101}] %[pixel:p{$((width-56)),101}] %[pixel:p{$((width-1)),101}]" info:) || return 1
-        [[ $controls == 'srgb(41,57,80) srgb(24,35,56) srgb(41,57,80) srgb(24,35,56)' ]] || return 1
+        local button='srgb(41,57,80)' hovered='srgb(65,88,121)' gap='srgb(24,35,56)' left middle right edge
+        read -r left middle right edge <<< "$controls"
+        [[ ($left == "$button" || $left == "$hovered") && $middle == "$gap" &&
+            ($right == "$button" || $right == "$hovered") && $edge == "$gap" ]] || return 1
+        [[ ${2:-} != offer-hover || $right == "$hovered" ]] || return 1
     elif [[ ${2:-} == declined ]]; then
         local gap
         gap=$(convert "$scratch/frame.png" -format '%[pixel:p{701,101}]' info:) || return 1
@@ -121,7 +125,13 @@ for case in signed fail-launch; do
     until_observed "source profile is selected" grep -Fq 'selected=ТЕСТ-01' "$old_trace"
     key ctrl+u
     until_observed "verified newer offer" grep -Fxq 'app-update offered 2026.12.07.2' "$old_trace"
-    until_observed "signed offer screenshot" rendered "$out/$case-offer.png" offer
+    # A previous window can leave the pointer over an action in the next window.
+    offer=offer
+    if [[ $case == fail-launch ]]; then
+        xdotool mousemove --window "$win" 745 108
+        offer=offer-hover
+    fi
+    until_observed "signed offer screenshot" rendered "$out/$case-offer.png" "$offer"
     if [[ $case == signed ]]; then
         xdotool windowsize --sync "$win" 680 500
         until_observed "both choices fit the minimum viewport" rendered "$out/signed-minimum.png" offer 680 500
