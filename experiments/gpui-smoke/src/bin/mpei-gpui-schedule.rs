@@ -1,4 +1,6 @@
 //! Isolated, synthetic GPUI timetable. No production service or storage adapter.
+#[path = "../schedule/app_update.rs"]
+mod app_update;
 #[path = "../schedule/calendar.rs"]
 mod calendar;
 #[path = "../schedule/clipboard.rs"]
@@ -26,6 +28,7 @@ use mpei_core::schedule::{
     Lesson, ScheduleProfile, SearchRequest, Target, TargetKey, TargetType, TimetableDirection,
     WeekStart, related_targets,
 };
+use mpei_update_verify_proof::consent::{Flow, OfferId, Status};
 use std::sync::mpsc::{Sender, channel};
 use std::{collections::HashMap, io::Write, time::Duration};
 
@@ -46,7 +49,16 @@ const OCCUPIED: u32 = 0x243b55;
 const SELECTED: u32 = 0x245d67;
 const TODAY: u32 = 0x264664;
 
+struct ScheduleUpdate {
+    inbox: app_update::Inbox,
+    flow: Flow,
+    read_failed: bool,
+    applying: bool,
+    apply_failed: bool,
+}
+
 struct Timetable {
+    update: Option<ScheduleUpdate>,
     schedule: FixtureSchedule,
     refresh: Option<refresh::Refresh>,
     fixtures: HashMap<TargetKey, FixtureSchedule>,
@@ -120,6 +132,154 @@ impl Timetable {
         cx.notify();
     }
 
+    fn check_app_update(&mut self, cx: &mut Context<Self>) {
+        let Some(update) = &mut self.update else {
+            return;
+        };
+        if update.applying {
+            return;
+        }
+        let request = update.flow.begin();
+        update.apply_failed = false;
+        update.read_failed = false;
+        let inbox = update.inbox.clone();
+        self.trace(format_args!("app-update checking"));
+        let work = cx.background_executor().spawn(async move {
+            let result = inbox.offer();
+            let read_failed = result.is_err();
+            (request.verify(result.ok().flatten()), read_failed)
+        });
+        cx.spawn(async move |this, cx| {
+            let (receipt, read_failed) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(update) = &mut this.update else {
+                    return;
+                };
+                if !update.flow.complete(receipt) {
+                    return;
+                }
+                update.read_failed = read_failed;
+                let marker = match update.flow.status() {
+                    Status::Available(version) => format!("offered {version}"),
+                    Status::Rejected(_) => "rejected".into(),
+                    _ if read_failed => "unreadable".into(),
+                    _ => "no offer".into(),
+                };
+                this.trace(format_args!("app-update {marker}"));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn accept_app_update(&mut self, id: OfferId, window: &Window, cx: &mut Context<Self>) {
+        let Some(update) = &mut self.update else {
+            return;
+        };
+        if !update.flow.approve(&id) {
+            return;
+        }
+        update.applying = true;
+        let inbox = update.inbox.clone();
+        let flow = std::mem::replace(&mut update.flow, Flow::new(app_update::VERSION, inbox.key));
+        let work = cx
+            .background_executor()
+            .spawn(async move { inbox.authorize(flow, &id) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Err(error) = result {
+                    eprintln!("Schedule rehearsal authorization failed: {error}");
+                    if let Some(update) = &mut this.update {
+                        update.applying = false;
+                        update.apply_failed = true;
+                    }
+                    this.trace(format_args!("app-update authorization failed"));
+                    cx.notify();
+                } else {
+                    this.trace(format_args!("app-update consent recorded"));
+                    window.remove_window();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn app_update_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let update = self.update.as_ref()?;
+        let text = if update.applying {
+            "Подготовка проверенной сборки к перезапуску…".into()
+        } else if update.apply_failed {
+            "Не удалось подготовить тестовое обновление.".into()
+        } else if update.read_failed {
+            "Не удалось прочитать тестовое обновление.".into()
+        } else {
+            match update.flow.status() {
+                Status::Idle => format!("Тестовая версия {}", app_update::VERSION),
+                Status::Checking => "Проверка подписанного обновления…".into(),
+                Status::Rejected(_) => "Тестовое обновление отклонено.".into(),
+                Status::Unavailable => "Новых тестовых версий нет.".into(),
+                Status::Available(version) => {
+                    format!("Доступна подписанная тестовая версия {version}")
+                }
+                Status::Approved(_) => "Подготовка тестовой версии к перезапуску…".into(),
+            }
+        };
+        let actions = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .h(px(31.))
+            .child(
+                button("app-update-check", "Проверить обновления", !update.applying)
+                    .on_click(cx.listener(|me, _, _, cx| me.check_app_update(cx))),
+            )
+            .children(update.flow.available().map(|(_, id)| {
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(
+                        button("app-update-later", "Позже", true)
+                            .w(px(64.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .on_click(cx.listener(|me, _, _, cx| {
+                                if let Some(update) = &mut me.update {
+                                    update.flow.cancel();
+                                }
+                                me.trace(format_args!("app-update declined"));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button("app-update-accept", "Обновить", true)
+                            .w(px(80.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .on_click(cx.listener(move |me, _, window, cx| {
+                                me.accept_app_update(id.clone(), window, cx);
+                            })),
+                    )
+            }));
+        // Keep the offer text on its own row: changing fonts or text length
+        // cannot push the explicit consent actions outside the client.
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(4.))
+                .px(px(16.))
+                .py(px(4.))
+                .bg(rgb(PANEL))
+                .child(div().h(px(24.)).child(text))
+                .child(actions),
+        )
+    }
+
     fn select_tab(&mut self, index: usize) {
         self.calendar = None;
         self.reveal_slot |= self.active != index && index == 0;
@@ -135,6 +295,11 @@ impl Timetable {
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         if mods.control && !mods.alt && !mods.platform && !mods.function {
+            if key == "u" && !mods.shift && self.update.is_some() {
+                self.check_app_update(cx);
+                cx.stop_propagation();
+                return;
+            }
             if key == "q" && !mods.shift {
                 window.remove_window();
                 return;
@@ -1493,6 +1658,9 @@ impl Render for Timetable {
         let dimensions = (u32::from(viewport.width), u32::from(viewport.height));
         let wide = dimensions.0 >= 1000;
         if self.viewport != dimensions {
+            if self.viewport == (0, 0) && self.update.is_some() {
+                self.trace(format_args!("app-update window {}", app_update::VERSION));
+            }
             self.viewport = dimensions;
             self.reveal_slot = true;
             self.trace(format_args!(
@@ -1545,6 +1713,7 @@ impl Render for Timetable {
                     )
                     .child(self.tab_bar(cx)),
             )
+            .children(self.app_update_bar(cx))
             .child(if self.active == 0 && self.search_open {
                 self.search_view(reveal_result, cx)
                     .flex_1()
@@ -1637,6 +1806,22 @@ fn main() {
         .expect("seed the disposable week cache");
         return;
     }
+    let update = if std::env::args().nth(1).as_deref() == Some("--app-update-fixture") {
+        let inbox = app_update::Inbox::from_current_install().expect("private Schedule rehearsal");
+        let flow = Flow::new(app_update::VERSION, inbox.key);
+        Some(ScheduleUpdate {
+            inbox,
+            flow,
+            read_failed: false,
+            applying: false,
+            apply_failed: false,
+        })
+    } else {
+        None
+    };
+    if update.is_some() && std::env::var_os("MPEI_FIXTURE_ABORT_AT_START").is_some() {
+        std::process::exit(24);
+    }
     let (saved, save, profile_worker) = profile::start(fixture_path.clone());
     let search = search::Search::with_profile(saved);
     let restored = search.profile.selected().map(Target::key);
@@ -1708,6 +1893,7 @@ fn main() {
                     cx.observe_in(&query, window, Timetable::query_changed)
                         .detach();
                     let mut app = Timetable {
+                        update,
                         schedule,
                         refresh,
                         fixtures,
