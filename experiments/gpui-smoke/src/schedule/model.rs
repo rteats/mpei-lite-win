@@ -2,7 +2,7 @@ use mpei_core::schedule::{
     Lesson, MoscowScheduleTime, ScheduleWeek, Target, TimetableDirection, WeekStart,
     next_timetable_slot, parse_week, timetable_rows,
 };
-use time::OffsetDateTime;
+use time::{Date, OffsetDateTime};
 
 pub const FIXTURE: &[u8] = include_bytes!("../../fixtures/weekly-schedule.json");
 pub type Slot = (usize, usize);
@@ -18,10 +18,25 @@ pub struct Week {
     pub rows: Vec<Row>,
 }
 
+impl Week {
+    fn from_snapshot(snapshot: ScheduleWeek) -> Self {
+        let rows = timetable_rows(&snapshot)
+            .into_iter()
+            .map(|row| Row {
+                start: row.start.unwrap_or_else(|| "—".into()),
+                period: row.period,
+                cells: row.lessons.map(|cell| cell.into_iter().cloned().collect()),
+            })
+            .collect();
+        Self { snapshot, rows }
+    }
+}
+
 pub struct FixtureSchedule {
     pub clock: MoscowScheduleTime,
     pub weeks: [Week; 3],
-    pub current: usize,
+    current: usize,
+    empty: Option<Week>,
     pub selected: Option<Slot>,
     pub detail: Detail,
 }
@@ -48,41 +63,92 @@ impl FixtureSchedule {
         let weeks = [-1, 0, 1].map(|offset| {
             let monday = today.offset(offset).expect("fixture week");
             let snapshot = parse_week(data, target.clone(), monday, 0).expect("synthetic week");
-            let rows = timetable_rows(&snapshot)
-                .into_iter()
-                .map(|row| Row {
-                    start: row.start.unwrap_or_else(|| "—".into()),
-                    period: row.period,
-                    cells: row.lessons.map(|cell| cell.into_iter().cloned().collect()),
-                })
-                .collect();
-            Week { snapshot, rows }
+            Week::from_snapshot(snapshot)
         });
         Self {
             clock: MoscowScheduleTime::from_instant(instant),
             weeks,
             current: 1,
+            empty: None,
             selected: None,
             detail: Detail::Closed,
         }
     }
 
     pub fn week(&self) -> &Week {
-        &self.weeks[self.current]
+        self.empty.as_ref().unwrap_or(&self.weeks[self.current])
     }
 
     pub fn show_week(&mut self, index: usize) {
-        if index < self.weeks.len() && index != self.current {
+        if index < self.weeks.len() && (index != self.current || self.empty.is_some()) {
+            self.empty = None;
             self.current = index;
             self.selected = None;
             self.detail = Detail::Closed;
         }
     }
 
+    pub fn show_date(&mut self, date: Date) {
+        let Some(week) =
+            WeekStart::from_calendar_date(date.year(), date.month().into(), date.day())
+        else {
+            return;
+        };
+        if let Some(index) = self
+            .weeks
+            .iter()
+            .position(|fixture| fixture.snapshot.week == week)
+        {
+            self.show_week(index);
+        } else if week != self.week().snapshot.week {
+            let target = self.week().snapshot.target.clone();
+            self.empty = Some(Week::from_snapshot(ScheduleWeek {
+                target,
+                week,
+                days: Vec::new(),
+                fetched_at_ms: 0,
+            }));
+            self.selected = None;
+            self.detail = Detail::Closed;
+        }
+    }
+
+    fn padded_week(&self, delta: isize) -> Option<WeekStart> {
+        let week = self
+            .week()
+            .snapshot
+            .week
+            .offset(i32::try_from(delta).ok()?)?;
+        (week.sunday().year() >= 2000 && week.date().year() <= 2100).then_some(week)
+    }
+
+    pub fn can_step_week(&self, delta: isize) -> bool {
+        if self.empty.is_some() {
+            self.padded_week(delta).is_some()
+        } else {
+            self.current
+                .checked_add_signed(delta)
+                .is_some_and(|index| index < self.weeks.len())
+        }
+    }
+
     pub fn step_week(&mut self, delta: isize) {
-        if let Some(index) = self.current.checked_add_signed(delta) {
+        if self.empty.is_some() {
+            if let Some(week) = self.padded_week(delta) {
+                let date = if week.date().year() < 2000 {
+                    week.sunday()
+                } else {
+                    week.date()
+                };
+                self.show_date(date);
+            }
+        } else if let Some(index) = self.current.checked_add_signed(delta) {
             self.show_week(index);
         }
+    }
+
+    pub fn outside_fixtures(&self) -> bool {
+        self.empty.is_some()
     }
 
     pub fn lessons(&self, (row, day): Slot) -> &[Lesson] {
@@ -178,6 +244,26 @@ mod tests {
         assert_eq!(model.selected, Some((7, 0)));
         model.open_selection();
         assert!(model.detail == Detail::Lesson(1));
+    }
+
+    #[test]
+    fn chosen_calendar_date_keeps_target_and_only_clears_a_different_week() {
+        let mut model = FixtureSchedule::load();
+        let target = model.week().snapshot.target.key();
+        model.open_slot((0, 0));
+        model.show_date(Date::from_calendar_date(2026, time::Month::October, 7).unwrap());
+        assert_eq!(model.selected, Some((0, 0)));
+        model.show_date(Date::from_calendar_date(2026, time::Month::September, 30).unwrap());
+        assert_eq!(model.week().snapshot.week.date().to_string(), "2026-09-28");
+        assert_eq!(model.selected, None);
+        model.show_date(Date::from_calendar_date(2026, time::Month::November, 28).unwrap());
+        assert_eq!(model.week().snapshot.week.date().to_string(), "2026-11-23");
+        assert_eq!(model.week().snapshot.target.key(), target);
+        assert!(model.outside_fixtures());
+        assert!(model.week().snapshot.days.is_empty());
+        model.show_week(1);
+        assert!(!model.outside_fixtures());
+        assert_eq!(model.week().snapshot.week.date().to_string(), "2026-10-05");
     }
 
     #[test]

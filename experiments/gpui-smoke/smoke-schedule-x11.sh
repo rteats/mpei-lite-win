@@ -196,6 +196,40 @@ run_schedule_scenario() {
     wait_for "Enter reopens the restored second lesson" schedule_state "schedule $current 1:20:30 Эксперимент"
     wait_for "reopened detail is visible" schedule_frame 16-group-reopened 800 740 \
         186,555,245d67 24,603,182338 24,738,101827
+    xdotool key --clearmodifiers ctrl+g
+    wait_for "calendar opens on displayed week" trace_line 'calendar 2026-10-05'
+    wait_for "calendar is visible in the compact client" schedule_frame date-compact 800 740 20,110,182338 34,240,245d67
+    xdotool windowsize --sync "$wid" 1120 740
+    wait_for "calendar layout updated to wide" schedule_render '1120 740 wide'
+    wait_for "calendar remains visible and the wider surface was repainted" schedule_frame date-wide 1120 740 20,110,182338 34,240,245d67 1100,710,101827
+    xdotool windowsize --sync "$wid" 800 740
+    wait_for "restored compact viewport" schedule_render '800 740 compact'
+    xdotool key --clearmodifiers Page_Up
+    wait_for "calendar browses September without changing the timetable" trace_line 'calendar 2026-09-05'
+    wait_for "browsing preserved open lesson" schedule_state "schedule $current 1:20:30 Эксперимент"
+    xdotool key --clearmodifiers Escape
+    wait_for "calendar cancellation restores the open lesson" schedule_state "schedule $current 1:20:30 Эксперимент"
+    wait_for "cancelled calendar restores the lesson visually" schedule_frame date-cancelled 800 740 186,555,245d67 24,603,182338
+    schedule_click 126 94
+    wait_for "mouse opens the date control" trace_line 'calendar 2026-10-05'
+    xdotool key --clearmodifiers Page_Up End
+    wait_for "End highlights September 30" trace_line 'calendar 2026-09-30'
+    xdotool key --clearmodifiers Return
+    wait_for "confirmed date opens its Monday" schedule_state "schedule $previous none closed"
+    wait_for "September week is visible" schedule_frame date-september 800 740 96,218,243b55 96,266,101827
+    xdotool key --clearmodifiers ctrl+g Page_Down Page_Down Return
+    wait_for "confirmed date outside coverage opens the empty week" schedule_state 'schedule 2026-11-23 none closed'
+    wait_for "outside fixture coverage shows an empty timetable" schedule_frame date-empty 800 740 96,218,101827
+    xdotool key --clearmodifiers Home
+    wait_for "Today returns without a stale selection" schedule_state "schedule $current none closed"
+    schedule_click 126 94
+    schedule_click 142 362
+    wait_for "mouse selects October 28" trace_line 'calendar 2026-10-28'
+    schedule_click 150 441
+    wait_for "mouse confirms the chosen date" schedule_state 'schedule 2026-10-26 none closed'
+    xdotool key --clearmodifiers Home
+    wait_for "Today works after mouse confirmation" schedule_state "schedule $current none closed"
+
     xdotool key --clearmodifiers ctrl+q
     closed() { ! kill -0 "$pid" 2>/dev/null; }
     wait_for "normal window shutdown" closed
