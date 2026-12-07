@@ -66,3 +66,23 @@ power loss, directory metadata durability, concurrent updaters, or a full
 process restart protocol. The test owns its directory for the whole run;
 nothing is staged at a live install location. Startup recovery, UI and
 protected signing keys remain separate.
+
+## Worker restart proof (#33)
+
+A parent harness owns a fresh private directory and supplies the expected
+journal SHA-256 separately to each worker. The journal binds the original
+fixture fingerprint, installed version, public fixture key, signature and
+manifest/payload checksums. The worker accepts only a direct scratch-directory
+child with the proof prefix, reads fixed bounded fixture files, checks the
+seal and hashes, and re-verifies the signed bytes before any write. The
+parent-held seal is an experiment trust input, not a production journal
+signature or an adversarial filesystem security claim.
+
+The integration test launches a separate proof binary for each checkpoint.
+That binary exits without destructors at staging, backup, or promotion; a
+different process resumes with the same parent-held seal. The tests compare
+actual installed bytes and absence of leftover stage/backup files and
+verify that corrupt or unrelated evidence leaves the old bytes and recovery
+copies unchanged. No real app is launched, and no caller supplies an
+installation path. Process exit is not spontaneous power loss; directory
+metadata durability and competing processes are still outside this proof.

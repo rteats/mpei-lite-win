@@ -1,4 +1,4 @@
-name: Synthetic update recovery proof
+name: Synthetic updater worker restart proof
 on:
   pull_request:
     types: [opened, reopened, synchronize]
@@ -7,11 +7,11 @@ on:
       - .github/workflows/update-verify-proof.yml
 permissions: {}
 concurrency:
-  group: update-recovery-proof-${{ github.event.pull_request.number }}
+  group: update-worker-restart-proof-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 jobs:
   verify:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/31-update-recovery-proof'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/33-update-worker-restart'
     permissions:
       contents: read
     strategy:
@@ -41,7 +41,7 @@ jobs:
           cargo audit --deny yanked
   signal:
     needs: verify
-    if: always() && needs.verify.result != 'skipped' && !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/31-update-recovery-proof'
+    if: always() && needs.verify.result != 'skipped' && !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/33-update-worker-restart'
     permissions:
       pull-requests: write
     runs-on: ubuntu-24.04

@@ -276,3 +276,91 @@ fn rejected_offers_never_touch_the_simulated_installation() {
         assert_eq!(disk.backup().unwrap(), None);
     }
 }
+
+#[test]
+fn fresh_process_resumes_after_each_worker_exit() {
+    use mpei_update_verify_proof::{recovery::Offer, worker::WorkerFixture};
+    use std::{fs, process::Command};
+    const OLD: &[u8] = b"old disposable process fixture";
+    let f = Fixture::new();
+    let m = f.bytes();
+    let sig = f.sign(&m);
+    let key = f.key.public_key();
+    for cut in ["stage", "backup", "promote"] {
+        let disk = WorkerFixture::new(
+            OLD,
+            Offer {
+                installed_version: INSTALLED,
+                public_key: key.as_ref(),
+                manifest: &m,
+                signature: &sig,
+                payload: PAYLOAD,
+            },
+        )
+        .unwrap();
+        let launch = || {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_mpei-recovery-worker"));
+            child.arg(disk.directory()).arg(disk.seal());
+            child
+        };
+        let interrupted = launch().arg(cut).output().unwrap();
+        assert_eq!(interrupted.status.code(), Some(75), "{interrupted:?}");
+        let after_exit = fs::read(disk.directory().join("installed.fixture")).unwrap();
+        assert_eq!(after_exit, if cut == "promote" { PAYLOAD } else { OLD });
+        let recovered = launch().output().unwrap();
+        assert!(recovered.status.success(), "{recovered:?}");
+        assert_eq!(
+            fs::read(disk.directory().join("installed.fixture")).unwrap(),
+            PAYLOAD
+        );
+        assert!(!disk.directory().join("backup.fixture").exists());
+        assert!(!disk.directory().join("candidate.fixture").exists());
+    }
+}
+
+#[test]
+fn fresh_process_refuses_corrupt_or_unrelated_restart_evidence() {
+    use mpei_update_verify_proof::{recovery::Offer, worker::WorkerFixture};
+    use std::{fs, process::Command};
+    const OLD: &[u8] = b"old disposable process fixture";
+    let f = Fixture::new();
+    let m = f.bytes();
+    let sig = f.sign(&m);
+    let key = f.key.public_key();
+    let offer = || Offer {
+        installed_version: INSTALLED,
+        public_key: key.as_ref(),
+        manifest: &m,
+        signature: &sig,
+        payload: PAYLOAD,
+    };
+    let other = WorkerFixture::new(b"independent old bytes", offer()).unwrap();
+    for file in ["journal.fixture", "offer.fixture"] {
+        let disk = WorkerFixture::new(OLD, offer()).unwrap();
+        let launch = |seal: &str| {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_mpei-recovery-worker"));
+            child.arg(disk.directory()).arg(seal);
+            child
+        };
+        let seal = disk.seal();
+        assert_eq!(
+            launch(&seal).arg("backup").output().unwrap().status.code(),
+            Some(75)
+        );
+        assert!(!launch(&other.seal()).output().unwrap().status.success());
+        fs::write(disk.directory().join(file), b"malformed unrelated bytes").unwrap();
+        assert!(!launch(&seal).output().unwrap().status.success());
+        assert_eq!(
+            fs::read(disk.directory().join("installed.fixture")).unwrap(),
+            OLD
+        );
+        assert_eq!(
+            fs::read(disk.directory().join("backup.fixture")).unwrap(),
+            OLD
+        );
+        assert_eq!(
+            fs::read(disk.directory().join("candidate.fixture")).unwrap(),
+            PAYLOAD
+        );
+    }
+}
