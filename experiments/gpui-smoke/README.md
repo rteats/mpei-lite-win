@@ -262,3 +262,10 @@ existing Schedule format, with the date, Moscow time and full available fields.
 An empty selection leaves the clipboard unchanged. In search or alias editing,
 the input retains its ordinary selected-text copy behavior. The Linux Schedule
 smoke uses `xclip` on its isolated display to verify the exact synthetic text.
+
+## Related room and lecturer schedules (#52)
+
+In lesson details, an underlined room or lecturer opens its own timetable
+on the displayed Moscow week. Click it or focus it with **Tab** (reverse with
+**Shift+Tab**) and press **Enter** or **Space**. Missing or unmatched names
+are plain text; the isolated client only links unambiguous synthetic targets.

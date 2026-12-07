@@ -24,6 +24,7 @@ use input::QueryInput;
 use model::{Detail, FixtureSchedule, Slot};
 use mpei_core::schedule::{
     Lesson, ScheduleProfile, SearchRequest, Target, TargetKey, TargetType, TimetableDirection,
+    WeekStart, related_targets,
 };
 use std::sync::mpsc::{Sender, channel};
 use std::{collections::HashMap, io::Write, time::Duration};
@@ -58,6 +59,8 @@ struct Timetable {
     calendar: Option<Calendar>,
     debounce: Option<Task<()>>,
     focus: FocusHandle,
+    room_link_focus: FocusHandle,
+    lecturer_link_focus: FocusHandle,
     trace: Option<Sender<String>>,
     active: usize,
     viewport: (u32, u32),
@@ -186,6 +189,60 @@ impl Timetable {
                 cx.stop_propagation();
             }
             return;
+        }
+        if matches!(key, "tab" | "enter" | "space")
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && !mods.function
+            && self.active == 0
+            && !self.search_open
+            && self.calendar.is_none()
+            && let (Some(slot), Detail::Lesson(index)) =
+                (self.schedule.selected, self.schedule.detail)
+        {
+            let lesson = &self.schedule.lessons(slot)[index];
+            let room = related_target(&lesson.room, TargetType::Room);
+            let lecturer = related_target(&lesson.lecturer, TargetType::Lecturer);
+            if key == "tab" {
+                let mut stops = vec![&self.focus];
+                if room.is_some() {
+                    stops.push(&self.room_link_focus);
+                }
+                if lecturer.is_some() {
+                    stops.push(&self.lecturer_link_focus);
+                }
+                let index = stops
+                    .iter()
+                    .position(|stop| stop.is_focused(window))
+                    .unwrap_or(0);
+                let next = if mods.shift {
+                    index + stops.len() - 1
+                } else {
+                    index + 1
+                } % stops.len();
+                stops[next].focus(window);
+                if self.viewport.0 < 1000 && next != 0 {
+                    self.scroll.scroll_to_bottom();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            if !mods.shift && matches!(key, "enter" | "space") {
+                let target = if self.room_link_focus.is_focused(window) {
+                    room
+                } else if self.lecturer_link_focus.is_focused(window) {
+                    lecturer
+                } else {
+                    None
+                };
+                if let Some(target) = target {
+                    let week = self.schedule.week().snapshot.week;
+                    self.open_target_on_week(target, Some(week), window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
         }
         if mods.modified() || mods.shift {
             return;
@@ -376,13 +433,27 @@ impl Timetable {
     }
 
     fn open_target(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_target_on_week(target, None, window, cx);
+    }
+
+    fn open_target_on_week(
+        &mut self,
+        target: Target,
+        week: Option<WeekStart>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let current = self.schedule.week().snapshot.target.key();
         let wanted = target.key();
         if current != wanted {
             let Some(mut next) = self.fixtures.remove(&wanted) else {
                 return;
             };
-            next.show_week(1);
+            if let Some(week) = week {
+                next.show_date(week.date());
+            } else {
+                next.show_week(1);
+            }
             next.selected = None;
             next.detail = Detail::Closed;
             self.fixtures
@@ -1187,6 +1258,43 @@ impl Timetable {
         )
     }
 
+    fn related_field(
+        &self,
+        label: &str,
+        value: &str,
+        kind: TargetType,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let text = format!("{label}: {}", if value.is_empty() { "—" } else { value });
+        let Some(target) = related_target(value, kind) else {
+            return div().child(text);
+        };
+        let focus = if kind == TargetType::Room {
+            &self.room_link_focus
+        } else {
+            &self.lecturer_link_focus
+        };
+        let week = self.schedule.week().snapshot.week;
+        div().child(
+            div()
+                .id(if kind == TargetType::Room {
+                    "related-room"
+                } else {
+                    "related-lecturer"
+                })
+                .track_focus(focus)
+                .cursor_pointer()
+                .underline()
+                .text_color(rgb(0x9acaec))
+                .focus(|style| style.bg(rgb(TAB_ACTIVE)))
+                .hover(|style| style.text_color(rgb(TEXT)))
+                .child(text)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_target_on_week(target.clone(), Some(week), window, cx);
+                })),
+        )
+    }
+
     fn details(&self, wide: bool, cx: &mut Context<Self>) -> Div {
         let panel = div()
             .bg(rgb(PANEL))
@@ -1297,16 +1405,29 @@ impl Timetable {
                             .flex()
                             .gap(px(7.))
                             .when(wide, |row| row.flex_col())
-                            .child(field("Аудитория", &lesson.room).when(!wide, |col| col.flex_1()))
                             .child(
-                                field("Преподаватель", &lesson.lecturer)
+                                self.related_field("Аудитория", &lesson.room, TargetType::Room, cx)
                                     .when(!wide, |col| col.flex_1()),
+                            )
+                            .child(
+                                self.related_field(
+                                    "Преподаватель",
+                                    &lesson.lecturer,
+                                    TargetType::Lecturer,
+                                    cx,
+                                )
+                                .when(!wide, |col| col.flex_1()),
                             ),
                     )
                     .child(field("Группы", &lesson.groups.join(", ")))
             }
         }
     }
+}
+
+fn related_target(value: &str, kind: TargetType) -> Option<Target> {
+    let mut matches = related_targets(value, kind, &search::targets());
+    (matches.len() == 1).then(|| matches.remove(0))
 }
 
 fn column() -> Div {
@@ -1599,6 +1720,8 @@ fn main() {
                         calendar: None,
                         debounce: None,
                         focus,
+                        room_link_focus: cx.focus_handle(),
+                        lecturer_link_focus: cx.focus_handle(),
                         trace,
                         active: 0,
                         viewport: (0, 0),
