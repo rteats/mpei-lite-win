@@ -20,7 +20,20 @@ def finite(value, *, positive=False):
     return value
 
 
-def summarize(evidence):
+def settled_cpu(row, processors):
+    try:
+        warmup = finite(row["settled_warmup_ms"])
+        wall = finite(row["settled_wall_ms"])
+        cpu = finite(row["settled_cpu_ms"])
+    except KeyError as error:
+        raise ValueError("settled sample is incomplete") from error
+    # Allow Windows timer granularity without accepting an incomplete wait.
+    if warmup < 7900 or wall < 9900 or cpu > (wall + 25) * processors:
+        raise ValueError("invalid settled duration or process CPU counter")
+    return 100 * cpu / wall
+
+
+def summarize(evidence, *, require_settled=False):
     if evidence.get("comparison") != "schedule-first-run-paired":
         raise ValueError("expected first-run Schedule pair evidence")
     gpui, win32 = evidence["gpui"], evidence["baseline"]
@@ -39,6 +52,14 @@ def summarize(evidence):
         "workload": "Hosted first-run visible window with isolated empty state, normal OS caching",
         "warning": "Not cold cached-timetable startup, physical hardware performance, or GPU memory.",
     }
+    if require_settled:
+        processors = evidence.get("logical_processors")
+        if type(processors) is not int or processors <= 0:
+            raise ValueError("settled evidence requires the runner's logical processor count")
+        result["settled_window"] = (
+            "10 seconds of process CPU after an 8 second wait following the launch-adjacent sample"
+        )
+        result["logical_processors"] = processors
     for i, (new, old) in enumerate(zip(gpui, win32), start=1):
         for row in (new, old):
             if row["trial"] != i or len(row["monitor_work_area_px"]) != 2:
@@ -62,6 +83,12 @@ def summarize(evidence):
         values = [100 * finite(row["idle_cpu_ms"]) / finite(row["idle_wall_ms"], positive=True)
                   for row in rows]
         output[CPU] = {"median": round(statistics.median(values), 3), "max": round(max(values), 3)}
+        if require_settled:
+            settled = [settled_cpu(row, processors) for row in rows]
+            output["settled_cpu_one_core_percent"] = {
+                "median": round(statistics.median(settled), 3),
+                "max": round(max(settled), 3),
+            }
         result[name] = output
     return result
 
@@ -70,10 +97,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("metrics", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--require-settled", action="store_true")
     args = parser.parse_args()
     try:
         evidence = json.loads(args.metrics.read_text(encoding="utf-8-sig"))
-        data = json.dumps(summarize(evidence), indent=2, allow_nan=False) + "\n"
+        data = json.dumps(summarize(evidence, require_settled=args.require_settled),
+                          indent=2, allow_nan=False) + "\n"
         args.output.write_text(data, encoding="utf-8", newline="\n")
         print(data, end="")
     except (OSError, KeyError, TypeError, ValueError) as error:

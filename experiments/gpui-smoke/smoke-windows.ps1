@@ -14,6 +14,7 @@ param(
     [switch]$Schedule,
     [switch]$PortableSchedule,
     [switch]$CompareSchedule,
+    [switch]$MeasureSettledIdle,
     [switch]$NoScreenshots
 )
 
@@ -633,6 +634,29 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
             private_working_set_bytes = [GpuiSmoke]::PrivateWorkingSet($proc.Handle)
             private_committed_bytes = $proc.PrivateMemorySize64
         }
+        if ($MeasureSettledIdle) {
+            # Keep the same process open, without input. Exclude start-up and the
+            # warmup from the second CPU delta; never compare cumulative CPU.
+            $warmup = [Diagnostics.Stopwatch]::StartNew()
+            Start-Sleep -Seconds 8
+            $proc.Refresh()
+            if ($proc.HasExited) { throw "$Kind exited during the settled warmup." }
+            $settledCpuStart = $proc.TotalProcessorTime.TotalMilliseconds
+            $metrics['settled_warmup_ms'] = [math]::Round($warmup.Elapsed.TotalMilliseconds, 2)
+            $settled = [Diagnostics.Stopwatch]::StartNew()
+            Start-Sleep -Seconds 10
+            $proc.Refresh()
+            if ($proc.HasExited) { throw "$Kind exited during the settled sample." }
+            $metrics['settled_cpu_ms'] = [math]::Round(
+                $proc.TotalProcessorTime.TotalMilliseconds - $settledCpuStart, 2)
+            $metrics['settled_wall_ms'] = [math]::Round($settled.Elapsed.TotalMilliseconds, 2)
+            $remaining = if ($Kind -eq 'gpui') {
+                [GpuiSmoke]::Find($proc.Id, $Title, $null)
+            } else {
+                [GpuiSmoke]::Find($proc.Id, $null, 'MPEI.Lite.Win.Main')
+            }
+            if ($remaining -ne $hwnd) { throw "$Kind did not keep its original window open." }
+        }
         if (!$CompareSchedule -and $Kind -eq 'gpui' -and $Trial -eq 1 -and $Schedule) {
             [GpuiSmoke]::BringFront($hwnd, $proc.Id)
             [void](Wait-Smoke $proc { (Last-Trace $trace 'search ') -like 'search schedule open all idle *' } 'The synthetic Schedule did not start in search.')
@@ -730,6 +754,9 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
 }
 
 try {
+    if ($MeasureSettledIdle -and !$CompareSchedule) {
+        throw 'Use -MeasureSettledIdle only with the paired -CompareSchedule run.'
+    }
     if ($CompareSchedule -and (!$Schedule -or !$baselinePath -or $Samples -lt 5 -or
         $PortableSchedule -or $UpdateSupervisor -or $UpdateCandidate)) {
         throw 'Use -CompareSchedule with -Schedule, a Win32 baseline and at least five pairs.'
@@ -771,6 +798,7 @@ try {
         $info['gpui_sha256'] = (Get-FileHash -LiteralPath $gpuiPath -Algorithm SHA256).Hash
         $info['baseline_sha256'] = (Get-FileHash -LiteralPath $baselinePath -Algorithm SHA256).Hash
         $info['launch_order'] = @()
+        if ($MeasureSettledIdle) { $info['logical_processors'] = [Environment]::ProcessorCount }
     }
     $metricsPath = Join-Path $evidence 'windows-metrics.json'
     for ($i = 1; $i -le $Samples; $i++) {

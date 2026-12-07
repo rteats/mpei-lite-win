@@ -30,6 +30,36 @@ def hardware_report():
 
 
 class WindowsPerformanceTest(unittest.TestCase):
+    def test_separates_startup_from_settled_process_cpu(self):
+        plan = hardware_report()
+        plan["logical_processors"] = 2
+        for kind in ("gpui", "baseline"):
+            for index, row in enumerate(plan[kind]):
+                row.update(settled_warmup_ms=8000, settled_wall_ms=10000,
+                           settled_cpu_ms=(50 * index if kind == "gpui" else 0))
+        summary = summarize(plan, require_settled=True)
+        self.assertEqual(summary["gpui"]["idle_cpu_one_core_percent"],
+                         {"median": 0.5, "max": 0.5})
+        self.assertEqual(summary["gpui"]["settled_cpu_one_core_percent"],
+                         {"median": 1.0, "max": 2.0})
+        self.assertEqual(summary["baseline"]["settled_cpu_one_core_percent"],
+                         {"median": 0.0, "max": 0.0})
+
+        for key, invalid in (("settled_cpu_ms", 100000), ("settled_cpu_ms", -1),
+                             ("settled_warmup_ms", 0), ("settled_wall_ms", 1)):
+            with self.subTest(key=key, invalid=invalid):
+                partial = copy.deepcopy(plan)
+                partial["baseline"][-1][key] = invalid
+                with self.assertRaises(ValueError):
+                    summarize(partial, require_settled=True)
+        del plan["gpui"][-1]["settled_cpu_ms"]
+        with self.assertRaises(ValueError):
+            summarize(plan, require_settled=True)
+
+    def test_refuses_legacy_artifact_as_settled_evidence(self):
+        with self.assertRaises(ValueError):
+            summarize(hardware_report(), require_settled=True)
+
     def test_summarizes_paired_window_idle_and_render_metrics(self):
         plan = hardware_report()
         summary = summarize(plan)
