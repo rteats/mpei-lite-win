@@ -22,6 +22,11 @@ cleanup() {
         timeout 3s import -silent -window "$win" "$out/failure.png" 2>/dev/null || true
         xdotool key --window "$win" --clearmodifiers ctrl+q 2>/dev/null || true
     fi
+    if (( status != 0 )) && [[ -d ${install:-} && -n ${case:-} ]]; then
+        for trace in "$install"/*.trace; do
+            [[ ! -f $trace ]] || cp -- "$trace" "$out/$case-$(basename -- "$trace")"
+        done
+    fi
     if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
     rm -rf -- "$scratch"
 }
@@ -51,11 +56,21 @@ window() {
 }
 
 rendered() {
+    local width=${3:-800} height=${4:-740}
     timeout 4s import -silent -window "$win" "$scratch/frame.png" 2>/dev/null || return 1
-    [[ $(identify -format '%wx%h' "$scratch/frame.png") == 800x740 ]] || return 1
+    [[ $(identify -format '%wx%h' "$scratch/frame.png") == "${width}x${height}" ]] || return 1
     local actual
     actual=$(convert "$scratch/frame.png" -format '%[pixel:p{4,70}]' info:) || return 1
     [[ $actual == 'srgb(24,35,56)' ]] || return 1
+    if [[ ${2:-} == offer ]]; then
+        local controls
+        controls=$(convert "$scratch/frame.png" -format "%[pixel:p{$((width-136)),101}] %[pixel:p{$((width-99)),101}] %[pixel:p{$((width-56)),101}] %[pixel:p{$((width-1)),101}]" info:) || return 1
+        [[ $controls == 'srgb(41,57,80) srgb(24,35,56) srgb(41,57,80) srgb(24,35,56)' ]] || return 1
+    elif [[ ${2:-} == declined ]]; then
+        local gap
+        gap=$(convert "$scratch/frame.png" -format '%[pixel:p{701,101}]' info:) || return 1
+        [[ $gap == 'srgb(41,57,80)' ]] || return 1
+    fi
     cp "$scratch/frame.png" "$1"
 }
 
@@ -106,14 +121,22 @@ for case in signed fail-launch; do
     until_observed "source profile is selected" grep -Fq 'selected=ТЕСТ-01' "$old_trace"
     key ctrl+u
     until_observed "verified newer offer" grep -Fxq 'app-update offered 2026.12.07.2' "$old_trace"
-    until_observed "signed offer screenshot" rendered "$out/$case-offer.png"
-    choose 690 77
+    until_observed "signed offer screenshot" rendered "$out/$case-offer.png" offer
+    if [[ $case == signed ]]; then
+        xdotool windowsize --sync "$win" 680 500
+        until_observed "both choices fit the minimum viewport" rendered "$out/signed-minimum.png" offer 680 500
+        xdotool windowsize --sync "$win" 800 740
+        until_observed "offered controls survive restoring the view" rendered "$out/$case-offer.png" offer
+    fi
+    choose 665 108
     until_observed "decline event" grep -Fxq 'app-update declined' "$old_trace"
+    until_observed "decline hides the offer controls" rendered "$out/$case-declined.png" declined
     [[ ! -e "$install/approval" ]]
     cmp -s "$old" "$install/schedule-fixture.exe"
     key ctrl+u
     until_observed "explicit re-check after decline" bash -c '[[ $(grep -Fxc "app-update offered 2026.12.07.2" "$1") -eq 2 ]]' sh "$old_trace"
-    choose 747 77
+    until_observed "rechecked offer repainted" rendered "$out/$case-rechecked.png" offer
+    choose 745 108
     if [[ $case == signed ]]; then
         until_observed "newer client launched" grep -Fxq 'installed 2026.12.07.2' "$log"
         trace="$install/new.trace"

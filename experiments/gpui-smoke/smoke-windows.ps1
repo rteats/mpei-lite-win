@@ -186,6 +186,15 @@ public static class GpuiSmoke {
             Send(new Input { Type=0, MouseFlags=2 }, new Input { Type=0, MouseFlags=4 });
         } finally { SetThreadDpiAwarenessContext(prior); }
     }
+    public static void NeutralCursor(IntPtr hwnd) {
+        RequireForeground(hwnd);
+        Rect r = ScreenClient(hwnd);
+        IntPtr prior = PhysicalCoordinates();
+        try {
+            if (!SetCursorPos(r.Left + 4, r.Top + 35))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        } finally { SetThreadDpiAwarenessContext(prior); }
+    }
     public static void Key(IntPtr hwnd, ushort key) {
         RequireForeground(hwnd);
         Send(new Input { Type=1, Key=key }, new Input { Type=1, Key=key, KeyFlags=2 });
@@ -297,7 +306,33 @@ function Find-RehearsalWindow([string]$Installation) {
     }
 }
 
+function Test-RehearsalOffer([IntPtr]$Window, [switch]$Declined) {
+    [GpuiSmoke]::RequireForeground($Window)
+    [void][GpuiSmoke]::DwmFlush()
+    $rect = [GpuiSmoke]::ScreenClient($Window)
+    $dpi = [GpuiSmoke]::GetDpiForWindow($Window)
+    $bitmap = [Drawing.Bitmap]::new(1, 1)
+    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $points = @(
+            @{ X = 664; Color = @(41, 57, 80) },
+            @{ X = 701; Color = @(24, 35, 56) },
+            @{ X = 744; Color = @(41, 57, 80) },
+            @{ X = 797; Color = @(24, 35, 56) }
+        )
+        if ($Declined) { $points = @(@{ X = 701; Color = @(41, 57, 80) }) }
+        foreach ($point in $points) {
+            $x = $rect.Left + [int]($point.X * $dpi / 96)
+            $y = $rect.Top + [int](101 * $dpi / 96)
+            $graphics.CopyFromScreen($x, $y, 0, 0, $bitmap.Size)
+            if (!(Test-Pixel ($bitmap.GetPixel(0, 0)) $point.Color)) { return $false }
+        }
+        return $true
+    } finally { $graphics.Dispose(); $bitmap.Dispose() }
+}
+
 function Invoke-ScheduleUpdateRehearsal {
+    Add-Type -AssemblyName System.Drawing
     $supervisor = (Resolve-Path -LiteralPath $UpdateSupervisor).ProviderPath
     $candidate = (Resolve-Path -LiteralPath $UpdateCandidate).ProviderPath
     $oldDigest = (Get-FileHash -LiteralPath $gpuiPath -Algorithm SHA256).Hash
@@ -309,6 +344,9 @@ function Invoke-ScheduleUpdateRehearsal {
         $arguments = '"' + $gpuiPath + '" "' + $candidate + '" ' + $scenario
         $controller = Start-Process -FilePath $supervisor -ArgumentList $arguments -PassThru `
             -RedirectStandardOutput $log -RedirectStandardError $errorLog
+        # Keep a process handle from startup so WaitForExit can read a reliable
+        # native exit code after a fast successful rehearsal.
+        [void]$controller.Handle
         $installation = $null
         try {
             $line = Wait-Smoke $controller { Last-Trace $log 'rehearsal-ready ' } 'No disposable installation.'
@@ -334,17 +372,19 @@ function Invoke-ScheduleUpdateRehearsal {
                 [void](Wait-Smoke $controller { (Last-Trace $trace 'profile ') -like "*selected=$group" } 'Fixture selection was not saved.')
                 [GpuiSmoke]::ControlKey($window.Handle, 0x55, $false)
                 [void](Wait-Smoke $controller { (Last-Trace $trace 'app-update ') -eq 'app-update offered 2026.12.07.2' } 'No verified offer.')
-                [void][GpuiSmoke]::DwmFlush()
-                [GpuiSmoke]::Click($window.Handle, 690, 77)
+                [void](Wait-Smoke $controller { Test-RehearsalOffer $window.Handle } 'The offer controls did not paint.')
+                [GpuiSmoke]::Click($window.Handle, 665, 108)
+                [GpuiSmoke]::NeutralCursor($window.Handle)
                 [void](Wait-Smoke $controller { (Last-Trace $trace 'app-update ') -eq 'app-update declined' } 'Decline did not reach the Schedule window.')
+                [void](Wait-Smoke $controller { Test-RehearsalOffer $window.Handle -Declined } 'The declined offer did not disappear.')
                 if ((Test-Path -LiteralPath (Join-Path $installation 'approval')) -or
                     (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash -ne $oldDigest) {
                     throw 'Decline did not leave the old executable intact.'
                 }
                 [GpuiSmoke]::ControlKey($window.Handle, 0x55, $false)
                 [void](Wait-Smoke $controller { (Last-Trace $trace 'app-update ') -eq 'app-update offered 2026.12.07.2' } 'No verified re-check.')
-                [void][GpuiSmoke]::DwmFlush()
-                [GpuiSmoke]::Click($window.Handle, 747, 77)
+                [void](Wait-Smoke $controller { Test-RehearsalOffer $window.Handle } 'The rechecked offer controls did not paint.')
+                [GpuiSmoke]::Click($window.Handle, 745, 108)
                 $verdict = if ($scenario -eq 'signed') { 'installed 2026.12.07.2' } else { 'restored 2026.12.07.1' }
                 [void](Wait-Smoke $controller { @(Read-Trace $log) -contains $verdict } 'No verified restart outcome.' 30000)
                 if (@(Read-Trace $log) -notcontains 'old-exited 2026.12.07.1') { throw 'No original process exit evidence.' }
@@ -363,7 +403,10 @@ function Invoke-ScheduleUpdateRehearsal {
             }
             Copy-Item -LiteralPath $trace -Destination (Join-Path $evidence "$scenario-old.trace")
             [GpuiSmoke]::ControlKey($window.Handle, 0x51, $false)
-            if (!$controller.WaitForExit(10000) -or $controller.ExitCode -ne 0) { throw "Rehearsal failed: $scenario." }
+            if (!$controller.WaitForExit(10000)) { throw "Rehearsal did not exit: $scenario." }
+            if ($null -eq $controller.ExitCode -or $controller.ExitCode -ne 0) {
+                throw "Rehearsal failed: $scenario (exit $($controller.ExitCode))."
+            }
             if ($scenario -eq 'bad-signature' -and @(Read-Trace $log) -notcontains 'unchanged 2026.12.07.1') {
                 throw 'No unchanged result after signature rejection.'
             }

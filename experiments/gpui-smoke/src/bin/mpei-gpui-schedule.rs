@@ -227,44 +227,56 @@ impl Timetable {
                 Status::Approved(_) => "Подготовка тестовой версии к перезапуску…".into(),
             }
         };
+        let actions = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .h(px(31.))
+            .child(
+                button("app-update-check", "Проверить обновления", !update.applying)
+                    .on_click(cx.listener(|me, _, _, cx| me.check_app_update(cx))),
+            )
+            .children(update.flow.available().map(|(_, id)| {
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(
+                        button("app-update-later", "Позже", true)
+                            .w(px(64.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .on_click(cx.listener(|me, _, _, cx| {
+                                if let Some(update) = &mut me.update {
+                                    update.flow.cancel();
+                                }
+                                me.trace(format_args!("app-update declined"));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button("app-update-accept", "Обновить", true)
+                            .w(px(80.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .on_click(cx.listener(move |me, _, window, cx| {
+                                me.accept_app_update(id.clone(), window, cx);
+                            })),
+                    )
+            }));
+        // Keep the offer text on its own row: changing fonts or text length
+        // cannot push the explicit consent actions outside the client.
         Some(
             div()
                 .flex()
+                .flex_col()
                 .flex_shrink_0()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
+                .gap(px(4.))
                 .px(px(16.))
                 .py(px(4.))
                 .bg(rgb(PANEL))
-                .child(div().child(text))
-                .child(
-                    button("app-update-check", "Проверить обновления", !update.applying)
-                        .on_click(cx.listener(|me, _, _, cx| me.check_app_update(cx))),
-                )
-                .children(update.flow.available().map(|(_, id)| {
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(
-                            button("app-update-later", "Позже", true).on_click(cx.listener(
-                                |me, _, _, cx| {
-                                    if let Some(update) = &mut me.update {
-                                        update.flow.cancel();
-                                    }
-                                    me.trace(format_args!("app-update declined"));
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            button("app-update-accept", "Обновить", true).on_click(cx.listener(
-                                move |me, _, window, cx| {
-                                    me.accept_app_update(id.clone(), window, cx);
-                                },
-                            )),
-                        )
-                })),
+                .child(div().h(px(24.)).child(text))
+                .child(actions),
         )
     }
 
