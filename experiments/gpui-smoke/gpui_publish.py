@@ -181,6 +181,8 @@ def publish(api, version, commit, files, retain_starter=False):
 
     notes = ("Standalone Windows x64 GPUI timetable. Open the executable and look up your group. "
              "Install updates from inside the app. The initial download is not Authenticode-signed.\n\n"
+             f"[Third-party notices and corresponding source links](https://raw.githubusercontent.com/{REPO}/{commit}/"
+             "docs/gpui-windows-third-party-notices.zip)\n\n"
              f"Version: {version}\nCommit: {commit}\nDigest: {hashes[ASSET]}")
     if tag.get("sha") != commit:
         require_main()

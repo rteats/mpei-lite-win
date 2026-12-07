@@ -22,6 +22,9 @@ jobs:
         run: |
           cargo install cargo-audit --version 0.23.0 --locked
           cargo audit --file experiments/gpui-smoke/Cargo.lock --deny yanked
+      - name: Verify the Windows release notices cover the locked build
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/gpui-schedule-candidate'
+        run: python3 experiments/gpui-smoke/check_release_notices.py
       - name: Inventory notice sources for the locked Windows GPUI build
         if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/60-gpui-license-inventory'
         run: |

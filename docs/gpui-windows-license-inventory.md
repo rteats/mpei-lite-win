@@ -2,6 +2,16 @@
 
 ADR [0009](adr/0009-gpui-shared-presentation.md) requires a review of the distribution, not just GPUI's top-level license. This is the inventory for the synthetic standalone GPUI Schedule experiment, not clearance, a complete notice bundle, or evidence that a production app can be distributed.
 
+## Release notices
+
+[The Windows release notice bundle](gpui-windows-third-party-notices.zip) is
+separate from the original experiment report below. Open `NOTICE.txt` for the
+package declarations, exact Crates.io source links and included license texts.
+The Windows release links to this file at the exact published source commit.
+`python3 experiments/gpui-smoke/check_release_notices.py` checks the archive
+against the release feature selection and lockfile. Update the reviewed bundle
+when that graph or lock changes. It does not declare terms for first-party code.
+
 ## Regenerate
 
 From the repository root with its pinned Rust toolchain and Python 3.10+:

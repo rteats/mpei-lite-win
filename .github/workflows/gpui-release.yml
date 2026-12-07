@@ -41,6 +41,8 @@ jobs:
           $sequence = [long]$env:GITHUB_RUN_NUMBER * 1000 + [long]$env:GITHUB_RUN_ATTEMPT
           "MPEI_GPUI_RELEASE_VERSION=$date.$sequence" >> $env:GITHUB_ENV
           "value=$date.$sequence" >> $env:GITHUB_OUTPUT
+      - name: Verify the third-party notices shipped with this revision
+        run: python experiments/gpui-smoke/check_release_notices.py
       - name: Build the real GPUI Schedule executable
         run: cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked --features public-schedule --bin mpei-gpui-schedule
       - uses: actions/upload-artifact@v6
