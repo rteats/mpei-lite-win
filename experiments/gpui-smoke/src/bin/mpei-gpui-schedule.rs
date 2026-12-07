@@ -1,4 +1,6 @@
 //! Isolated, synthetic GPUI timetable. No production service or storage adapter.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 #[path = "../schedule/app_update.rs"]
 mod app_update;
 #[path = "../schedule/calendar.rs"]
