@@ -364,3 +364,116 @@ fn fresh_process_refuses_corrupt_or_unrelated_restart_evidence() {
         );
     }
 }
+
+#[test]
+fn approval_is_needed_before_the_exact_checked_offer_can_stage() {
+    use mpei_update_verify_proof::consent::{Flow, RawOffer, StageError};
+    use std::{fs, process::Command};
+    const OLD: &[u8] = b"old consent proof fixture";
+    let f = Fixture::new();
+    let mut flow = Flow::new(INSTALLED, f.key.public_key().as_ref().try_into().unwrap());
+    let bytes = f.bytes();
+    let signed = RawOffer {
+        signature: f.sign(&bytes),
+        manifest: bytes,
+        payload: PAYLOAD.to_vec(),
+    };
+    let check = flow.begin();
+    let checked = std::thread::spawn(move || check.verify(Some(signed)))
+        .join()
+        .unwrap();
+    assert!(flow.complete(checked));
+    let (version, id) = flow.available().unwrap();
+    assert_eq!(version, OFFER);
+    assert!(matches!(flow.stage(&id, OLD), Err(StageError::NoConsent)));
+    assert!(flow.approve(&id));
+    let fixture = flow.stage(&id, OLD).unwrap();
+    let path = fixture.directory().join("installed.fixture");
+    assert_eq!(fs::read(&path).unwrap(), OLD);
+    let status = Command::new(env!("CARGO_BIN_EXE_mpei-recovery-worker"))
+        .arg(fixture.directory())
+        .arg(fixture.seal())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(fs::read(path).unwrap(), PAYLOAD);
+    assert!(matches!(flow.stage(&id, OLD), Err(StageError::NoConsent)));
+}
+
+#[test]
+fn stale_and_unrelated_completions_cannot_replace_the_displayed_offer() {
+    use mpei_update_verify_proof::consent::{Flow, RawOffer, StageError, Status};
+    use std::sync::mpsc::channel;
+    let f = Fixture::new();
+    let key = f.key.public_key().as_ref().try_into().unwrap();
+    let raw = || {
+        let manifest = f.bytes();
+        RawOffer {
+            signature: f.sign(&manifest),
+            manifest,
+            payload: PAYLOAD.to_vec(),
+        }
+    };
+    let mut flow = Flow::new(INSTALLED, key);
+    let stale = flow.begin();
+    let slow = raw();
+    let (release, proceed) = channel();
+    let worker = std::thread::spawn(move || {
+        proceed.recv().unwrap();
+        stale.verify(Some(slow))
+    });
+    let current = flow.begin();
+    assert_eq!(flow.status(), Status::Checking);
+    let mut unrelated = Flow::new(INSTALLED, key);
+    assert!(!flow.complete(unrelated.begin().verify(Some(raw()))));
+    assert_eq!(flow.status(), Status::Checking);
+    assert!(flow.complete(current.verify(Some(raw()))));
+    let (_, shown) = flow.available().unwrap();
+    assert!(flow.approve(&shown));
+    release.send(()).unwrap();
+    assert!(!flow.complete(worker.join().unwrap()));
+    assert_eq!(flow.status(), Status::Approved(OFFER));
+    let next = flow.begin();
+    assert!(matches!(
+        flow.stage(&shown, b"still old"),
+        Err(StageError::NoConsent)
+    ));
+    assert!(flow.complete(next.verify(None)));
+    assert_eq!(flow.status(), Status::Unavailable);
+    assert!(!flow.approve(&shown));
+}
+
+#[test]
+fn rejected_and_declined_offers_never_yield_a_worker_fixture() {
+    use mpei_update_verify_proof::consent::{Flow, RawOffer, StageError, Status};
+    let f = Fixture::new();
+    let key = f.key.public_key().as_ref().try_into().unwrap();
+    let b = f.bytes();
+    let mut flow = Flow::new(INSTALLED, key);
+    let invalid = flow.begin().verify(Some(RawOffer {
+        manifest: b.clone(),
+        signature: vec![],
+        payload: PAYLOAD.to_vec(),
+    }));
+    assert!(flow.complete(invalid));
+    assert_eq!(
+        flow.status(),
+        Status::Rejected(VerifyError::UntrustedSignature)
+    );
+    assert!(flow.available().is_none());
+
+    let valid = flow.begin().verify(Some(RawOffer {
+        signature: f.sign(&b),
+        manifest: b,
+        payload: PAYLOAD.to_vec(),
+    }));
+    assert!(flow.complete(valid));
+    let (_, id) = flow.available().unwrap();
+    assert!(flow.approve(&id));
+    flow.cancel();
+    assert_eq!(flow.status(), Status::Idle);
+    assert!(matches!(
+        flow.stage(&id, b"still old"),
+        Err(StageError::NoConsent)
+    ));
+}

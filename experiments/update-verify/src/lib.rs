@@ -144,5 +144,6 @@ fn hex<const N: usize>(value: &str) -> Option<[u8; N]> {
     Some(output)
 }
 
+pub mod consent;
 pub mod recovery;
 pub mod worker;
