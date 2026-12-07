@@ -74,6 +74,10 @@ rendered() {
         local gap
         gap=$(convert "$scratch/frame.png" -format '%[pixel:p{701,101}]' info:) || return 1
         [[ $gap == 'srgb(41,57,80)' ]] || return 1
+    elif [[ ${2:-} == blocked ]]; then
+        local notice
+        notice=$(convert "$scratch/frame.png" -crop '650x25+16+65' +repage -format '%c' histogram:info:) || return 1
+        [[ ${notice,,} == *'#ffd78c'* ]] || return 1
     fi
     cp "$scratch/frame.png" "$1"
 }
@@ -115,7 +119,7 @@ cmp -s "$old" "$install/schedule-fixture.exe"
 close_case
 grep -Fxq 'unchanged 2026.12.07.1' "$log"
 
-for case in signed fail-launch; do
+for case in signed fail-launch blocked-replacement; do
     start "$case"
     # Set a favorite and select the group through the real search editor. The
     # replacement must use the same profile, not return to first-run search.
@@ -151,6 +155,13 @@ for case in signed fail-launch; do
         until_observed "newer client launched" grep -Fxq 'installed 2026.12.07.2' "$log"
         trace="$install/new.trace"
         cmp -s "$new" "$install/schedule-fixture.exe"
+    elif [[ $case == blocked-replacement ]]; then
+        until_observed "previous client reopened after replacement denial" grep -Fxq 'blocked 2026.12.07.1' "$log"
+        trace="$install/restored.trace"
+        until_observed "old client reports the blocked update" grep -Fxq 'app-update replacement blocked' "$trace"
+        cmp -s "$old" "$install/schedule-fixture.exe"
+        [[ ! -e "$install/approval" && ! -e "$install/new.trace" ]]
+        [[ $(grep -Fxc 'app-update window 2026.12.07.1' "$trace") == 1 ]]
     else
         until_observed "old client restored" grep -Fxq 'restored 2026.12.07.1' "$log"
         trace="$install/restored.trace"
@@ -160,8 +171,10 @@ for case in signed fail-launch; do
     focus
     until_observed "profile survived client replacement" grep -Fq 'selected=ТЕСТ-01' "$trace"
     grep -Fq 'favorites=[ТЕСТ-01]' "$trace"
-    until_observed "restarted window has a painted Schedule surface" rendered "$out/$case-restarted.png"
+    paint=
+    if [[ $case == blocked-replacement ]]; then paint=blocked; fi
+    until_observed "restarted window paints the Schedule and required notice" rendered "$out/$case-restarted.png" "$paint"
     grep -Fxq 'old-exited 2026.12.07.1' "$log"
     close_case
 done
-printf 'Actual GPUI client: bad signature, consent, restart and rollback passed.\n'
+printf 'Actual GPUI client: bad signature, consent, restart, rollback and blocked replacement passed.\n'

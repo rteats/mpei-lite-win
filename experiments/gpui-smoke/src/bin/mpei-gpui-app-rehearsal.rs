@@ -27,6 +27,7 @@ enum Case {
     Signed,
     BadSignature,
     FailNewLaunch,
+    BlockedReplacement,
 }
 
 struct Running(Child);
@@ -141,12 +142,35 @@ fn promote(root: &Path, build: &[u8]) -> io::Result<()> {
     )
 }
 
-fn launch(
-    root: &Path,
-    profile: &Path,
-    trace: &Path,
-    simulate_failure: bool,
-) -> io::Result<Running> {
+fn promote_candidate(root: &Path, build: &[u8], case: Case) -> io::Result<()> {
+    #[cfg(windows)]
+    let _locked_old = if case == Case::BlockedReplacement {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Allow reads while denying rename/delete of the existing executable.
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(root.join(PROGRAM))?;
+        println!("held Windows executable sharing lock");
+        Some(handle)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    if case == Case::BlockedReplacement {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    promote(root, build)
+}
+
+#[derive(PartialEq, Eq)]
+enum Startup {
+    Normal,
+    FailBeforeWindow,
+    ReplacementBlocked,
+}
+
+fn launch(root: &Path, profile: &Path, trace: &Path, startup: Startup) -> io::Result<Running> {
     let mut child = Command::new(root.join(PROGRAM));
     child
         .current_dir(root)
@@ -155,11 +179,27 @@ fn launch(
         .env("MPEI_GPUI_TRACE", trace)
         .env_remove("MPEI_GPUI_WEEK_SMOKE")
         .env_remove("MPEI_FIXTURE_ABORT_AT_START")
+        .env_remove("MPEI_FIXTURE_REPLACEMENT_BLOCKED")
         .stdin(Stdio::null());
-    if simulate_failure {
-        child.env("MPEI_FIXTURE_ABORT_AT_START", "1");
+    match startup {
+        Startup::Normal => {}
+        Startup::FailBeforeWindow => {
+            child.env("MPEI_FIXTURE_ABORT_AT_START", "1");
+        }
+        Startup::ReplacementBlocked => {
+            child.env("MPEI_FIXTURE_REPLACEMENT_BLOCKED", "1");
+        }
     }
     Ok(Running(child.spawn()?))
+}
+
+fn check_original_build(root: &Path, old: &[u8]) -> io::Result<()> {
+    if read_build(&root.join(PROGRAM))? != old {
+        return Err(io::Error::other(
+            "refusing to reopen unexpected executable bytes",
+        ));
+    }
+    Ok(())
 }
 
 fn rehearsal(old: &[u8], new: &[u8], case: Case) -> io::Result<()> {
@@ -204,7 +244,7 @@ fn rehearsal(old: &[u8], new: &[u8], case: Case) -> io::Result<()> {
     fs::write(root.join("candidate.exe"), new)?;
     promote(root, old)?;
     let original_trace = root.join("old.trace");
-    let mut original = launch(root, profile.path(), &original_trace, false)?;
+    let mut original = launch(root, profile.path(), &original_trace, Startup::Normal)?;
     original.attest(&original_trace, OLD)?;
     println!("rehearsal-ready {}", root.display());
     io::stdout().flush()?;
@@ -227,34 +267,47 @@ fn rehearsal(old: &[u8], new: &[u8], case: Case) -> io::Result<()> {
         return Err(io::Error::other("no approval for this exact offer"));
     }
     println!("old-exited {OLD}");
-    promote(root, new)
-        .map_err(|error| io::Error::other(format!("promote approved build: {error}")))?;
-    let upgrade_trace = root.join("new.trace");
-    if let Ok(mut replacement) = launch(
-        root,
-        profile.path(),
-        &upgrade_trace,
-        case == Case::FailNewLaunch,
-    ) && replacement.attest(&upgrade_trace, NEW).is_ok()
-    {
-        println!("installed {NEW}");
-        io::stdout().flush()?;
-        if replacement.finish()?.success() {
-            return Ok(());
+    let startup = if let Err(cause) = promote_candidate(root, new, case) {
+        // Promotion was atomic. Only reopen if the original can still be
+        // identified byte-for-byte; never run unknown or partially changed bytes.
+        check_original_build(root, old)?;
+        eprintln!("approved replacement blocked: {cause}");
+        Startup::ReplacementBlocked
+    } else {
+        let upgrade_trace = root.join("new.trace");
+        let candidate_startup = if case == Case::FailNewLaunch {
+            Startup::FailBeforeWindow
+        } else {
+            Startup::Normal
+        };
+        if let Ok(mut replacement) = launch(root, profile.path(), &upgrade_trace, candidate_startup)
+            && replacement.attest(&upgrade_trace, NEW).is_ok()
+        {
+            println!("installed {NEW}");
+            io::stdout().flush()?;
+            if replacement.finish()?.success() {
+                return Ok(());
+            }
+            return Err(io::Error::other(
+                "replacement exited abnormally after attestation",
+            ));
         }
-        return Err(io::Error::other(
-            "replacement exited abnormally after attestation",
-        ));
-    }
-    // A non-attested child has been stopped by the guard before restoring.
-    promote(root, old)
-        .map_err(|error| io::Error::other(format!("restore original build: {error}")))?;
+        // A non-attested child has been stopped by the guard before restoring.
+        promote(root, old)
+            .map_err(|error| io::Error::other(format!("restore original build: {error}")))?;
+        Startup::Normal
+    };
     fs::remove_file(root.join("manifest.json"))?;
     fs::remove_file(root.join("approval"))?;
     let rollback_trace = root.join("restored.trace");
-    let mut restored = launch(root, profile.path(), &rollback_trace, false)?;
+    let outcome = if startup == Startup::ReplacementBlocked {
+        "blocked"
+    } else {
+        "restored"
+    };
+    let mut restored = launch(root, profile.path(), &rollback_trace, startup)?;
     restored.attest(&rollback_trace, OLD)?;
-    println!("restored {OLD}");
+    println!("{outcome} {OLD}");
     io::stdout().flush()?;
     if restored.finish()?.success() {
         return Ok(());
@@ -266,13 +319,14 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [old, new, case] = args.as_slice() else {
         return Err(io::Error::other(
-            "expected old-build new-build signed|bad-signature|fail-launch",
+            "expected old-build new-build signed|bad-signature|fail-launch|blocked-replacement",
         ));
     };
     let case = match case.to_str() {
         Some("signed") => Case::Signed,
         Some("bad-signature") => Case::BadSignature,
         Some("fail-launch") => Case::FailNewLaunch,
+        Some("blocked-replacement") => Case::BlockedReplacement,
         _ => return Err(io::Error::other("unknown rehearsal case")),
     };
     rehearsal(
@@ -344,6 +398,16 @@ mod tests {
         assert_eq!(attempts.get(), REPLACE_ATTEMPTS);
         assert_eq!(pauses.get(), REPLACE_ATTEMPTS - 1);
         assert_eq!(fs::read(destination)?, b"old");
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_to_reopen_an_unexpected_old_executable() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(PROGRAM);
+        fs::write(&path, b"unexpected")?;
+        assert!(check_original_build(root.path(), b"old").is_err());
+        assert_eq!(fs::read(path)?, b"unexpected");
         Ok(())
     }
 
