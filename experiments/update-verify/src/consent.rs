@@ -1,4 +1,4 @@
-//! An update-check state machine for the disposable proof only.
+//! Consent bound to an exact checked offer, including worker handoff.
 use crate::{
     VerifyError,
     recovery::{LIMIT, Offer, RecoveryError},
@@ -168,22 +168,29 @@ impl Flow {
     /// Consumes consent once, allowing only the same owned offer to reach the
     /// temporary fixture. Call on the worker side, not a GUI event loop.
     pub fn stage(&mut self, id: &OfferId, old: &[u8]) -> Result<WorkerFixture, StageError> {
-        if !matches!(&self.state, State::Approved(current, _) if current.matches(id)) {
-            return Err(StageError::NoConsent);
-        }
-        let State::Approved(_, checked) = std::mem::replace(&mut self.state, State::Idle) else {
-            unreachable!("the current approval was just checked")
-        };
+        let raw = self.take_approved(id).ok_or(StageError::NoConsent)?;
         WorkerFixture::new(
             old,
             Offer {
                 installed_version: &self.installed_version,
                 public_key: &self.trusted_key,
-                manifest: &checked.raw.manifest,
-                signature: &checked.raw.signature,
-                payload: &checked.raw.payload,
+                manifest: &raw.manifest,
+                signature: &raw.signature,
+                payload: &raw.payload,
             },
         )
         .map_err(StageError::Fixture)
+    }
+
+    /// Once the same exact offer is approved, transfer its verified bytes to
+    /// the authorized adapter. A separate process must verify them again.
+    pub fn take_approved(&mut self, id: &OfferId) -> Option<RawOffer> {
+        if !matches!(&self.state, State::Approved(current, _) if current.matches(id)) {
+            return None;
+        }
+        let State::Approved(_, checked) = std::mem::replace(&mut self.state, State::Idle) else {
+            unreachable!("the current approval was just checked")
+        };
+        Some(checked.raw)
     }
 }

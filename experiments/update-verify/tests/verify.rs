@@ -1,4 +1,4 @@
-use mpei_update_verify_proof::{VerifyError, verify_candidate};
+use mpei_update_verify_proof::{VerifyError, verify_candidate, verify_manifest};
 use ring::{
     digest::{SHA256, digest},
     rand::SystemRandom,
@@ -62,6 +62,29 @@ fn authentic_newer_candidate_is_accepted() {
         actual.as_ref().map(|candidate| candidate.version()),
         Ok(OFFER)
     );
+}
+
+#[test]
+fn refuses_to_request_executable_bytes_for_an_untrusted_or_stale_manifest() {
+    let f = Fixture::new();
+    let bytes = f.bytes();
+    let signature = f.sign(&bytes);
+    let key = f.key.public_key();
+    let offer = verify_manifest(INSTALLED, key.as_ref(), &bytes, &signature).unwrap();
+    assert_eq!(offer.version(), OFFER);
+    assert_eq!(offer.payload_size(), PAYLOAD.len());
+    assert_eq!(
+        offer.verify_payload(b"changed payload bytes"),
+        Err(VerifyError::PayloadSize)
+    );
+    assert!(matches!(
+        verify_manifest(OFFER, key.as_ref(), &bytes, &signature),
+        Err(VerifyError::NotNewer)
+    ));
+    assert!(matches!(
+        verify_manifest(INSTALLED, key.as_ref(), &bytes, &[0; 64]),
+        Err(VerifyError::UntrustedSignature)
+    ));
 }
 
 #[test]
