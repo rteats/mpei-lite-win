@@ -1,0 +1,100 @@
+name: Publish signed GPUI release
+
+on:
+  workflow_dispatch:
+    inputs:
+      retain_starter:
+        description: Keep a versioned GPUI copy for testing the next update
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rolling-windows-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'rteats/mpei-lite-win' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    env:
+      MPEI_GPUI_UPDATE_PUBLIC_KEY_HEX: ${{ vars.GPUI_UPDATE_PUBLIC_KEY_HEX }}
+      MPEI_GPUI_RELEASE_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set the Moscow release version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:MPEI_GPUI_UPDATE_PUBLIC_KEY_HEX -cnotmatch '^[a-f0-9]{64}$') {
+            throw 'The GPUI release public key is not configured.'
+          }
+          if ((git rev-parse HEAD).Trim() -cne $env:MPEI_GPUI_RELEASE_COMMIT) { throw 'Release commit mismatch.' }
+          $date = [DateTime]::UtcNow.AddHours(3).ToString('yyyy.MM.dd', [Globalization.CultureInfo]::InvariantCulture)
+          $sequence = [long]$env:GITHUB_RUN_NUMBER * 1000 + [long]$env:GITHUB_RUN_ATTEMPT
+          "MPEI_GPUI_RELEASE_VERSION=$date.$sequence" >> $env:GITHUB_ENV
+          "value=$date.$sequence" >> $env:GITHUB_OUTPUT
+      - name: Verify the third-party notices shipped with this revision
+        run: python experiments/gpui-smoke/check_release_notices.py
+      - name: Build the real GPUI Schedule executable
+        run: cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked --features public-schedule --bin mpei-gpui-schedule
+      - uses: actions/upload-artifact@v6
+        with:
+          name: gpui-release-build
+          path: experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe
+          overwrite: true
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.repository == 'rteats/mpei-lite-win' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: gpui-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: gpui-release-build
+          path: release-build
+      - name: Seal the verified Windows executable
+        env:
+          GPUI_PRIVATE_KEY: ${{ secrets.GPUI_UPDATE_PRIVATE_KEY_PEM }}
+          GPUI_PUBLIC_KEY: ${{ vars.GPUI_UPDATE_PUBLIC_KEY_HEX }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ -n $GPUI_PRIVATE_KEY ]] || { echo 'Protected GPUI signing key is not configured.' >&2; exit 1; }
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          printf '%s\n' "$GPUI_PRIVATE_KEY" > "$dir/key.pem"
+          unset GPUI_PRIVATE_KEY
+          python3 experiments/gpui-smoke/gpui-release-assets.py \
+            --executable release-build/mpei-gpui-schedule.exe --version "$VERSION" \
+            --commit "$GITHUB_SHA" --public-key "$GPUI_PUBLIC_KEY" \
+            --key-file "$dir/key.pem" --output "${RUNNER_TEMP}/gpui-sealed"
+      - name: Verify the sealed assets and promote the rolling download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GPUI_PUBLIC_KEY: ${{ vars.GPUI_UPDATE_PUBLIC_KEY_HEX }}
+          VERSION: ${{ needs.build.outputs.version }}
+          RETAIN_STARTER: ${{ inputs.retain_starter }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ $RETAIN_STARTER == true ]]; then args+=(--retain-starter); fi
+          python3 experiments/gpui-smoke/gpui_publish.py \
+            --bundle "${RUNNER_TEMP}/gpui-sealed" --version "$VERSION" \
+            --commit "$GITHUB_SHA" --public-key "$GPUI_PUBLIC_KEY" "${args[@]}" --apply

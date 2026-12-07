@@ -1,0 +1,104 @@
+use mpei_core::schedule::{
+    RemoteError, ScheduleHttp, ScheduleWeek, SearchRequest, Target, WeekStart,
+};
+use std::sync::Arc;
+use tokio::{runtime::Runtime, sync::OnceCell};
+
+#[derive(Clone)]
+pub enum ScheduleService {
+    Public {
+        runtime: Option<Arc<Runtime>>,
+        client: Arc<OnceCell<ScheduleHttp>>,
+    },
+    WireReplay,
+}
+
+impl ScheduleService {
+    pub fn from_launch(wire_replay: bool) -> Option<Self> {
+        if wire_replay
+            && (!cfg!(feature = "public-schedule") || cfg!(feature = "schedule-update-test"))
+        {
+            return Some(Self::WireReplay);
+        }
+        if cfg!(feature = "public-schedule") {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("mpei-schedule-http")
+                .enable_all()
+                .build()
+                .ok()
+                .map(Arc::new);
+            Some(Self::Public {
+                runtime,
+                client: Arc::new(OnceCell::new()),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn now(&self) -> time::OffsetDateTime {
+        match self {
+            Self::Public { .. } => time::OffsetDateTime::now_utc(),
+            Self::WireReplay => time::OffsetDateTime::from_unix_timestamp(1_791_153_000)
+                .expect("fixed fixture instant"),
+        }
+    }
+
+    pub async fn search(&self, request: &SearchRequest) -> Result<Vec<Target>, RemoteError> {
+        match self {
+            Self::Public { runtime, client } => {
+                let runtime = runtime.as_ref().ok_or(RemoteError::Unavailable)?;
+                let client = client.clone();
+                let request = request.clone();
+                runtime
+                    .spawn(async move {
+                        client
+                            .get_or_try_init(|| async { ScheduleHttp::new() })
+                            .await?
+                            .search(&request.query, request.kind)
+                            .await
+                    })
+                    .await
+                    .map_err(|_| RemoteError::Unavailable)?
+            }
+            Self::WireReplay => {
+                let payload = r#"[{"id":701,"label":"УЧЕБНАЯ-01","type":"group"},
+                                   {"id":702,"label":"УЧЕБНАЯ-02","type":"group"}]"#;
+                let kind = request
+                    .kind
+                    .unwrap_or(mpei_core::schedule::TargetType::Group);
+                mpei_core::schedule::parse_search(payload.as_bytes(), kind)
+                    .map(|hits| hits.into_iter().filter(|hit| hit.kind == kind).collect())
+            }
+        }
+    }
+
+    pub async fn week(&self, target: Target, week: WeekStart) -> Result<ScheduleWeek, RemoteError> {
+        match self {
+            Self::Public { runtime, client } => {
+                let runtime = runtime.as_ref().ok_or(RemoteError::Unavailable)?;
+                let client = client.clone();
+                runtime
+                    .spawn(async move {
+                        client
+                            .get_or_try_init(|| async { ScheduleHttp::new() })
+                            .await?
+                            .load_week(target, week)
+                            .await
+                    })
+                    .await
+                    .map_err(|_| RemoteError::Unavailable)?
+            }
+            Self::WireReplay => {
+                let payload = if target.id == 701 {
+                    r#"[{"date":"2026.10.05","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная математика"},
+                        {"date":"2026.10.12","beginLesson":"11:10","endLesson":"12:45","discipline":"Учебная физика"}]"#
+                } else {
+                    r#"[{"date":"2026.10.05","beginLesson":"13:45","endLesson":"15:20","discipline":"Учебная химия"}]"#
+                };
+                mpei_core::schedule::parse_week(payload.as_bytes(), target, week, 1)
+            }
+        }
+    }
+}

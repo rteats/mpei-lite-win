@@ -1,0 +1,5 @@
+[
+  {"date":"2026.09.29","beginLesson":"11:10","endLesson":"12:45","discipline":"Введение: Семинар по полям","kindOfWork":"пр","auditorium":"Т-206","lecturer":"Учебный преподаватель 2","group":"ТЕСТ-01"},
+  {"date":"2026.10.06","beginLesson":"11:10","endLesson":"12:45","discipline":"Семинар по полям","kindOfWork":"пр","auditorium":"Т-206","lecturer":"Учебный преподаватель 2","group":"ТЕСТ-01"},
+  {"date":"2026.10.13","beginLesson":"11:10","endLesson":"12:45","discipline":"Продолжение: Семинар по полям","kindOfWork":"пр","auditorium":"Т-206","lecturer":"Учебный преподаватель 2","group":"ТЕСТ-01"}
+]

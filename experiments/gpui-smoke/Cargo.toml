@@ -1,0 +1,33 @@
+[package]
+name = "mpei-gpui-smoke"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Deliberately outside the production workspace and lockfile.
+[workspace]
+resolver = "3"
+
+[features]
+public-schedule = []
+schedule-update-test = ["public-schedule"]
+
+[dependencies]
+mpei-core = { path = "../../crates/core" }
+mpei-update-verify-proof = { path = "../update-verify" }
+ring = "=0.17.14"
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls-no-alpn"] }
+tempfile = "=3.27.0"
+time = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["x11"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# Run only against the synthetic GPUI experiment. A fresh server is the default;
+# --existing-display is for a dedicated virtual display created by the caller.
+set -euo pipefail
+
+usage() {
+    echo "Usage: $0 [--schedule|--profile|--portable|--cache|--app-update|--wire] [--existing-display] /path/to/app /path/to/evidence" >&2
+    exit 2
+}
+
+mode=()
+title='MPEI GPUI Feasibility'
+if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --portable || ${1:-} == --cache || ${1:-} == --app-update || ${1:-} == --wire ]]; then
+    mode=("$1")
+    title='MPEI GPUI Schedule'
+    shift
+fi
+if [[ ${1:-} != --existing-display ]]; then
+    [[ $# == 2 ]] || usage
+    exec xvfb-run -a -e /dev/stderr -s "-screen 0 1280x800x24 -nolisten tcp" \
+        "$0" "${mode[@]}" --existing-display "$@"
+fi
+shift
+[[ $# == 2 && -x "$1" && -n ${DISPLAY:-} ]] || usage
+app=$(realpath "$1")
+mkdir -p "$2"
+out=$(realpath "$2")
+if (( ${#mode[@]} )); then
+    rm -f -- "$out"/{schedule-*,last-frame-on-failure}.png
+else
+    rm -f -- "$out"/{01-initial,02-clicked,03-keyboard,04-resized,04-bars,05-bars-clicked,06-mail,07-schedule-return,08-mail-reverse,09-schedule-direct,10-mail-direct,11-bars-mouse,12-schedule-restored,13-resized,14-compact-again,last-frame-on-failure}.png
+fi
+
+if [[ ${mode[0]:-} == --schedule ]]; then
+    command -v xclip >/dev/null || { echo "Missing command: xclip" >&2; exit 1; }
+fi
+for command in xdotool xdpyinfo import identify convert vulkaninfo timeout; do
+    command -v "$command" >/dev/null || { echo "Missing command: $command" >&2; exit 1; }
+done
+unset WAYLAND_DISPLAY WAYLAND_SOCKET
+export XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 LC_ALL=C.UTF-8
+if [[ -z ${VK_DRIVER_FILES:-} ]]; then
+    shopt -s nullglob
+    icds=(/usr/share/vulkan/icd.d/lvp_icd*.json /etc/vulkan/icd.d/lvp_icd*.json)
+    [[ ${#icds[@]} -gt 0 ]] || { echo "Install the Mesa lavapipe Vulkan ICD." >&2; exit 1; }
+    export VK_DRIVER_FILES="${icds[0]}"
+fi
+scratch=$(mktemp -d)
+profile_dir=
+update_dir=
+pid=
+cleanup() {
+    local status=$?
+    if [[ -n $pid ]]; then
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    fi
+    if (( status != 0 )); then
+        if [[ -s "$scratch/frame.png" ]]; then
+            cp "$scratch/frame.png" "$out/last-frame-on-failure.png" || true
+        fi
+        for log in "$out/app.log" "$out/events.log" "$out/vulkan.log"; do
+            if [[ -f $log ]]; then tail -n 40 "$log" >&2; fi
+        done
+    fi
+    rm -rf "$scratch"
+    if [[ -n $profile_dir ]]; then rm -rf -- "$profile_dir"; fi
+    if [[ -n $update_dir ]]; then rm -rf -- "$update_dir"; fi
+}
+trap cleanup EXIT
+export XDG_RUNTIME_DIR="$scratch/runtime" XDG_CACHE_HOME="$scratch/cache"
+mkdir -m 700 "$XDG_RUNTIME_DIR" "$XDG_CACHE_HOME"
+xdpyinfo >"$out/display.log"
+vulkaninfo --summary >"$out/vulkan.log" 2>&1
+grep -q -E 'deviceType + = PHYSICAL_DEVICE_TYPE_CPU' "$out/vulkan.log"
+grep -q -E 'deviceName + = llvmpipe' "$out/vulkan.log"
+
+export MPEI_GPUI_TRACE="$out/events.log"
+unset MPEI_GPUI_PROFILE_DIR MPEI_GPUI_WEEK_SMOKE
+if [[ ${mode[0]:-} == --profile || ${mode[0]:-} == --portable || ${mode[0]:-} == --cache ]]; then
+    profile_dir=$(mktemp -d "${TMPDIR:-/tmp}/mpei-gpui-profile.XXXXXXXX")
+    export MPEI_GPUI_PROFILE_DIR="$profile_dir"
+fi
+if [[ ${mode[0]:-} == --cache ]]; then
+    timeout 6s "$app" --seed-week-cache >"$out/cache-seed.log" 2>&1
+    export MPEI_GPUI_WEEK_SMOKE=fail-once
+fi
+portable_dir=
+if [[ ${mode[0]:-} == --portable ]]; then
+    portable_dir="$scratch/Проверка МЭИ"
+    mkdir "$portable_dir"
+    cp -- "$app" "$portable_dir/MPEI-Lite-GPUI"
+    (cd "$portable_dir"; sha256sum MPEI-Lite-GPUI) >"$out/executable.sha256"
+    [[ $(find "$portable_dir" -mindepth 1 -maxdepth 1 -printf '%f\n') == MPEI-Lite-GPUI ]]
+fi
+launch_app() {
+    if [[ -n $portable_dir ]]; then
+        (cd "$portable_dir"; PATH=/usr/bin:/bin exec ./MPEI-Lite-GPUI) >"$1" 2>&1 &
+    elif [[ ${mode[0]:-} == --wire ]]; then
+        "$app" --schedule-wire-test >"$1" 2>&1 &
+    else
+        "$app" >"$1" 2>&1 &
+    fi
+    pid=$!
+}
+
+rm -f -- "$out/linux-metrics.txt"
+: >"$MPEI_GPUI_TRACE"
+started_ms=$(date +%s%3N)
+if [[ ${mode[0]:-} == --app-update ]]; then
+    update_dir=$(mktemp -d "${TMPDIR:-/tmp}/mpei-schedule-rehearsal-XXXXXXXX")
+    cp -- "$app" "$update_dir/schedule-fixture.exe"
+    head -c 32 /dev/zero >"$update_dir/trusted-public-key"
+    (cd "$update_dir"; exec ./schedule-fixture.exe --app-update-fixture) >"$out/app.log" 2>&1 &
+    pid=$!
+else
+    launch_app "$out/app.log"
+fi
+
+wait_for() {
+    local description=$1
+    shift
+    local deadline=$((SECONDS + 30))
+    until "$@"; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            echo "GPUI process exited while waiting for $description" >&2
+            return 1
+        fi
+        if (( SECONDS >= deadline )); then
+            echo "Timed out waiting for $description" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+}
+
+record_first_frame() {
+    local frame_ms=$(( $(date +%s%3N) - started_ms ))
+    {
+        printf 'release_binary_bytes=%s\n' "$(stat -c %s "$app")"
+        printf 'launch_to_first_verified_frame_ms=%s\n' "$frame_ms"
+        printf 'process_rss_at_first_frame_kib=%s\n' "$(ps -o rss= -p "$pid" | tr -d ' ')"
+    } | tee "$out/linux-metrics.txt"
+}
+
+window() {
+    local ids
+    ids=$(xdotool search --onlyvisible --name "^$title\$") || return 1
+    [[ $ids != *$'\n'* ]] || return 1
+    wid=$ids
+}
+trace_line() {
+    grep -Fxq "$1" "$MPEI_GPUI_TRACE"
+}
+trace_count() {
+    [[ $(grep -Fxc "$1" "$MPEI_GPUI_TRACE") == "$2" ]]
+}
+latest_tab() {
+    [[ $(grep '^tab ' "$MPEI_GPUI_TRACE" | tail -n 1) == "$1" ]]
+}
+latest_render_is() {
+    [[ $(grep '^render ' "$MPEI_GPUI_TRACE" | tail -n 1) == "render $1 $2" ]]
+}
+render_at_least() {
+    awk -v width="$1" -v height="$2" \
+        '$1 == "render" && $2 >= width && $3 >= height { ok=1 } END { exit !ok }' "$MPEI_GPUI_TRACE"
+}
+pixel() {
+    # RGB bytes, with alpha dropped. The probe lies inside a flat fill, not
+    # antialiased text or an edge where framebuffer rounding can vary.
+    convert "$1" -alpha off -colorspace sRGB -depth 8 -format "%[hex:p{$2,$3}]" info:
+}
+painted() {
+    local rgb=$1 badge=$2 active=$3 dest=$4 min_w=$5 min_h=$6
+    local w h actual badge_actual index expected tab_actual
+    timeout 5s import -silent -window "$wid" "$scratch/frame.png" 2>/dev/null || return 1
+    read -r w h < <(identify -format '%w %h\n' "$scratch/frame.png") || return 1
+    (( w >= min_w && h >= min_h )) || return 1
+    actual=$(pixel "$scratch/frame.png" 65 235) || return 1
+    badge_actual=$(pixel "$scratch/frame.png" "$((w - 43))" 49) || return 1
+    [[ ${actual,,} == "$rgb" && ${badge_actual,,} == "$badge" ]] || return 1
+    for index in 0 1 2; do
+        expected=243650
+        if [[ $index == "$active" ]]; then expected=597cbe; fi
+        tab_actual=$(pixel "$scratch/frame.png" "$((248 + index * 100))" 130) || return 1
+        [[ ${tab_actual,,} == "$expected" ]] || return 1
+    done
+    cp "$scratch/frame.png" "$out/$dest"
+    printf 'Screenshot %s: %sx%s, indicator #%s, layout #%s, active tab %s\n' "$dest" "$w" "$h" "$actual" "$badge_actual" "$active"
+}
+wire_detail_painted() {
+    timeout 5s import -silent -window "$wid" "$scratch/frame.png" 2>/dev/null || return 1
+    [[ $(pixel "$scratch/frame.png" 30 645) == 182338 &&
+       $(pixel "$scratch/frame.png" 770 645) == 182338 ]] || return 1
+    cp "$scratch/frame.png" "$out/$1"
+}
+
+wait_for "visible GPUI window" window
+timeout 5s xdotool windowfocus --sync "$wid"
+if (( ${#mode[@]} )); then
+    # shellcheck source=./smoke-schedule-x11.sh
+    source "$(dirname -- "$0")/smoke-schedule-x11.sh"
+    if [[ ${mode[0]} == --profile ]]; then
+        source "$(dirname -- "$0")/smoke-profile-x11.sh"
+        run_profile_scenario
+    elif [[ ${mode[0]} == --portable ]]; then
+        source "$(dirname -- "$0")/smoke-profile-x11.sh"
+        run_portable_scenario
+    elif [[ ${mode[0]} == --app-update ]]; then
+        xdotool key --clearmodifiers ctrl+u
+        wait_for "the actual Schedule window checks for an update" trace_line 'app-update checking'
+        wait_for "an empty isolated inbox never produces an offer" trace_line 'app-update no offer'
+        timeout 5s import -silent -window "$wid" "$out/schedule-app-update.png"
+        xdotool key --clearmodifiers ctrl+q
+        wait "$pid"
+        pid=
+    elif [[ ${mode[0]} == --cache ]]; then
+        source "$(dirname -- "$0")/smoke-cache-x11.sh"
+        run_cache_scenario
+    elif [[ ${mode[0]} == --wire ]]; then
+        wait_for "initial Schedule window" render_at_least 680 500
+        xdotool type --clearmodifiers '01'
+        wait_for "the replayed group search" trace_line 'completion all true "01"'
+        xdotool key --clearmodifiers Return
+        wait_for "the current week" trace_line 'public-week 701 2026-10-05 ready'
+        xdotool key --clearmodifiers Down Return
+        wait_for "the current week's lesson" trace_line 'state schedule 2026-10-05 1:09:20 Учебная математика'
+        wait_for "painted current week details" wire_detail_painted schedule-wire-current.png
+        xdotool mousemove --window "$wid" 749 94 click 1
+        wait_for "the next week" trace_line 'public-week 701 2026-10-12 ready'
+        xdotool key --clearmodifiers Down Return
+        wait_for "the next week's lesson" trace_line 'state schedule 2026-10-12 1:11:10 Учебная физика'
+        wait_for "painted next week details" wire_detail_painted schedule-wire-next.png
+        xdotool key --clearmodifiers Home
+        wait_for "the deliberately delayed request" trace_count 'public-week loading 701 2026-10-05' 2
+        xdotool key --clearmodifiers Page_Down
+        wait_for "discarding the displaced reply" trace_line 'public-week stale'
+        trace_count 'public-week 701 2026-10-05 ready' 1
+        trace_count 'public-week 701 2026-10-12 ready' 2
+        xdotool key --clearmodifiers ctrl+q
+        wait "$pid"
+        pid=
+    else
+        xdotool key --clearmodifiers ctrl+u
+        run_schedule_scenario
+        if grep -q '^app-update ' "$MPEI_GPUI_TRACE"; then
+            echo "Ordinary Schedule launch exposed fixture update controls." >&2
+            exit 1
+        fi
+    fi
+    exit 0
+fi
+wait_for "initial UI render" render_at_least 560 360
+wait_for "initial indicator pixels" painted 4260b8 3b4b6a 0 01-initial.png 560 360
+record_first_frame
+
+xdotool mousemove --window "$wid" 110 112 click 1
+wait_for "native mouse click" trace_line 'click 1'
+wait_for "click indicator pixels" painted 197557 3b4b6a 0 02-clicked.png 560 360
+
+xdotool key --clearmodifiers k
+wait_for "native keyboard input" trace_line 'key k'
+wait_for "keyboard indicator pixels" painted ae5e19 3b4b6a 0 03-keyboard.png 560 360
+
+# Use only OS input and rendered pixels at the already-agreed UI seam.
+# Each selection must show the expected active tab AND the isolated tab state.
+xdotool key --clearmodifiers ctrl+2
+wait_for "Ctrl+2 selects BARS" latest_tab 'tab bars clicks 0 keys -'
+wait_for "BARS starts empty" painted 4260b8 3b4b6a 1 04-bars.png 560 360
+
+xdotool mousemove --window "$wid" 110 112 click 1
+wait_for "second independent click" trace_count 'click 1' 2
+wait_for "BARS counter changes" painted 197557 3b4b6a 1 05-bars-clicked.png 560 360
+
+xdotool key --clearmodifiers ctrl+Tab
+wait_for "Ctrl+Tab selects Mail" latest_tab 'tab mail clicks 0 keys -'
+wait_for "Mail starts empty" painted 4260b8 3b4b6a 2 06-mail.png 560 360
+
+xdotool key --clearmodifiers ctrl+Tab
+wait_for "Ctrl+Tab wraps to Schedule" latest_tab 'tab schedule clicks 1 keys k'
+wait_for "Schedule state restored" painted ae5e19 3b4b6a 0 07-schedule-return.png 560 360
+
+xdotool key --clearmodifiers ctrl+shift+Tab
+wait_for "Ctrl+Shift+Tab wraps to Mail" latest_tab 'tab mail clicks 0 keys -'
+wait_for "Mail selected in reverse" painted 4260b8 3b4b6a 2 08-mail-reverse.png 560 360
+
+xdotool key --clearmodifiers ctrl+1
+wait_for "Ctrl+1 selects Schedule" latest_tab 'tab schedule clicks 1 keys k'
+wait_for "Schedule direct selection" painted ae5e19 3b4b6a 0 09-schedule-direct.png 560 360
+
+xdotool key --clearmodifiers ctrl+3
+wait_for "Ctrl+3 selects Mail" latest_tab 'tab mail clicks 0 keys -'
+wait_for "Mail direct selection" painted 4260b8 3b4b6a 2 10-mail-direct.png 560 360
+
+xdotool mousemove --window "$wid" 387 112 click 1
+wait_for "Mouse selects BARS" latest_tab 'tab bars clicks 1 keys -'
+wait_for "BARS state restored" painted 197557 3b4b6a 1 11-bars-mouse.png 560 360
+
+xdotool key --clearmodifiers ctrl+1
+wait_for "Return to Schedule" latest_tab 'tab schedule clicks 1 keys k'
+wait_for "Schedule before resize" painted ae5e19 3b4b6a 0 12-schedule-restored.png 560 360
+
+timeout 5s xdotool windowsize --sync "$wid" 800 520
+wait_for "resized UI render" latest_render_is 800 520
+wait_for "resized window pixels" painted ae5e19 76ad64 0 13-resized.png 800 520
+
+timeout 5s xdotool windowsize --sync "$wid" 560 360
+wait_for "compact UI render again" latest_render_is 560 360
+wait_for "compact layout restores state" painted ae5e19 3b4b6a 0 14-compact-again.png 560 360
+
+xdotool key --clearmodifiers Escape
+closed() { ! kill -0 "$pid" 2>/dev/null; }
+wait_for "normal window shutdown" closed
+wait "$pid"
+pid=
+printf 'Linux GPUI X11 smoke passed (software Vulkan, tab shortcuts, state retention, reversible resize, screenshots).\n'
