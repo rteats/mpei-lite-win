@@ -14,6 +14,15 @@ schedule_click() {
     xdotool mousemove --window "$wid" 2 2
 }
 
+# Text pixels vary with fonts, hinting and the renderer. Require actual ink in
+# each control's region, not a particular glyph coordinate. The threshold
+# also keeps a stale or mostly unpainted region from passing.
+schedule_frame_region() {
+    local frame=$1 geometry=$2 color=$3
+    convert "$frame" -crop "$geometry" -format %c histogram:info: |
+        awk -v color="#${color^^}" 'toupper($3) == color { n += $1 + 0 } END { exit !(n >= 30) }'
+}
+
 schedule_frame() {
     local label=$1 width=$2 height=$3 x y expected actual resolution
     shift 3
@@ -21,6 +30,10 @@ schedule_frame() {
     resolution=$(identify -format '%wx%h' "$scratch/frame.png") || return 1
     [[ $resolution == "${width}x${height}" ]] || return 1
     for sample; do
+        if [[ $sample == *@* ]]; then
+            schedule_frame_region "$scratch/frame.png" "${sample%@*}" "${sample##*@}" || return 1
+            continue
+        fi
         IFS=, read -r x y expected <<<"$sample"
         actual=$(pixel "$scratch/frame.png" "$x" "$y") || return 1
         [[ ${actual,,} == "$expected" ]] || return 1
@@ -274,7 +287,7 @@ run_schedule_scenario() {
     xdotool key --clearmodifiers Down Down Return Down Return
     wait_for "related links are in the second grouped lesson" schedule_state "schedule $current 1:20:30 Эксперимент"
     wait_for "second grouped lesson is painted before activating a related link" schedule_frame related-compact 800 740 \
-        186,555,245d67 24,603,182338 89,689,9acaec 424,689,9acaec
+        186,555,245d67 24,603,182338 145x19+24+674@9acaec 320x19+400+674@9acaec
     schedule_click 95 682
     wait_for "clicking the room opens its typed schedule" grep -Fxq 'target auditorium Т-206'         "$MPEI_GPUI_TRACE"
     wait_for "room opens on the origin week" schedule_state "schedule $current none closed"
@@ -291,11 +304,11 @@ run_schedule_scenario() {
     timeout 5s xdotool windowsize --sync "$wid" 1120 740
     wait_for "wide related link layout" schedule_render '1120 740 wide'
     wait_for "wide lesson detail and repaint" schedule_frame related-wide 1120 740 \
-        852,134,182338 1100,710,101827 886,223,9acaec 899,251,9acaec
+        852,134,182338 1100,710,101827 165x24+859+202@9acaec 225x43+859+233@9acaec
     xdotool key --clearmodifiers Tab
-    wait_for "Tab visibly focuses the room" schedule_frame related-room-focus 1120 740 1080,217,365782
+    wait_for "Tab visibly focuses the room" schedule_frame related-room-focus 1120 740 16x22+1075+203@365782
     xdotool key --clearmodifiers Tab
-    wait_for "second Tab visibly focuses the lecturer" schedule_frame related-lecturer-focus 1120 740 1080,246,365782
+    wait_for "second Tab visibly focuses the lecturer" schedule_frame related-lecturer-focus 1120 740 16x43+1075+233@365782
     xdotool key --clearmodifiers Return
     wait_for "Tab and Enter open the lecturer, not the room" latest_schedule_target 'lecturer Учебный преподаватель 2'
     wait_for "lecturer retains the non-current week" schedule_state "schedule $next none closed"
