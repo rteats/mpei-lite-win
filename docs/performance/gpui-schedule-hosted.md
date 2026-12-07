@@ -10,14 +10,16 @@ On an unlocked Windows x64 desktop, build both executables through the pinned Ca
 ./experiments/gpui-smoke/smoke-windows.ps1 `
   -Executable experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe `
   -BaselineExecutable target/release/mpei-lite-win.exe `
-  -Schedule -CompareSchedule -Samples 5 -IdleSeconds 2 -NoScreenshots `
+  -Schedule -CompareSchedule -MeasureSettledIdle -Samples 5 -IdleSeconds 2 -NoScreenshots `
   -OutputDirectory gpui-performance-windows
 python experiments/gpui-smoke/report_windows_performance.py `
   gpui-performance-windows/windows-metrics.json `
-  --output gpui-performance-windows/windows-comparison.json
+  --require-settled --output gpui-performance-windows/windows-comparison.json
 ```
 
 The driver alternates which executable runs first, opens only one process at a time, and uses an empty disposable APPDATA and LOCALAPPDATA per run, without credentials or service input. It measures to a visible native window for both. The GPUI render trace is separate and is not a Win32 paint measurement. The targeted comparison performs no keyboard or mouse steps after taking the idle readings; separate smoke cases cover native input.
+
+The launch-adjacent CPU sample begins right after the visible window (and first render trace for GPUI). With `-MeasureSettledIdle`, the same process then waits eight seconds without input; a separate ten-second CPU delta excludes launch and that wait. `--require-settled` rejects a legacy, incomplete or invalid settled sample. The original short comparison remains available by omitting both switches.
 
 The report shows median and observed maximum from five pairs. Idle CPU is expressed as a percentage of one logical core. Working-set readings are process memory, not GPU memory. The hosted runner uses normal OS caching, and the processes may perform different first-run work; this is not a cold-cache controlled benchmark or a matched timetable rendering workload.
 
