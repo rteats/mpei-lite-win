@@ -13,6 +13,7 @@ param(
     [ValidateRange(0, 480)][int]$ExpectedDpi = 0,
     [switch]$Schedule,
     [switch]$PortableSchedule,
+    [switch]$CompareSchedule,
     [switch]$NoScreenshots
 )
 
@@ -561,6 +562,15 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $info.EnvironmentVariables['LOCALAPPDATA'] = (New-Item -ItemType Directory -Path (Join-Path $scratch "$Kind-$Trial")).FullName
+    if ($CompareSchedule) {
+        $info.EnvironmentVariables['APPDATA'] = $info.EnvironmentVariables['LOCALAPPDATA']
+        [void]$info.EnvironmentVariables.Remove('MPEI_GPUI_PROFILE_DIR')
+        [void]$info.EnvironmentVariables.Remove('MPEI_GPUI_WEEK_SMOKE')
+        # No credentials or real service calls in this unused-profile benchmark.
+        $info.EnvironmentVariables['HTTPS_PROXY'] = 'http://127.0.0.1:9'
+        $info.EnvironmentVariables['HTTP_PROXY'] = 'http://127.0.0.1:9'
+        $info.EnvironmentVariables['NO_PROXY'] = ''
+    }
     if ($Kind -eq 'gpui') {
         $info.EnvironmentVariables['MPEI_GPUI_TRACE'] = $trace
     } else {
@@ -623,7 +633,7 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
             private_working_set_bytes = [GpuiSmoke]::PrivateWorkingSet($proc.Handle)
             private_committed_bytes = $proc.PrivateMemorySize64
         }
-        if ($Kind -eq 'gpui' -and $Trial -eq 1 -and $Schedule) {
+        if (!$CompareSchedule -and $Kind -eq 'gpui' -and $Trial -eq 1 -and $Schedule) {
             [GpuiSmoke]::BringFront($hwnd, $proc.Id)
             [void](Wait-Smoke $proc { (Last-Trace $trace 'search ') -like 'search schedule open all idle *' } 'The synthetic Schedule did not start in search.')
             [GpuiSmoke]::Key($hwnd, 0x30) # 0
@@ -643,7 +653,7 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
             [void](Wait-Smoke $proc { (Last-Trace $trace 'state ') -like 'state bars 2026-10-05 1:09:05 *' } 'Ctrl+2 did not switch service.')
             [GpuiSmoke]::ControlKey($hwnd, 0x31, $false)
             [void](Wait-Smoke $proc { (Last-Trace $trace 'state ') -like 'state schedule 2026-10-05 1:09:05 *' -and (Last-Trace $trace 'state ') -notlike '* closed' } 'Ctrl+1 did not restore the lesson.')
-        } elseif ($Kind -eq 'gpui' -and $Trial -eq 1) {
+        } elseif (!$CompareSchedule -and $Kind -eq 'gpui' -and $Trial -eq 1) {
             [GpuiSmoke]::Place($hwnd, 0, 0)
             [GpuiSmoke]::BringFront($hwnd, $proc.Id)
             Save-Capture $hwnd (Join-Path $evidence 'gpui-before.png') @(0x42, 0x60, 0xB8) 0
@@ -720,6 +730,10 @@ function Measure-Launch([string]$Exe, [string]$Kind, [int]$Trial) {
 }
 
 try {
+    if ($CompareSchedule -and (!$Schedule -or !$baselinePath -or $Samples -lt 5 -or
+        $PortableSchedule -or $UpdateSupervisor -or $UpdateCandidate)) {
+        throw 'Use -CompareSchedule with -Schedule, a Win32 baseline and at least five pairs.'
+    }
     if ($PortableSchedule) {
         if ($UpdateSupervisor -or $UpdateCandidate -or $BaselineExecutable) {
             throw 'The standalone rehearsal accepts only the Schedule executable.'
@@ -752,10 +766,23 @@ try {
         gpui = @()
         baseline = @()
     }
+    if ($CompareSchedule) {
+        $info['comparison'] = 'schedule-first-run-paired'
+        $info['gpui_sha256'] = (Get-FileHash -LiteralPath $gpuiPath -Algorithm SHA256).Hash
+        $info['baseline_sha256'] = (Get-FileHash -LiteralPath $baselinePath -Algorithm SHA256).Hash
+        $info['launch_order'] = @()
+    }
     $metricsPath = Join-Path $evidence 'windows-metrics.json'
     for ($i = 1; $i -le $Samples; $i++) {
-        $info.gpui += Measure-Launch $gpuiPath gpui $i
-        if ($baselinePath) { $info.baseline += Measure-Launch $baselinePath baseline $i }
+        if ($CompareSchedule -and $i % 2 -eq 0) {
+            $info.baseline += Measure-Launch $baselinePath baseline $i
+            $info.gpui += Measure-Launch $gpuiPath gpui $i
+            $info.launch_order += 'baseline-first'
+        } else {
+            $info.gpui += Measure-Launch $gpuiPath gpui $i
+            if ($baselinePath) { $info.baseline += Measure-Launch $baselinePath baseline $i }
+            if ($CompareSchedule) { $info.launch_order += 'gpui-first' }
+        }
         $info | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $metricsPath -Encoding UTF8
     }
     Get-Content -LiteralPath $metricsPath -Raw
