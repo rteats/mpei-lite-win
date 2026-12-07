@@ -151,6 +151,17 @@ impl FixtureSchedule {
         self.empty.is_some()
     }
 
+    pub fn replace_current(&mut self, snapshot: ScheduleWeek) {
+        if self.empty.is_none()
+            && snapshot.key() == self.week().snapshot.key()
+            && snapshot != self.week().snapshot
+        {
+            self.weeks[self.current] = Week::from_snapshot(snapshot);
+            self.selected = None;
+            self.detail = Detail::Closed;
+        }
+    }
+
     pub fn lessons(&self, (row, day): Slot) -> &[Lesson] {
         &self.week().rows[row].cells[day]
     }

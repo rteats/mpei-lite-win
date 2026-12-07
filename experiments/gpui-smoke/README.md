@@ -242,3 +242,14 @@ returns to the previous timetable and lesson without loading another week.
 Dates outside the embedded fixture data show a labeled empty timetable for
 the same target; no live data is loaded. The X11 Schedule test drives
 cancellation, the September/October boundary and return to Today.
+
+## Current-week cache refresh (#48)
+
+The optional `smoke-linux.sh --cache` mode creates a saved synthetic profile
+and a real bounded ScheduleStore snapshot under a harness-owned temporary
+directory before opening the window. Cached lessons stay selectable during
+refresh and after a synthetic outage; Retry or **F5** requests a fresh fixture.
+The portable request token rejects a reply after the tester changes group or
+week. Successful updates go through a serialized cache writer. No endpoint,
+real profile or default production path is used. Cache retention and historic
+days are outside this fixed current-week test.

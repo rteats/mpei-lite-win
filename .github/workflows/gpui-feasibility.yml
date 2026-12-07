@@ -60,8 +60,14 @@ jobs:
           bash experiments/gpui-smoke/smoke-linux.sh --profile
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-profile-linux
+      - name: Verify the cached timetable remains usable during refresh
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/48-gpui-cached-refresh'
+        run: >-
+          bash experiments/gpui-smoke/smoke-linux.sh --cache
+          experiments/gpui-smoke/target/release/mpei-gpui-schedule
+          gpui-evidence-cache-linux
       - name: Drive the disposable update demo under X11
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/46-gpui-date-picker'
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/48-gpui-cached-refresh'
         run: |
           cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
           bash experiments/gpui-smoke/smoke-update-linux.sh \
@@ -74,6 +80,7 @@ jobs:
             gpui-evidence-linux/
             gpui-evidence-schedule-linux/
             gpui-evidence-profile-linux/
+            gpui-evidence-cache-linux/
             gpui-evidence-update-linux/
           if-no-files-found: warn
 
@@ -107,7 +114,7 @@ jobs:
             -Schedule -Samples 1 -NoScreenshots `
             -OutputDirectory gpui-evidence-schedule-windows
       - name: Test proof and open the disposable updater window
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/46-gpui-date-picker'
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/48-gpui-cached-refresh'
         shell: powershell
         run: |
           cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
@@ -158,7 +165,7 @@ jobs:
 
   signal-update-demo:
     needs: [audit, linux, windows]
-    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/46-gpui-date-picker'
+    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/48-gpui-cached-refresh'
     permissions:
       pull-requests: write
     runs-on: ubuntu-24.04

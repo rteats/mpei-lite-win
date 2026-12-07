@@ -12,7 +12,7 @@ type Loaded = (
     Option<JoinHandle<()>>,
 );
 
-fn fixture_store(path: &Path) -> io::Result<ScheduleStore> {
+pub(super) fn fixture_store(path: &Path) -> io::Result<ScheduleStore> {
     let root = path.canonicalize()?;
     let temp = std::env::temp_dir().canonicalize()?;
     if root.parent() != Some(temp.as_path())

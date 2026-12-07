@@ -7,6 +7,8 @@ mod input;
 mod model;
 #[path = "../schedule/profile.rs"]
 mod profile;
+#[path = "../schedule/refresh.rs"]
+mod refresh;
 #[path = "../schedule/search.rs"]
 mod search;
 
@@ -43,6 +45,7 @@ const TODAY: u32 = 0x264664;
 
 struct Timetable {
     schedule: FixtureSchedule,
+    refresh: Option<refresh::Refresh>,
     fixtures: HashMap<TargetKey, FixtureSchedule>,
     search: search::Search,
     query: Entity<QueryInput>,
@@ -92,7 +95,7 @@ impl Timetable {
         ));
     }
 
-    fn changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search_open && self.active == 0 {
             let input = if self.editing.is_some() {
                 &self.alias
@@ -102,6 +105,9 @@ impl Timetable {
             input.read(cx).focus.focus(window);
         } else {
             self.focus.focus(window);
+        }
+        if let Some(refresh) = &mut self.refresh {
+            refresh.select(self.schedule.week().snapshot.key());
         }
         self.trace_state();
         self.trace_search();
@@ -236,6 +242,11 @@ impl Timetable {
             return;
         }
         match key {
+            "f5" if self.refresh.is_some() => {
+                self.begin_refresh(cx);
+                cx.stop_propagation();
+                return;
+            }
             "pageup" => self.schedule.step_week(-1),
             "pagedown" => self.schedule.step_week(1),
             "home" => self.schedule.show_week(1),
@@ -750,6 +761,89 @@ impl Timetable {
                         this.changed(window, cx);
                     }))
             }))
+    }
+
+    fn trace_refresh(&self) {
+        if let Some(state) = self.refresh.as_ref().and_then(refresh::Refresh::status) {
+            self.trace(format_args!("refresh {}", state.trace()));
+        }
+    }
+
+    fn begin_refresh(&mut self, cx: &mut Context<Self>) {
+        let Some((request, response)) = self.refresh.as_mut().and_then(refresh::Refresh::begin)
+        else {
+            return;
+        };
+        self.trace_refresh();
+        let executor = cx.background_executor().clone();
+        let task = executor.clone().spawn(async move {
+            executor.timer(Duration::from_millis(1500)).await;
+            response
+        });
+        cx.spawn(async move |this, cx| {
+            let response = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(refresh) = &mut this.refresh else {
+                    return;
+                };
+                match refresh.finish(request, response) {
+                    refresh::Completion::Stale => {
+                        this.trace(format_args!("refresh stale result ignored"));
+                        return;
+                    }
+                    refresh::Completion::Failed => {}
+                    refresh::Completion::Applied(week) => this.schedule.replace_current(week),
+                }
+                this.trace_refresh();
+                this.trace_state();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn refresh_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let refresh = self.refresh.as_ref()?;
+        let state = refresh.status()?;
+        let tone = match state {
+            refresh::Status::Failed => 0x422934,
+            refresh::Status::Synchronized => 0x17413d,
+            _ => PANEL,
+        };
+        let pending = state == refresh::Status::Checking;
+        Some(
+            div()
+                .h(px(18.))
+                .flex_1()
+                .min_w_0()
+                .px(px(8.))
+                .bg(rgb(tone))
+                .rounded_md()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(11.))
+                .child(state.description())
+                .child(
+                    button(
+                        "refresh",
+                        if pending {
+                            "Обновление…"
+                        } else if state == refresh::Status::Failed {
+                            "Повторить · F5"
+                        } else {
+                            "Обновить · F5"
+                        },
+                        !pending,
+                    )
+                    .h(px(18.))
+                    .text_size(px(11.))
+                    .when(!pending, |button| {
+                        button.on_click(cx.listener(|me, _, _, cx| me.begin_refresh(cx)))
+                    }),
+                ),
+        )
     }
 
     fn open_calendar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1351,6 +1445,9 @@ impl Render for Timetable {
                                         "{} · Московское время",
                                         self.schedule.week().snapshot.target.name
                                     ))
+                                    .when_some(self.refresh_bar(cx), |bar, refresh| {
+                                        bar.gap(px(8.)).child(refresh)
+                                    })
                                     .child(
                                         button("open-search", "Поиск · Ctrl+F", true)
                                             .h(px(18.))
@@ -1392,13 +1489,40 @@ impl Render for Timetable {
 fn main() {
     // Parse the bounded embedded data before starting the GPUI event loop.
     let mut fixtures = search::timetables();
-    let (saved, save, profile_worker) =
-        profile::start(std::env::var_os("MPEI_GPUI_PROFILE_DIR").map(Into::into));
+    let fixture_path = std::env::var_os("MPEI_GPUI_PROFILE_DIR").map(std::path::PathBuf::from);
+    if std::env::args().nth(1).as_deref() == Some("--seed-week-cache") {
+        refresh::seed(
+            fixture_path
+                .as_deref()
+                .expect("synthetic temp profile required"),
+        )
+        .expect("seed the disposable week cache");
+        return;
+    }
+    let (saved, save, profile_worker) = profile::start(fixture_path.clone());
     let search = search::Search::with_profile(saved);
     let restored = search.profile.selected().map(Target::key);
-    let schedule = fixtures
+    let mut schedule = fixtures
         .remove(&restored.unwrap_or_else(|| search::targets()[0].key()))
         .expect("canonical fixture");
+    let (refresh, refresh_writer) = match (
+        fixture_path.as_deref(),
+        std::env::var("MPEI_GPUI_WEEK_SMOKE"),
+    ) {
+        (Some(path), Ok(mode))
+            if restored.is_some() && matches!(mode.as_str(), "ok" | "fail-once") =>
+        {
+            match refresh::Refresh::load(path, &mut schedule, mode == "fail-once") {
+                Ok(Some((refresh, writer))) => (Some(refresh), Some(writer)),
+                Ok(None) => (None, None),
+                Err(error) => {
+                    eprintln!("Synthetic cache disabled: {}", error.kind());
+                    (None, None)
+                }
+            }
+        }
+        _ => (None, None),
+    };
     // Only the harness enables tracing; keep file I/O off the UI thread.
     let (trace, writer) = if let Some(path) = std::env::var_os("MPEI_GPUI_TRACE") {
         let mut file = std::fs::File::create(path).expect("open fixture trace");
@@ -1445,8 +1569,9 @@ fn main() {
                     }
                     cx.observe_in(&query, window, Timetable::query_changed)
                         .detach();
-                    let app = Timetable {
+                    let mut app = Timetable {
                         schedule,
+                        refresh,
                         fixtures,
                         search,
                         query,
@@ -1470,6 +1595,7 @@ fn main() {
                     }
                     app.trace_search();
                     app.trace_profile();
+                    app.begin_refresh(cx);
                     app
                 })
             },
@@ -1479,6 +1605,11 @@ fn main() {
     });
     if let Some(worker) = profile_worker {
         worker.join().expect("finish synthetic profile worker");
+    }
+    if let Some(refresh_writer) = refresh_writer {
+        refresh_writer
+            .join()
+            .expect("finish synthetic week cache writer");
     }
     if let Some(writer) = writer {
         writer.join().expect("finish fixture trace");
