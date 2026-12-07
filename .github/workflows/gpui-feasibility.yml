@@ -167,6 +167,13 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Verify the production release notice preflight on Windows
+        if: github.base_ref == 'main'
+        run: |
+          python -m unittest discover -s experiments/gpui-smoke -p test_release_notices.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python experiments/gpui-smoke/check_release_notices.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build synthetic GPUI app and accepted Win32 baseline
         shell: powershell
         run: |
@@ -392,7 +399,7 @@ jobs:
 
   signal-update-demo:
     needs: [audit, linux, windows]
-    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update","experiment/45-gpui-release-cutover","experiment/75-gpui-rolling-publish","release/gpui-schedule-candidate"]'), github.head_ref)
+    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update","experiment/45-gpui-release-cutover","experiment/75-gpui-rolling-publish","release/gpui-schedule-candidate","fix/75-windows-release-notices"]'), github.head_ref)
     permissions:
       pull-requests: write
     runs-on: ubuntu-24.04
