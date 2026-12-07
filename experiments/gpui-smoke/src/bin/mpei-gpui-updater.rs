@@ -3,56 +3,20 @@ use gpui::{
     App, Application, Bounds, Context, FocusHandle, KeyDownEvent, TitlebarOptions, Window,
     WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
-use mpei_update_verify_proof::consent::{Flow, OfferId, RawOffer, Status};
-use ring::{
-    digest, rand,
-    signature::{Ed25519KeyPair, KeyPair},
-};
-use std::{fmt::Write as _, sync::Arc, time::Duration};
+use mpei_update_verify_proof::consent::{Flow, OfferId, Status};
+use std::{sync::Arc, time::Duration};
 
+#[path = "updater/publisher.rs"]
+mod publisher;
 #[path = "updater/specimen.rs"]
 mod specimen;
-use specimen::{NEW, NEW_BYTES, OLD, Restart, Trial};
-
-#[derive(Clone, Copy)]
-enum Scenario {
-    Signed,
-    Unsigned,
-    Unavailable,
-    FailedRelaunch,
-}
-
-impl Scenario {
-    fn offer(self, key: &Ed25519KeyPair) -> Option<RawOffer> {
-        if matches!(self, Self::Unavailable) {
-            return None;
-        }
-        let mut hash = String::new();
-        for byte in digest::digest(&digest::SHA256, NEW_BYTES).as_ref() {
-            write!(hash, "{byte:02x}").expect("write fixture digest");
-        }
-        let manifest = format!(
-            r#"{{"schema":1,"version":"{NEW}","commit":"0123456789012345678901234567890123456789","asset":"MPEI-Lite-Win.exe","platform":"windows-x64","size":{},"sha256":"{hash}"}}"#,
-            NEW_BYTES.len()
-        )
-        .into_bytes();
-        let signature = if matches!(self, Self::Unsigned) {
-            Vec::new()
-        } else {
-            key.sign(&manifest).as_ref().to_vec()
-        };
-        Some(RawOffer {
-            manifest,
-            signature,
-            payload: NEW_BYTES.to_vec(),
-        })
-    }
-}
+use publisher::{Bundle, Case};
+use specimen::{NEW, OLD, Restart, Trial};
 
 struct Demo {
     focus: FocusHandle,
-    key: Arc<Ed25519KeyPair>,
-    scenario: Scenario,
+    bundle: Arc<Bundle>,
+    case: Case,
     flow: Option<Flow>,
     trial: Option<Trial>,
     request_count: usize,
@@ -63,14 +27,7 @@ struct Demo {
 
 impl Demo {
     fn make_flow(&self) -> Flow {
-        Flow::new(
-            self.installed,
-            self.key
-                .public_key()
-                .as_ref()
-                .try_into()
-                .expect("Ed25519 key"),
-        )
+        Flow::new(self.installed, self.bundle.trusted_key())
     }
 
     fn check(&mut self, cx: &mut Context<Self>) {
@@ -78,19 +35,24 @@ impl Demo {
         let request = flow.begin();
         self.request_count += 1;
         let serial = self.request_count;
-        let delay = if serial.is_multiple_of(2) { 900 } else { 350 };
+        let delay = match serial {
+            1 => 1500,
+            n if n.is_multiple_of(2) => 900,
+            _ => 350,
+        };
         self.notice = "";
         eprintln!("checking {serial}");
-        let scenario = if self.installed == NEW {
-            Scenario::Unavailable
-        } else {
-            self.scenario
-        };
-        let key = self.key.clone();
+        let installed = self.installed;
+        let bundle = self.bundle.clone();
         let executor = cx.background_executor().clone();
         let receipt = executor.clone().spawn(async move {
             executor.timer(Duration::from_millis(delay)).await;
-            request.verify(scenario.offer(&key))
+            let offer = if installed == NEW {
+                None
+            } else {
+                bundle.offer()
+            };
+            request.verify(offer)
         });
         cx.spawn(async move |this, cx| {
             let receipt = receipt.await;
@@ -136,7 +98,7 @@ impl Demo {
             self.flow = Some(flow);
             return;
         };
-        let fail = matches!(self.scenario, Scenario::FailedRelaunch);
+        let fail = self.case.fail_launch();
         self.notice = "Перезапуск тестовой сборки…";
         let result = cx.background_executor().spawn(async move {
             let restarted = trial.apply(flow, id, fail);
@@ -208,7 +170,7 @@ impl Render for Demo {
             Some(Status::Checking) => "Проверка подписи тестовой сборки…".into(),
             Some(Status::Unavailable) => "Нет более новой тестовой сборки.".into(),
             Some(Status::Rejected(_)) => {
-                "Тестовая сборка отклонена. Подпись не подтверждена.".into()
+                "Тестовая сборка отклонена. Проверка подлинности не пройдена.".into()
             }
             Some(Status::Available(version)) => format!("Доступна проверенная версия {version}"),
             Some(Status::Approved(_)) => "Применение тестовой сборки…".into(),
@@ -286,18 +248,25 @@ impl Render for Demo {
 }
 
 fn main() {
-    let scenario = match std::env::args().nth(1).as_deref() {
-        Some("--unsigned") => Scenario::Unsigned,
-        Some("--none") => Scenario::Unavailable,
-        Some("--failed-relaunch") => Scenario::FailedRelaunch,
-        None => Scenario::Signed,
-        _ => return,
+    let mut arguments = std::env::args().skip(1);
+    let first = arguments.next();
+    if first.as_deref() == Some(publisher::CHILD_MODE) {
+        let case = arguments.next().as_deref().and_then(Case::parse);
+        std::process::exit(match case {
+            Some(case) if publisher::publish(case).is_ok() => 0,
+            _ => 1,
+        });
+    }
+    let case = match first.as_deref() {
+        Some(arg) => match Case::parse(arg) {
+            Some(case) => case,
+            None => return,
+        },
+        None => Case::Signed,
     };
+    let bundle = Arc::new(Bundle::load(case).expect("start the offline fixture publisher"));
+    eprintln!("offline bundle received");
     let trial = Trial::start().expect("launch the embedded old specimen");
-    let random = rand::SystemRandom::new();
-    let fixture_key =
-        Ed25519KeyPair::generate_pkcs8(&random).expect("create ephemeral fixture key");
-    let key = Arc::new(Ed25519KeyPair::from_pkcs8(fixture_key.as_ref()).expect("open fixture key"));
     Application::new().run(move |cx: &mut App| {
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -322,8 +291,8 @@ fn main() {
                     focus.focus(window);
                     let mut demo = Demo {
                         focus,
-                        key,
-                        scenario,
+                        bundle,
+                        case,
                         flow: None,
                         trial: Some(trial),
                         request_count: 0,
@@ -333,6 +302,7 @@ fn main() {
                     };
                     demo.flow = Some(demo.make_flow());
                     eprintln!("ready {OLD}");
+                    demo.check(cx);
                     demo
                 })
             },

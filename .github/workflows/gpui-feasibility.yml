@@ -61,7 +61,7 @@ jobs:
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-profile-linux
       - name: Drive the disposable update demo under X11
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/41-disposable-relaunch'
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/43-offline-signed-feed'
         run: |
           cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
           bash experiments/gpui-smoke/smoke-update-linux.sh \
@@ -107,7 +107,7 @@ jobs:
             -Schedule -Samples 1 -NoScreenshots `
             -OutputDirectory gpui-evidence-schedule-windows
       - name: Test proof and open the disposable updater window
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/41-disposable-relaunch'
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/43-offline-signed-feed'
         shell: powershell
         run: |
           cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
@@ -134,7 +134,10 @@ jobs:
               if (!$app.CloseMainWindow()) { throw 'Could not post WM_CLOSE to the updater window.' }
               if (!$app.WaitForExit(5000)) { throw 'Synthetic updater did not exit after WM_CLOSE.' }
               if ($app.ExitCode -ne 0) { throw "Synthetic updater exited with code $($app.ExitCode)." }
-              if ($stderr.GetAwaiter().GetResult() -notmatch '(?m)^ready 2026\.12\.07\.1\r?$') {
+              $startup = $stderr.GetAwaiter().GetResult()
+              if ($startup -notmatch '(?m)^ready 2026\.12\.07\.1\r?$' -or
+                  $startup -notmatch '(?m)^offline bundle received\r?$' -or
+                  $startup -notmatch '(?m)^checking 1\r?$') {
                   throw 'Synthetic updater did not reach ready state.'
               }
           } finally {
@@ -155,7 +158,7 @@ jobs:
 
   signal-update-demo:
     needs: [audit, linux, windows]
-    if: always() && !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/41-disposable-relaunch'
+    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/43-offline-signed-feed'
     permissions:
       pull-requests: write
     runs-on: ubuntu-24.04
