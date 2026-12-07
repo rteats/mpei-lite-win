@@ -17,3 +17,37 @@ A designated Windows build embeds its independent Moscow release version (`MPEI_
 The app reads the fixed repository's rolling release assets `update.json`, `update.json.sig` (64 raw signature bytes), and `MPEI-Lite-Win.exe`. It authenticates and bounds metadata before fetching the executable, verifies its digest and size, and allows explicit **Later** or **Update**. The app copies itself as an update worker into a unique staging directory beside the installed executable. The worker verifies the candidate again and waits on the original process before atomic replacement. It keeps a backup until the new process acknowledges its compiled version; if it cannot start, the worker restores and reopens the prior executable. If the folder is unwritable, the current app stays open or is reopened without changing its bytes. Unexpected or interrupted recovery leaves the backup rather than guessing.
 
 The app stores only Schedule preferences in its own local app-data folder, separate from Win32. Protected signing, publication, real client verification, and the initial download remain separate from fixture CI.
+
+### Rolling download cutover
+
+The owner selected GPUI as the only maintained Windows download in #45.
+The cutover retires automatic Win32 publication. Do not create a Win32
+archive download or replace the current bundle before GPUI is verified.
+The GPUI updater still restores the previous executable if an update fails.
+
+Build with only `public-schedule`. Set `MPEI_GPUI_RELEASE_COMMIT` to the exact
+source commit in addition to the public key and release version. A partial
+trust configuration is a build error; a build without trust has no updater.
+The three values are embedded together so the signer can reject a binary that
+doesn't match the intended source, version, or trust anchor. Only approved build
+provenance establishes where the executable actually came from.
+
+On the protected signing computer, seal each independently versioned build:
+
+```text
+python3 experiments/gpui-smoke/gpui-release-assets.py --executable PATH_TO_EXE --version VERSION --commit SOURCE_COMMIT --public-key PUBLIC_KEY_HEX --key-file PROTECTED_PEM --output NEW_DIRECTORY
+```
+
+This creates only `MPEI-Lite-Win.exe`, `update.json`, and `update.json.sig`,
+and verifies the detached signature against the independently supplied public
+key before writing the bundle. Keep the key file off the build computer,
+repository, CI pull requests, chats, and artifacts. The initial download is
+not Authenticode-signed; do not bypass SmartScreen.
+
+Stage and verify both GPUI bundles before the release switch.
+Keep the first GPUI executable available as a separate versioned test download
+while the normal release offers the signed newer build. Retain the previous
+bytes only as a temporary transaction backup until the replacement is verified. Do not publish a second Win32 download.
+Do not hand off either GPUI build as an acceptance download until the released
+assets and a real in-app consent/restart check have been verified. This draft
+seals assets without publishing; it does not provision signing or move a tag.

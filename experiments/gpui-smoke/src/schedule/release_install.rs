@@ -30,8 +30,20 @@ impl Trust {
         {
             return None;
         }
-        let version = option_env!("MPEI_GPUI_RELEASE_VERSION")?;
-        let key = option_env!("MPEI_GPUI_UPDATE_PUBLIC_KEY_HEX")?;
+        let (version, key) = if cfg!(feature = "schedule-update-test") {
+            (
+                option_env!("MPEI_GPUI_RELEASE_VERSION")?,
+                option_env!("MPEI_GPUI_UPDATE_PUBLIC_KEY_HEX")?,
+            )
+        } else {
+            // Keep the entire canonical identity in the binary for the offline signer.
+            // black_box prevents the optimizer from retaining only its substrings.
+            let identity = std::hint::black_box(option_env!("MPEI_GPUI_RELEASE_IDENTITY")?);
+            let mut parts = identity.strip_prefix("MPEI-GPUI-RELEASE:")?.split(':');
+            let version = parts.next()?;
+            parts.next()?; // Source commit is authenticated when the release is sealed.
+            (version, parts.next()?)
+        };
         if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
