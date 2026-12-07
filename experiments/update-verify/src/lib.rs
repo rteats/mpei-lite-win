@@ -145,3 +145,4 @@ fn hex<const N: usize>(value: &str) -> Option<[u8; N]> {
 }
 
 pub mod recovery;
+pub mod worker;

@@ -6,8 +6,8 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use tempfile::{NamedTempFile, TempDir};
 
-const LIMIT: usize = 1024 * 1024;
-const INSTALLED: &str = "installed.fixture";
+pub(crate) const LIMIT: usize = 1024 * 1024;
+pub(crate) const INSTALLED: &str = "installed.fixture";
 const STAGED: &str = "candidate.fixture";
 const BACKUP: &str = "backup.fixture";
 
@@ -72,76 +72,83 @@ impl Fixture {
     pub fn replace(
         &mut self,
         offer: Offer<'_>,
-        mut checkpoint: impl FnMut(Checkpoint) -> io::Result<()>,
+        checkpoint: impl FnMut(Checkpoint) -> io::Result<()>,
     ) -> Result<(), RecoveryError> {
-        if offer.payload.len() > LIMIT {
-            return Err(RecoveryError::Io(io::ErrorKind::InvalidInput));
-        }
-        verify_candidate(
-            offer.installed_version,
-            offer.public_key,
-            offer.manifest,
-            offer.signature,
-            offer.payload,
-        )
-        .map_err(RecoveryError::Authorization)?;
-        let new = fingerprint(offer.payload);
-        if new == self.original {
-            return Err(RecoveryError::Incoherent);
-        }
-
-        let root = self.root.path();
-        let installed = self.installed()?;
-        let backup = self.backup()?;
-        if backup
-            .as_ref()
-            .is_some_and(|bytes| fingerprint(bytes) != self.original)
-        {
-            return Err(RecoveryError::Incoherent);
-        }
-
-        if installed.as_deref() == Some(offer.payload) {
-            return cleanup(root);
-        }
-        let old = match (installed.as_deref(), backup.as_deref()) {
-            (Some(current), _) if fingerprint(current) == self.original => current,
-            (_, Some(original)) => original,
-            _ => return Err(RecoveryError::Incoherent),
-        };
-
-        // Preserve the installed file until a checked backup exists. Atomic
-        // writes keep partial artifacts from being used on a retry.
-        write_atomic(root, STAGED, offer.payload)?;
-        checkpoint(Checkpoint::Staged)?;
-        if backup.is_none() {
-            write_atomic(root, BACKUP, old)?;
-        }
-        checkpoint(Checkpoint::BackedUp)?;
-        if self
-            .backup()?
-            .as_ref()
-            .is_none_or(|bytes| fingerprint(bytes) != self.original)
-            || read(root, STAGED)?.as_deref() != Some(offer.payload)
-        {
-            return Err(RecoveryError::Incoherent);
-        }
-        fs::rename(root.join(STAGED), root.join(INSTALLED))?;
-        checkpoint(Checkpoint::Promoted)?;
-        if self.installed()?.as_deref() != Some(offer.payload) {
-            return Err(RecoveryError::Incoherent);
-        }
-        cleanup(root)
+        replace_at(self.root.path(), self.original, offer, checkpoint)
     }
 }
 
-fn fingerprint(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn replace_at(
+    root: &Path,
+    original: [u8; 32],
+    offer: Offer<'_>,
+    mut checkpoint: impl FnMut(Checkpoint) -> io::Result<()>,
+) -> Result<(), RecoveryError> {
+    if offer.payload.len() > LIMIT {
+        return Err(RecoveryError::Io(io::ErrorKind::InvalidInput));
+    }
+    verify_candidate(
+        offer.installed_version,
+        offer.public_key,
+        offer.manifest,
+        offer.signature,
+        offer.payload,
+    )
+    .map_err(RecoveryError::Authorization)?;
+    let new = fingerprint(offer.payload);
+    if new == original {
+        return Err(RecoveryError::Incoherent);
+    }
+
+    let installed = read(root, INSTALLED)?;
+    let backup = read(root, BACKUP)?;
+    if backup
+        .as_ref()
+        .is_some_and(|bytes| fingerprint(bytes) != original)
+    {
+        return Err(RecoveryError::Incoherent);
+    }
+
+    if installed.as_deref() == Some(offer.payload) {
+        return cleanup(root);
+    }
+    let old = match (installed.as_deref(), backup.as_deref()) {
+        (Some(current), _) if fingerprint(current) == original => current,
+        (_, Some(original)) => original,
+        _ => return Err(RecoveryError::Incoherent),
+    };
+
+    // Preserve the installed file until a checked backup exists. Atomic
+    // writes keep partial artifacts from being used on a retry.
+    write_atomic(root, STAGED, offer.payload)?;
+    checkpoint(Checkpoint::Staged)?;
+    if backup.is_none() {
+        write_atomic(root, BACKUP, old)?;
+    }
+    checkpoint(Checkpoint::BackedUp)?;
+    if read(root, BACKUP)?
+        .as_ref()
+        .is_none_or(|bytes| fingerprint(bytes) != original)
+        || read(root, STAGED)?.as_deref() != Some(offer.payload)
+    {
+        return Err(RecoveryError::Incoherent);
+    }
+    fs::rename(root.join(STAGED), root.join(INSTALLED))?;
+    checkpoint(Checkpoint::Promoted)?;
+    if read(root, INSTALLED)?.as_deref() != Some(offer.payload) {
+        return Err(RecoveryError::Incoherent);
+    }
+    cleanup(root)
+}
+
+pub(crate) fn fingerprint(bytes: &[u8]) -> [u8; 32] {
     digest(&SHA256, bytes)
         .as_ref()
         .try_into()
         .expect("SHA-256 length")
 }
 
-fn write_atomic(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let mut tmp = NamedTempFile::new_in(root)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
@@ -149,7 +156,7 @@ fn write_atomic(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn read(root: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read(root: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     let path = root.join(name);
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
