@@ -1,0 +1,76 @@
+name: Verify the first published GPUI update
+on:
+  pull_request:
+    paths:
+      - .github/workflows/gpui-published-smoke.yml
+
+permissions:
+  contents: read
+
+jobs:
+  public-windows-update:
+    if: github.repository == 'rteats/mpei-lite-win' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'verify/75-published-gpui'
+    runs-on: windows-2022
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Fetch authenticated builds from the two protected runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ready = gh run watch 47942325852 --repo rteats/mpei-lite-win --exit-status --interval 10
+          if ($LASTEXITCODE -ne 0) { throw 'Protected successor run did not succeed.' }
+          $dir = Join-Path $env:RUNNER_TEMP 'gpui-update-proof'
+          foreach ($run in @(@{ Id = '47940232786'; Name = 'old' }, @{ Id = '47942325852'; Name = 'next' })) {
+            $meta = gh api "repos/rteats/mpei-lite-win/actions/runs/$($run.Id)" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $meta.head_branch -ne 'main' -or
+                $meta.head_sha -ne '98e308af223db19552379ee74283411d351e4587' -or
+                $meta.path -ne '.github/workflows/gpui-release.yml' -or
+                $meta.event -ne 'workflow_dispatch' -or $meta.conclusion -ne 'success') {
+              throw "Unexpected source, workflow or result for run $($run.Id)."
+            }
+            gh run download $run.Id --repo rteats/mpei-lite-win --name gpui-release-build --dir (Join-Path $dir $run.Name)
+            if ($LASTEXITCODE -ne 0) { throw 'Could not download authenticated build.' }
+          }
+          $known = '134ecc49de4ec5732d9185377f944aa6c0b3ade2086321be8ba4b6908f84af64'
+          if ((Get-FileHash (Join-Path $dir 'old/mpei-gpui-schedule.exe')).Hash -ne $known) {
+            throw 'Unexpected starter bytes.'
+          }
+      - name: Exercise consent and restart against the live public feed
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'gpui-update-proof'
+          ./experiments/gpui-smoke/smoke-windows.ps1 -Schedule -PublishedUpdate `
+            -Executable (Join-Path $dir 'old/mpei-gpui-schedule.exe') `
+            -UpdateCandidate (Join-Path $dir 'next/mpei-gpui-schedule.exe') -OutputDirectory gpui-public-evidence
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: gpui-public-update-evidence
+          path: gpui-public-evidence/
+          if-no-files-found: warn
+
+  signal:
+    needs: public-windows-update
+    if: always() && !cancelled() && github.event.pull_request.draft && github.repository == 'rteats/mpei-lite-win' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'verify/75-published-gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Signal published update result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          VERIFY_RESULT: ${{ needs.public-windows-update.result }}
+        run: |
+          set -euo pipefail
+          [[ $PR =~ ^[0-9]+$ && $HEAD_SHA =~ ^[0-9a-f]{40}$ ]]
+          gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            -f body="DOT_CI_READY_V1 head=$HEAD_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT verify=$VERIFY_RESULT"

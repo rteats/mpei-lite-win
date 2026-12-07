@@ -7,6 +7,7 @@ param(
     [string]$UpdateSupervisor,
     [string]$UpdateCandidate,
     [string]$ReleaseReplay,
+    [switch]$PublishedUpdate,
     [string]$OutputDirectory = 'gpui-windows-evidence',
     [string]$Title = 'MPEI GPUI Feasibility',
     [ValidateRange(1, 25)][int]$Samples = 5,
@@ -368,6 +369,74 @@ function Test-RestoredSchedulePaint([IntPtr]$Window) {
         }
         return $true
     } finally { $graphics.Dispose(); $bit.Dispose() }
+}
+
+# Unmodified public builds: no replay switches, fixture feed, credentials, or
+# university requests. Run only on a fresh isolated hosted Windows desktop.
+function Invoke-PublishedUpdate {
+    if (!$Schedule -or !$UpdateCandidate -or $ReleaseReplay -or $BaselineExecutable -or $UpdateSupervisor -or $NoScreenshots) {
+        throw 'Supply the authenticated starter and successor builds in Schedule mode.'
+    }
+    $candidate = (Resolve-Path -LiteralPath $UpdateCandidate).ProviderPath
+    $oldHash = (Get-FileHash -LiteralPath $gpuiPath).Hash
+    $newHash = (Get-FileHash -LiteralPath $candidate).Hash
+    if ($oldHash -eq $newHash) { throw 'Expected two different GPUI builds.' }
+    if ([GpuiSmoke]::Find(0, $Title, '') -ne [IntPtr]::Zero) {
+        throw 'The verification desktop must not have an existing Schedule window.'
+    }
+    $program = Join-Path $scratch 'MPEI-Lite-Win.exe'
+    Copy-Item -LiteralPath $gpuiPath -Destination $program
+    $proc = Start-Process -FilePath $program -WorkingDirectory $scratch -PassThru
+    $replacement = $null
+    $hwnd = [IntPtr]::Zero
+    try {
+        $hwnd = Wait-Smoke $proc {
+            $window = [GpuiSmoke]::Find($proc.Id, $Title, '')
+            if ($window -ne [IntPtr]::Zero) { $window }
+        } 'The published starter did not open a Schedule window.'
+        [GpuiSmoke]::Place($hwnd, 800, 650)
+        [GpuiSmoke]::BringFront($hwnd, $proc.Id)
+        [GpuiSmoke]::NeutralCursor($hwnd)
+        try {
+            [void](Wait-Smoke $proc { Test-RehearsalOffer $hwnd } 'A signed update from the public feed did not appear.' 60000)
+        } catch {
+            Save-NativeFrame $hwnd (Join-Path $evidence 'published-no-offer.png')
+            throw
+        }
+        Save-NativeFrame $hwnd (Join-Path $evidence 'published-offer.png')
+        if ((Get-FileHash -LiteralPath $program).Hash -ne $oldHash) { throw 'The starter changed before consent.' }
+        [GpuiSmoke]::Click($hwnd, 665, 108)
+        [GpuiSmoke]::NeutralCursor($hwnd)
+        [void](Wait-Smoke $proc { Test-RehearsalOffer $hwnd -Declined } 'Could not decline the public update.')
+        if ((Get-FileHash -LiteralPath $program).Hash -ne $oldHash) { throw 'Declining changed the starter.' }
+        [GpuiSmoke]::Click($hwnd, 702, 108)
+        [GpuiSmoke]::NeutralCursor($hwnd)
+        [void](Wait-Smoke $proc { Test-RehearsalOffer $hwnd } 'No signed offer on recheck.' 60000)
+        [GpuiSmoke]::Click($hwnd, 745, 108)
+        if (!$proc.WaitForExit(30000) -or $proc.ExitCode -ne 0) { throw 'The old app did not exit after update consent.' }
+        $restart = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $window = Find-RehearsalWindow $scratch 'MPEI-Lite-Win.exe'
+            if ($window) { break }
+            Start-Sleep -Milliseconds 50
+        } while ($restart.ElapsedMilliseconds -lt 30000)
+        if (!$window -or $window.ProcessId -eq $proc.Id) { throw 'The updated Schedule process did not appear.' }
+        $replacement = Get-Process -Id $window.ProcessId
+        $hwnd = $window.Handle
+        if ((Get-FileHash -LiteralPath $program).Hash -ne $newHash) { throw 'The installed bytes do not match the protected successor build.' }
+        [GpuiSmoke]::Place($hwnd, 800, 650)
+        [GpuiSmoke]::BringFront($hwnd, $replacement.Id)
+        Save-NativeFrame $hwnd (Join-Path $evidence 'published-restarted.png')
+        "Published GPUI update consent, replacement and restart verified: $oldHash -> $newHash"
+    } finally {
+        $live = if ($replacement) { $replacement } else { $proc }
+        if (!$live.HasExited) {
+            if ($hwnd -ne [IntPtr]::Zero) { [void][GpuiSmoke]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+            if (!$live.WaitForExit(5000)) { $live.Kill(); $live.WaitForExit() }
+        }
+        $proc.Dispose()
+        if ($replacement) { $replacement.Dispose() }
+    }
 }
 
 function Invoke-ReleaseUpdateReplay {
@@ -904,6 +973,10 @@ try {
             throw 'The standalone rehearsal accepts only the Schedule executable.'
         }
         Invoke-PortableSchedule
+        return
+    }
+    if ($PublishedUpdate) {
+        Invoke-PublishedUpdate
         return
     }
     if ($ReleaseReplay) {
