@@ -88,6 +88,22 @@ class ReleaseAssets(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.out / "update.json.sig").read_bytes(), before)
 
+    def test_publication_verifies_signed_dry_run_and_rejects_tampered_bytes(self):
+        result = self.build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = [sys.executable, SCRIPT.with_name("gpui_publish.py"),
+                "--bundle", self.out, "--version", VERSION, "--commit", COMMIT,
+                "--public-key", self.public_hex]
+        clean = subprocess.run(args, capture_output=True, text=True)
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        self.assertIn("(no writes)", clean.stdout)
+        image = self.out / "MPEI-Lite-Win.exe"
+        with image.open("ab") as file:
+            file.write(b"x")
+        tampered = subprocess.run(args, capture_output=True, text=True)
+        self.assertNotEqual(tampered.returncode, 0)
+        self.assertIn("Signed manifest does not describe", tampered.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
