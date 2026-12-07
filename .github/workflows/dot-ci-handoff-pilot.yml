@@ -1,0 +1,36 @@
+name: Dot CI handoff pilot
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths:
+      - .github/workflows/dot-ci-handoff-pilot.yml
+permissions: {}
+concurrency:
+  group: dot-handoff-pilot-eval
+  cancel-in-progress: true
+jobs:
+  verify:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/dot-ci-handoff-probe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: printf '%s\n' 'Synthetic completion check passed'
+  signal:
+    needs: verify
+    if: always() && needs.verify.result != 'skipped' && !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/dot-ci-handoff-probe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Post the exact-head CI marker
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+        run: |
+          set -euo pipefail
+          [[ $PR =~ ^[0-9]+$ && $HEAD_SHA =~ ^[0-9a-f]{40}$ ]]
+          gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            -f "body=DOT_HANDOFF_PILOT_V1 head=$HEAD_SHA run=$GITHUB_RUN_ID verify=$VERIFY_RESULT"
