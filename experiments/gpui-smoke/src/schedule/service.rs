@@ -15,6 +15,11 @@ pub enum ScheduleService {
 
 impl ScheduleService {
     pub fn from_launch(wire_replay: bool) -> Option<Self> {
+        if wire_replay
+            && (!cfg!(feature = "public-schedule") || cfg!(feature = "schedule-update-test"))
+        {
+            return Some(Self::WireReplay);
+        }
         if cfg!(feature = "public-schedule") {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -28,7 +33,7 @@ impl ScheduleService {
                 client: Arc::new(OnceCell::new()),
             })
         } else {
-            wire_replay.then_some(Self::WireReplay)
+            None
         }
     }
 

@@ -15,6 +15,10 @@ mod model;
 mod profile;
 #[path = "../schedule/refresh.rs"]
 mod refresh;
+#[path = "../schedule/release_feed.rs"]
+mod release_feed;
+#[path = "../schedule/release_install.rs"]
+mod release_install;
 #[path = "../schedule/search.rs"]
 mod search;
 #[path = "../schedule/service.rs"]
@@ -34,6 +38,7 @@ use mpei_core::schedule::{
 };
 use mpei_update_verify_proof::consent::{Flow, OfferId, Status};
 use service::ScheduleService;
+use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
 use std::{collections::HashMap, io::Write, time::Duration};
 
@@ -55,7 +60,9 @@ const SELECTED: u32 = 0x245d67;
 const TODAY: u32 = 0x264664;
 
 struct ScheduleUpdate {
-    inbox: app_update::Inbox,
+    source: UpdateSource,
+    version: &'static str,
+    key: [u8; 32],
     flow: Flow,
     read_failed: bool,
     applying: bool,
@@ -63,8 +70,49 @@ struct ScheduleUpdate {
     replacement_blocked: bool,
 }
 
+#[derive(Clone)]
+enum UpdateSource {
+    Fixture(app_update::Inbox),
+    Release {
+        trust: release_install::Trust,
+        replay: Option<PathBuf>,
+    },
+}
+
+impl UpdateSource {
+    fn offer(&self) -> std::io::Result<Option<mpei_update_verify_proof::consent::RawOffer>> {
+        match self {
+            Self::Fixture(inbox) => inbox.offer(),
+            Self::Release {
+                trust,
+                replay: Some(path),
+            } => release_feed::replay(trust.version, trust.key, path),
+            Self::Release {
+                trust,
+                replay: None,
+            } => tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(release_feed::check(trust.version, trust.key)),
+        }
+    }
+
+    fn authorize(&self, mut flow: Flow, id: &OfferId) -> std::io::Result<()> {
+        match self {
+            Self::Fixture(inbox) => inbox.authorize(flow, id),
+            Self::Release { replay, .. } => {
+                let offer = flow
+                    .take_approved(id)
+                    .ok_or_else(|| std::io::Error::other("no matching approval"))?;
+                release_install::handoff(offer, replay.as_deref())
+            }
+        }
+    }
+}
+
 struct Timetable {
     update: Option<ScheduleUpdate>,
+    update_startup: Option<(release_install::Trust, PathBuf, bool)>,
     schedule: FixtureSchedule,
     service: Option<ScheduleService>,
     requested_week: Option<WeekKey>,
@@ -145,17 +193,17 @@ impl Timetable {
         let Some(update) = &mut self.update else {
             return;
         };
-        if update.applying {
+        if update.applying || matches!(update.flow.status(), Status::Checking) {
             return;
         }
         let request = update.flow.begin();
         update.apply_failed = false;
         update.replacement_blocked = false;
         update.read_failed = false;
-        let inbox = update.inbox.clone();
+        let source = update.source.clone();
         self.trace(format_args!("app-update checking"));
         let work = cx.background_executor().spawn(async move {
-            let result = inbox.offer();
+            let result = source.offer();
             let read_failed = result.is_err();
             (request.verify(result.ok().flatten()), read_failed)
         });
@@ -191,16 +239,16 @@ impl Timetable {
             return;
         }
         update.applying = true;
-        let inbox = update.inbox.clone();
-        let flow = std::mem::replace(&mut update.flow, Flow::new(app_update::VERSION, inbox.key));
+        let source = update.source.clone();
+        let flow = std::mem::replace(&mut update.flow, Flow::new(update.version, update.key));
         let work = cx
             .background_executor()
-            .spawn(async move { inbox.authorize(flow, &id) });
+            .spawn(async move { source.authorize(flow, &id) });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Err(error) = result {
-                    eprintln!("Schedule rehearsal authorization failed: {error}");
+                    eprintln!("Schedule update could not be prepared: {}", error.kind());
                     if let Some(update) = &mut this.update {
                         update.applying = false;
                         update.apply_failed = true;
@@ -219,27 +267,40 @@ impl Timetable {
 
     fn app_update_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let update = self.update.as_ref()?;
+        let fixture = matches!(&update.source, UpdateSource::Fixture(_));
         let text = if update.applying {
             "Подготовка проверенной сборки к перезапуску…".into()
         } else if update.replacement_blocked {
             format!(
                 "Обновление не установлено. Открыта прежняя версия {}.",
-                app_update::VERSION
+                update.version
             )
         } else if update.apply_failed {
-            "Не удалось подготовить тестовое обновление.".into()
+            "Не удалось подготовить обновление.".into()
         } else if update.read_failed {
-            "Не удалось прочитать тестовое обновление.".into()
+            "Не удалось проверить обновление.".into()
         } else {
             match update.flow.status() {
-                Status::Idle => format!("Тестовая версия {}", app_update::VERSION),
+                Status::Idle => format!(
+                    "{} {}",
+                    if fixture {
+                        "Тестовая версия"
+                    } else {
+                        "Версия"
+                    },
+                    update.version
+                ),
                 Status::Checking => "Проверка подписанного обновления…".into(),
-                Status::Rejected(_) => "Тестовое обновление отклонено.".into(),
-                Status::Unavailable => "Новых тестовых версий нет.".into(),
+                Status::Rejected(_) => "Обновление отклонено.".into(),
+                Status::Unavailable => "Новых версий нет.".into(),
                 Status::Available(version) => {
-                    format!("Доступна подписанная тестовая версия {version}")
+                    if fixture {
+                        format!("Доступна подписанная тестовая версия {version}")
+                    } else {
+                        format!("Доступна подписанная версия {version}")
+                    }
                 }
-                Status::Approved(_) => "Подготовка тестовой версии к перезапуску…".into(),
+                Status::Approved(_) => "Подготовка версии к перезапуску…".into(),
             }
         };
         let actions = div()
@@ -1793,13 +1854,11 @@ impl Render for Timetable {
         let dimensions = (u32::from(viewport.width), u32::from(viewport.height));
         let wide = dimensions.0 >= 1000;
         if self.viewport != dimensions {
-            if self.viewport == (0, 0) && self.update.is_some() {
-                self.trace(format_args!("app-update window {}", app_update::VERSION));
-                if self
-                    .update
-                    .as_ref()
-                    .is_some_and(|update| update.replacement_blocked)
-                {
+            if self.viewport == (0, 0)
+                && let Some(update) = &self.update
+            {
+                self.trace(format_args!("app-update window {}", update.version));
+                if update.replacement_blocked {
                     self.trace(format_args!("app-update replacement blocked"));
                 }
             }
@@ -1811,6 +1870,18 @@ impl Render for Timetable {
                 dimensions.1,
                 if wide { "wide" } else { "compact" },
             ));
+            if dimensions.0 > 0
+                && dimensions.1 > 0
+                && let Some((trust, stage, restored)) = self.update_startup.take()
+            {
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(error) = release_install::mark_visible(trust, &stage, restored) {
+                            eprintln!("Update startup receipt failed: {}", error.kind());
+                        }
+                    })
+                    .detach();
+            }
         }
         let reveal_result = std::mem::take(&mut self.reveal_result);
         let reveal = std::mem::take(&mut self.reveal_slot)
@@ -1938,14 +2009,66 @@ impl Render for Timetable {
 }
 
 fn main() {
-    let mode = std::env::args().nth(1);
-    let wire_replay = mode.as_deref() == Some("--schedule-wire-test");
+    let mut args = std::env::args_os().skip(1);
+    let option = args.next();
+    let mode = option.as_deref().and_then(std::ffi::OsStr::to_str);
+    let trust = release_install::Trust::from_build();
+    if mode == Some("--mpei-update-worker") {
+        let run = || -> std::io::Result<()> {
+            let Some(trust) = trust else {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            };
+            let program = args
+                .next()
+                .map(PathBuf::from)
+                .ok_or(std::io::ErrorKind::InvalidInput)?;
+            let pid = args
+                .next()
+                .and_then(|arg| arg.to_str()?.parse().ok())
+                .ok_or(std::io::ErrorKind::InvalidInput)?;
+            let replay = args
+                .next()
+                .filter(|_| cfg!(feature = "schedule-update-test"))
+                .map(PathBuf::from);
+            release_install::worker(trust, &program, pid, replay.as_deref())
+        };
+        let mut run = run;
+        if let Err(error) = run() {
+            eprintln!("Schedule update did not install: {}", error.kind());
+            std::process::exit(1);
+        }
+        return;
+    }
+    let (startup, restored_update) = match mode {
+        Some("--mpei-update-attest" | "--mpei-update-restored") => (
+            args.next().map(PathBuf::from),
+            mode == Some("--mpei-update-restored"),
+        ),
+        _ => (None, false),
+    };
+    let replay = if cfg!(feature = "schedule-update-test")
+        && (mode == Some("--mpei-update-test") || startup.is_some())
+    {
+        args.next().map(PathBuf::from)
+    } else {
+        None
+    };
+    if let (Some(trust), Some(root)) = (trust, replay.as_ref())
+        && mode == Some("--mpei-update-attest")
+        && root.join(format!("abort-{}", trust.version)).is_file()
+    {
+        std::process::exit(24);
+    }
+    let update_startup = trust
+        .zip(startup)
+        .map(|(trust, path)| (trust, path, restored_update));
+    let wire_replay = mode == Some("--schedule-wire-test") || replay.is_some();
     let service = ScheduleService::from_launch(wire_replay);
     let fixture_path = service
         .is_none()
         .then(|| std::env::var_os("MPEI_GPUI_PROFILE_DIR").map(std::path::PathBuf::from))
         .flatten();
-    if service.is_none() && mode.as_deref() == Some("--seed-week-cache") {
+    if service.is_none() && mode == Some("--seed-week-cache") {
         refresh::seed(
             fixture_path
                 .as_deref()
@@ -1954,28 +2077,58 @@ fn main() {
         .expect("seed the disposable week cache");
         return;
     }
-    let update = if service.is_none() && mode.as_deref() == Some("--app-update-fixture") {
+    let update = if service.is_none() && mode == Some("--app-update-fixture") {
         let inbox = app_update::Inbox::from_current_install().expect("private Schedule rehearsal");
         let flow = Flow::new(app_update::VERSION, inbox.key);
+        let key = inbox.key;
         Some(ScheduleUpdate {
-            inbox,
+            source: UpdateSource::Fixture(inbox),
+            version: app_update::VERSION,
+            key,
             flow,
             read_failed: false,
             applying: false,
             apply_failed: false,
             replacement_blocked: std::env::var_os("MPEI_FIXTURE_REPLACEMENT_BLOCKED").is_some(),
         })
+    } else if let Some(trust) = trust
+        && (!cfg!(feature = "schedule-update-test") || replay.is_some())
+    {
+        Some(ScheduleUpdate {
+            source: UpdateSource::Release {
+                trust,
+                replay: replay.clone(),
+            },
+            version: trust.version,
+            key: trust.key,
+            flow: Flow::new(trust.version, trust.key),
+            read_failed: false,
+            applying: false,
+            apply_failed: false,
+            replacement_blocked: restored_update,
+        })
     } else {
         None
     };
-    if update.is_some() && std::env::var_os("MPEI_FIXTURE_ABORT_AT_START").is_some() {
+    if service.is_none()
+        && update.is_some()
+        && std::env::var_os("MPEI_FIXTURE_ABORT_AT_START").is_some()
+    {
         std::process::exit(24);
     }
-    let (saved, save, profile_worker) = profile::start(fixture_path.clone());
+    let (saved, save, profile_worker) =
+        if service.is_some() && (cfg!(feature = "public-schedule") || replay.is_some()) {
+            profile::start_public(replay.as_deref())
+        } else {
+            profile::start(fixture_path.clone())
+        };
     let search = if service.is_none() {
         search::Search::with_profile(saved)
     } else {
-        search::Search::default()
+        search::Search {
+            profile: saved,
+            ..search::Search::default()
+        }
     };
     let restored = search.profile.selected().map(Target::key);
     let mut fixtures = if service.is_none() {
@@ -1984,7 +2137,11 @@ fn main() {
         HashMap::new()
     };
     let mut schedule = if let Some(service) = &service {
-        FixtureSchedule::public(service.now())
+        let mut schedule = FixtureSchedule::public(service.now());
+        if let Some(target) = search.profile.selected() {
+            schedule.select_public(target.clone(), schedule.today());
+        }
+        schedule
     } else {
         fixtures
             .remove(&restored.unwrap_or_else(|| search::targets()[0].key()))
@@ -2009,7 +2166,7 @@ fn main() {
         _ => (None, None),
     };
     // Only the harness enables tracing; keep file I/O off the UI thread.
-    let trace_path = if cfg!(feature = "public-schedule") {
+    let trace_path = if cfg!(feature = "public-schedule") && replay.is_none() {
         None
     } else {
         std::env::var_os("MPEI_GPUI_TRACE")
@@ -2061,6 +2218,7 @@ fn main() {
                         .detach();
                     let mut app = Timetable {
                         update,
+                        update_startup,
                         schedule,
                         service,
                         requested_week: None,
@@ -2091,6 +2249,15 @@ fn main() {
                     app.trace_search();
                     app.trace_profile();
                     app.begin_refresh(cx);
+                    app.begin_public_week(false, cx);
+                    if !restored_update
+                        && matches!(
+                            app.update.as_ref().map(|u| &u.source),
+                            Some(UpdateSource::Release { .. })
+                        )
+                    {
+                        app.check_app_update(cx);
+                    }
                     app
                 })
             },

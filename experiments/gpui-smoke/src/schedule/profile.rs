@@ -1,4 +1,4 @@
-//! Optional public fixture storage. No production path is resolved.
+//! Keep timetable preferences separate from the existing Win32 profile.
 use mpei_core::schedule::{ScheduleProfile, ScheduleStore};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -37,13 +37,40 @@ pub(super) fn fixture_store(path: &Path) -> io::Result<ScheduleStore> {
 }
 
 pub fn start(path: Option<PathBuf>) -> Loaded {
+    start_with(path, fixture_store)
+}
+
+pub fn start_public(replay: Option<&Path>) -> Loaded {
+    let path = if let Some(replay) = replay {
+        Some(replay.join("schedule-test-profile"))
+    } else if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .map(|root| root.join("MPEI Lite GPUI").join("schedule"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|root| root.is_absolute())
+                    .map(|home| home.join(".local").join("share"))
+            })
+            .map(|root| root.join("mpei-lite-gpui").join("schedule"))
+    };
+    start_with(path, |path| Ok(ScheduleStore::new(path.to_path_buf())))
+}
+
+fn start_with(path: Option<PathBuf>, store_for: fn(&Path) -> io::Result<ScheduleStore>) -> Loaded {
     let Some(path) = path else {
         return (ScheduleProfile::default(), None, None);
     };
     let (ready, loaded) = sync_channel(0);
     let (save, pending) = channel();
     let worker = spawn(move || {
-        let store = match fixture_store(&path) {
+        let store = match store_for(&path) {
             Ok(store) => store,
             Err(error) => {
                 eprintln!("Synthetic profile disabled: {}", error.kind());

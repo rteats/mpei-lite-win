@@ -6,6 +6,7 @@ param(
     [string]$BaselineExecutable,
     [string]$UpdateSupervisor,
     [string]$UpdateCandidate,
+    [string]$ReleaseReplay,
     [string]$OutputDirectory = 'gpui-windows-evidence',
     [string]$Title = 'MPEI GPUI Feasibility',
     [ValidateRange(1, 25)][int]$Samples = 5,
@@ -299,9 +300,9 @@ function Save-Capture([IntPtr]$Hwnd, [string]$Path, [int[]]$ExpectedRgb, [int]$A
     } finally { $bitmap.Dispose() }
 }
 
-function Find-RehearsalWindow([string]$Installation) {
-    $expected = Join-Path $Installation 'schedule-fixture.exe'
-    foreach ($process in @(Get-Process -Name 'schedule-fixture' -ErrorAction SilentlyContinue)) {
+function Find-RehearsalWindow([string]$Installation, [string]$Exe = 'schedule-fixture.exe') {
+    $expected = Join-Path $Installation $Exe
+    foreach ($process in @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($Exe)) -ErrorAction SilentlyContinue)) {
         if ($process.Path -ne $expected) { continue }
         $window = [GpuiSmoke]::Find($process.Id, 'MPEI GPUI Schedule', '')
         if ($window -ne [IntPtr]::Zero) {
@@ -350,6 +351,122 @@ function Save-NativeFrame([IntPtr]$Window, [string]$Path) {
         finally { $graphics.Dispose() }
         $bitmap.Save($Path, [Drawing.Imaging.ImageFormat]::Png)
     } finally { $bitmap.Dispose() }
+}
+
+function Test-RestoredSchedulePaint([IntPtr]$Window) {
+    [void][GpuiSmoke]::DwmFlush()
+    $rect = [GpuiSmoke]::ScreenClient($Window)
+    $dpi = [GpuiSmoke]::GetDpiForWindow($Window)
+    $bit = [Drawing.Bitmap]::new(1, 1)
+    $graphics = [Drawing.Graphics]::FromImage($bit)
+    try {
+        foreach ($sample in @(@{ X = 165; Y = 253 }, @{ X = 178; Y = 286 })) {
+            $x = $rect.Left + [int]($sample.X * $dpi / 96)
+            $y = $rect.Top + [int]($sample.Y * $dpi / 96)
+            $graphics.CopyFromScreen($x, $y, 0, 0, $bit.Size)
+            if (!(Test-Pixel ($bit.GetPixel(0, 0)) @(36, 59, 85))) { return $false }
+        }
+        return $true
+    } finally { $graphics.Dispose(); $bit.Dispose() }
+}
+
+function Invoke-ReleaseUpdateReplay {
+    if (!$Schedule -or !$UpdateCandidate -or $UpdateSupervisor -or $BaselineExecutable) {
+        throw 'Supply the two actual GPUI executables and the offline release assets.'
+    }
+    $candidate = (Resolve-Path -LiteralPath $UpdateCandidate).ProviderPath
+    $feed = (Resolve-Path -LiteralPath $ReleaseReplay).ProviderPath
+    $originalHash = (Get-FileHash -LiteralPath $gpuiPath -Algorithm SHA256).Hash
+    $candidateHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash
+    if ($candidateHash -eq $originalHash) { throw 'Expected two distinct app builds.' }
+    if ([GpuiSmoke]::Find(0, $Title, '') -ne [IntPtr]::Zero) {
+        throw 'Close all other GPUI Schedule windows before the rehearsal.'
+    }
+    foreach ($case in @('invalid', 'signed', 'rollback', 'blocked')) {
+        $root = (New-Item -ItemType Directory -Path (Join-Path $scratch $case)).FullName
+        $program = Join-Path $root 'MPEI-Lite-Win.exe'
+        Copy-Item -LiteralPath $gpuiPath -Destination $program
+        $assets = Join-Path $root 'feed'
+        Copy-Item -LiteralPath $feed -Destination $assets -Recurse
+        if ($case -eq 'invalid') { [IO.File]::WriteAllText((Join-Path $assets 'update.json.sig'), 'invalid') }
+        if ($case -eq 'rollback') { [IO.File]::WriteAllText((Join-Path $assets 'abort-2026.12.07.2'), '') }
+        $trace = Join-Path $evidence "$case.trace"
+        $info = [Diagnostics.ProcessStartInfo]::new($program)
+        $info.Arguments = ('--mpei-update-test "{0}"' -f $assets)
+        $info.UseShellExecute = $false
+        $info.EnvironmentVariables['MPEI_GPUI_TRACE'] = $trace
+        $proc = [Diagnostics.Process]::Start($info)
+        $lock = $null
+        $replacement = $null
+        $hwnd = [IntPtr]::Zero
+        try {
+            $hwnd = Wait-Smoke $proc {
+                $window = [GpuiSmoke]::Find($proc.Id, $Title, '')
+                if ($window -ne [IntPtr]::Zero) { $window }
+            } 'Missing release Schedule window.'
+            [GpuiSmoke]::Place($hwnd, 800, 650)
+            [GpuiSmoke]::BringFront($hwnd, $proc.Id)
+            [GpuiSmoke]::NeutralCursor($hwnd)
+            if ($case -eq 'invalid') {
+                [void](Wait-Smoke $proc { @(Read-Trace $trace) -contains 'app-update unreadable' } 'Invalid signature was not rejected.')
+                if ((Get-FileHash -LiteralPath $program).Hash -ne $originalHash) { throw 'Unapproved image changed.' }
+                continue
+            }
+            [void](Wait-Smoke $proc { @(Read-Trace $trace) -contains 'app-update offered 2026.12.07.2' } 'The signed release was not offered.')
+            [GpuiSmoke]::Key($hwnd, 0x30)
+            [GpuiSmoke]::Key($hwnd, 0x31)
+            [void](Wait-Smoke $proc { @(Read-Trace $trace) -contains 'completion all true "01"' } 'Could not find the fixture group.')
+            [GpuiSmoke]::Key($hwnd, 0x0D)
+            [void](Wait-Smoke $proc { @(Read-Trace $trace) -contains 'public-week 701 2026-10-05 ready' } 'No selected timetable.')
+            [void](Wait-Smoke $proc { Test-RehearsalOffer $hwnd } 'Consent controls not visible.')
+            Save-NativeFrame $hwnd (Join-Path $evidence "$case-offer.png")
+            [GpuiSmoke]::Click($hwnd, 665, 108)
+            [GpuiSmoke]::NeutralCursor($hwnd)
+            [void](Wait-Smoke $proc { @(Read-Trace $trace) -contains 'app-update declined' } 'No explicit decline.')
+            if ((Get-FileHash -LiteralPath $program).Hash -ne $originalHash) { throw 'Declined image changed.' }
+            [GpuiSmoke]::ControlKey($hwnd, 0x55, $false)
+            [void](Wait-Smoke $proc {
+                @(Read-Trace $trace | Where-Object { $_ -eq 'app-update offered 2026.12.07.2' }).Count -eq 2
+            } 'No new verified offer after decline.')
+            [void](Wait-Smoke $proc { Test-RehearsalOffer $hwnd } 'Consent controls not repainted.')
+            if ($case -eq 'blocked') {
+                $lock = [IO.File]::Open($program, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            }
+            [GpuiSmoke]::Click($hwnd, 745, 108)
+            if (!$proc.WaitForExit(20000) -or $proc.ExitCode -ne 0) { throw 'The old app did not exit after handoff.' }
+            $restart = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $window = Find-RehearsalWindow $root 'MPEI-Lite-Win.exe'
+                if ($window) { break }
+                Start-Sleep -Milliseconds 50
+            } while ($restart.ElapsedMilliseconds -lt 25000)
+            if (!$window -or $window.ProcessId -eq $proc.Id) { throw 'No new Schedule process after consent.' }
+            $replacement = Get-Process -Id $window.ProcessId
+            $hwnd = $window.Handle
+            $expected = if ($case -eq 'signed') { $candidateHash } else { $originalHash }
+            $version = if ($case -eq 'signed') { '2026.12.07.2' } else { '2026.12.07.1' }
+            [void](Wait-Smoke $replacement { @(Read-Trace $trace) -contains "app-update window $version" } 'Wrong launched version.')
+            if ((Get-FileHash -LiteralPath $program).Hash -ne $expected) { throw 'Wrong installed executable after restart.' }
+            [void](Wait-Smoke $replacement { @(Read-Trace $trace) -contains 'public-week 701 2026-10-05 ready' } 'Timetable selection was not restored.')
+            [void](Wait-Smoke $replacement {
+                !(Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -like '.mpei-update-*' })
+            } 'Completed update stage was not cleaned.')
+            [GpuiSmoke]::Place($hwnd, 800, 650)
+            [GpuiSmoke]::BringFront($hwnd, $replacement.Id)
+            [void](Wait-Smoke $replacement { Test-RestoredSchedulePaint $hwnd } 'Restored timetable did not visibly paint.')
+            Save-NativeFrame $hwnd (Join-Path $evidence "$case-restarted.png")
+            "$case $version $expected"
+        } finally {
+            if ($lock) { $lock.Dispose() }
+            $live = if ($replacement) { $replacement } else { $proc }
+            if (!$live.HasExited) {
+                if ($hwnd -ne [IntPtr]::Zero) { [void][GpuiSmoke]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+                if (!$live.WaitForExit(5000)) { $live.Kill(); $live.WaitForExit() }
+            }
+            $proc.Dispose()
+            if ($replacement) { $replacement.Dispose() }
+        }
+    }
 }
 
 function Invoke-ScheduleUpdateRehearsal {
@@ -787,6 +904,10 @@ try {
             throw 'The standalone rehearsal accepts only the Schedule executable.'
         }
         Invoke-PortableSchedule
+        return
+    }
+    if ($ReleaseReplay) {
+        Invoke-ReleaseUpdateReplay
         return
     }
     if ($UpdateSupervisor -or $UpdateCandidate) {

@@ -3381,10 +3381,12 @@ dependencies = [
  "gpui",
  "mpei-core",
  "mpei-update-verify-proof",
+ "reqwest",
  "ring",
  "tempfile",
  "time",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

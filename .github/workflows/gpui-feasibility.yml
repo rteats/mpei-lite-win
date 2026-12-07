@@ -79,7 +79,7 @@ jobs:
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-schedule-linux
       - name: Drive public Schedule UI with recorded synthetic API replies
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/70-gpui-public-schedule'
+        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/70-gpui-public-schedule","experiment/72-gpui-release-update"]'), github.head_ref)
         run: >-
           bash experiments/gpui-smoke/smoke-linux.sh --wire
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
@@ -90,19 +90,19 @@ jobs:
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-profile-linux
       - name: Verify the cached timetable remains usable during refresh
-        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule"]'), github.head_ref)
+        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update"]'), github.head_ref)
         run: >-
           bash experiments/gpui-smoke/smoke-linux.sh --cache
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-cache-linux
       - name: Drive the disposable update demo under X11
-        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule"]'), github.head_ref)
+        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update"]'), github.head_ref)
         run: |
           cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
           bash experiments/gpui-smoke/smoke-update-linux.sh \
             experiments/gpui-smoke/target/release/mpei-gpui-updater gpui-evidence-update-linux
       - name: Rehearse signed in-app replacement with two actual Schedule builds
-        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule"]'), github.head_ref)
+        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update"]'), github.head_ref)
         run: |
           set -euo pipefail
           app=experiments/gpui-smoke/target/release/mpei-gpui-schedule
@@ -114,11 +114,29 @@ jobs:
             experiments/gpui-smoke/target/release/mpei-gpui-app-rehearsal \
             gpui-schedule-builds/old gpui-schedule-builds/new gpui-evidence-schedule-update-linux
       - name: Reopen the standalone Schedule from a clean Linux folder
-        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule"]'), github.head_ref)
+        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update"]'), github.head_ref)
         run: >-
           bash experiments/gpui-smoke/smoke-linux.sh --portable
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-portable-linux
+      - name: Install a signed update from the actual GPUI Schedule window under X11
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/72-gpui-release-update'
+        run: |
+          set -euo pipefail
+          umask 077
+          root=$(mktemp -d)
+          base=experiments/gpui-smoke
+          app=$base/target/release/mpei-gpui-schedule
+          cp "$app" "$root/fixture"
+          trap 'cp "$root/fixture" "$app"; rm -rf "$root"' EXIT
+          MPEI_GPUI_UPDATE_PUBLIC_KEY_HEX=$(python3 "$base/replay-release.py" keygen "$root/key.pem")
+          export MPEI_GPUI_UPDATE_PUBLIC_KEY_HEX
+          for seq in 1 2; do
+            MPEI_GPUI_RELEASE_VERSION="2026.12.07.$seq" cargo build --manifest-path "$base/Cargo.toml" --release --locked --features schedule-update-test --bin mpei-gpui-schedule
+            cp "$app" "$root/build-$seq"
+          done
+          python3 "$base/replay-release.py" offer "$root/key.pem" "$root/build-2" 2026.12.07.2 "$root/feed"
+          bash "$base/smoke-release-linux.sh" "$root/build-1" "$root/build-2" "$root/feed" gpui-release-update-linux
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -132,6 +150,7 @@ jobs:
             gpui-evidence-schedule-update-linux/
             gpui-evidence-portable-linux/
             gpui-evidence-wire-linux/
+            gpui-release-update-linux/
           if-no-files-found: warn
 
   windows:
@@ -180,7 +199,7 @@ jobs:
             --output gpui-performance-windows/windows-comparison.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Drive public Schedule UI with synthetic API replies on Windows
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/70-gpui-public-schedule'
+        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/70-gpui-public-schedule","experiment/72-gpui-release-update"]'), github.head_ref)
         shell: powershell
         run: |
           ./experiments/gpui-smoke/smoke-windows.ps1 `
@@ -188,7 +207,7 @@ jobs:
             -Schedule -WireSchedule -Samples 1 -NoScreenshots `
             -OutputDirectory gpui-evidence-wire-windows
       - name: Test proof and open the disposable updater window
-        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule"]'), github.head_ref)
+        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update"]'), github.head_ref)
         shell: powershell
         run: |
           cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
@@ -229,7 +248,7 @@ jobs:
               $app.Dispose()
           }
       - name: Rehearse signed in-app replacement on hosted Windows
-        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule"]'), github.head_ref)
+        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update"]'), github.head_ref)
         shell: powershell
         run: |
           $app = 'experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe'
@@ -261,14 +280,14 @@ jobs:
           python experiments/gpui-smoke/check_windows_gui.py gpui-schedule-builds/new.exe --output gpui-evidence-schedule-update-windows/new-gui-header.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Reopen the standalone Schedule from a clean Windows folder
-        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule"]'), github.head_ref)
+        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update"]'), github.head_ref)
         shell: powershell
         run: |
           ./experiments/gpui-smoke/smoke-windows.ps1 `
             -Executable experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe `
             -PortableSchedule -OutputDirectory gpui-evidence-portable-windows
       - name: Link the public Schedule executable without contacting the service
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/70-gpui-public-schedule'
+        if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/70-gpui-public-schedule","experiment/72-gpui-release-update"]'), github.head_ref)
         shell: powershell
         run: |
           $app = 'experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe'
@@ -280,6 +299,36 @@ jobs:
             Copy-Item gpui-fixture-schedule.exe $app -Force
             Remove-Item gpui-fixture-schedule.exe
           }
+      - name: Install, relaunch and roll back the signed GPUI Schedule release on Windows
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/72-gpui-release-update'
+        shell: powershell
+        run: |
+          $base = 'experiments/gpui-smoke'
+          $app = "$base/target/release/mpei-gpui-schedule.exe"
+          $root = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "mpei-update-proof-$([Guid]::NewGuid())")).FullName
+          $openssl = Join-Path $env:ProgramFiles 'Git/usr/bin/openssl.exe'
+          Copy-Item $app (Join-Path $root 'fixture.exe')
+          try {
+            $key = Join-Path $root 'test.pem'
+            $env:MPEI_GPUI_UPDATE_PUBLIC_KEY_HEX = python "$base/replay-release.py" --openssl "$openssl" keygen "$key"
+            if ($LASTEXITCODE -ne 0 -or $env:MPEI_GPUI_UPDATE_PUBLIC_KEY_HEX -notmatch '^[a-f0-9]{64}$') { throw 'Fixture key generation failed.' }
+            foreach ($seq in @(1, 2)) {
+              $env:MPEI_GPUI_RELEASE_VERSION = "2026.12.07.$seq"
+              cargo build --manifest-path "$base/Cargo.toml" --release --locked --features schedule-update-test --bin mpei-gpui-schedule
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Copy-Item $app (Join-Path $root "build-$seq.exe")
+            }
+            $new = Join-Path $root 'build-2.exe'
+            $feed = Join-Path $root 'feed'
+            python "$base/replay-release.py" --openssl "$openssl" offer "$key" "$new" 2026.12.07.2 "$feed"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & "./$base/smoke-windows.ps1" -Executable (Join-Path $root 'build-1.exe') -UpdateCandidate $new `
+              -ReleaseReplay $feed -Schedule -OutputDirectory gpui-release-update-windows
+          } finally {
+            Remove-Item Env:MPEI_GPUI_RELEASE_VERSION, Env:MPEI_GPUI_UPDATE_PUBLIC_KEY_HEX -ErrorAction SilentlyContinue
+            Copy-Item (Join-Path $root 'fixture.exe') $app -Force
+            Remove-Item -LiteralPath $root -Force -Recurse
+          }
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -290,6 +339,7 @@ jobs:
             gpui-evidence-schedule-update-windows/
             gpui-evidence-portable-windows/
             gpui-evidence-wire-windows/
+            gpui-release-update-windows/
             gpui-performance-windows/
             experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe
             experiments/gpui-smoke/target/release/mpei-gpui-smoke.exe
@@ -297,7 +347,7 @@ jobs:
 
   signal-update-demo:
     needs: [audit, linux, windows]
-    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule"]'), github.head_ref)
+    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update"]'), github.head_ref)
     permissions:
       pull-requests: write
     runs-on: ubuntu-24.04

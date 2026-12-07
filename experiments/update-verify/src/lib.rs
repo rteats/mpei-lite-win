@@ -1,9 +1,9 @@
-//! Isolated, byte-only verifier for synthetic updater experiments.
+//! Byte-only verifier shared by the updater and its isolated tests.
 use ring::{digest, signature};
 use serde::Deserialize;
 use time::{Date, Month};
 
-const MAX_MANIFEST: usize = 16 * 1024;
+pub const MAX_MANIFEST: usize = 16 * 1024;
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 const ASSET: &str = "MPEI-Lite-Win.exe";
 const PLATFORM: &str = "windows-x64";
@@ -27,6 +27,33 @@ pub enum VerifyError {
 pub struct VerifiedUpdate {
     version: String,
     commit: [u8; 20],
+}
+
+#[derive(Debug)]
+pub struct VerifiedManifest {
+    update: VerifiedUpdate,
+    size: usize,
+    digest: [u8; 32],
+}
+
+impl VerifiedManifest {
+    pub fn version(&self) -> &str {
+        self.update.version()
+    }
+
+    pub const fn payload_size(&self) -> usize {
+        self.size
+    }
+
+    pub fn verify_payload(&self, payload: &[u8]) -> Result<(), VerifyError> {
+        if payload.len() != self.size {
+            return Err(VerifyError::PayloadSize);
+        }
+        if digest::digest(&digest::SHA256, payload).as_ref() != self.digest {
+            return Err(VerifyError::WrongDigest);
+        }
+        Ok(())
+    }
 }
 
 impl VerifiedUpdate {
@@ -62,6 +89,24 @@ pub fn verify_candidate(
     detached_signature: &[u8],
     payload: &[u8],
 ) -> Result<VerifiedUpdate, VerifyError> {
+    let offer = verify_manifest(
+        installed_version,
+        trusted_public_key,
+        manifest_bytes,
+        detached_signature,
+    )?;
+    offer.verify_payload(payload)?;
+    Ok(offer.update)
+}
+
+/// Reject bad signatures, unrelated assets and stale versions before asking
+/// the network for an executable. A signed size bounds the download.
+pub fn verify_manifest(
+    installed_version: &str,
+    trusted_public_key: &[u8],
+    manifest_bytes: &[u8],
+    detached_signature: &[u8],
+) -> Result<VerifiedManifest, VerifyError> {
     if manifest_bytes.is_empty() || manifest_bytes.len() > MAX_MANIFEST {
         return Err(VerifyError::ManifestSize);
     }
@@ -86,15 +131,16 @@ pub fn verify_candidate(
     }
     let commit = hex::<20>(&manifest.commit).ok_or(VerifyError::InvalidCommit)?;
     let expected = hex::<32>(&manifest.sha256).ok_or(VerifyError::InvalidDigest)?;
-    if payload.is_empty() || payload.len() > MAX_PAYLOAD || payload.len() as u64 != manifest.size {
+    if manifest.size == 0 || manifest.size > MAX_PAYLOAD as u64 {
         return Err(VerifyError::PayloadSize);
     }
-    if digest::digest(&digest::SHA256, payload).as_ref() != expected {
-        return Err(VerifyError::WrongDigest);
-    }
-    Ok(VerifiedUpdate {
-        version: manifest.version,
-        commit,
+    Ok(VerifiedManifest {
+        update: VerifiedUpdate {
+            version: manifest.version,
+            commit,
+        },
+        size: manifest.size as usize,
+        digest: expected,
     })
 }
 
