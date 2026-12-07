@@ -41,3 +41,28 @@ on Linux and hosted Windows and posts an exact-head marker to the draft
 after the proof checks. The marker is only a wake hint; the applicable
 workspace CI must be checked separately. Neither the local proof nor
 hosted CI tests replacement, release trust, or Windows 10/11 client UX.
+
+## Recovery proof (#31)
+
+The transaction takes the same signed offer and checks it every time. It
+creates a fresh private temporary directory with fixed fixture-only names;
+callers cannot pass an installation path.
+
+```text
+authenticate offer → stage exact bytes → retain checked old backup
+    → promote staged fixture → compare installed bytes → clean up backup
+```
+
+Retry the same offer after a cut following staging, backup, or promotion.
+Either the known old bytes or the authenticated new bytes remain available;
+the backup is not removed before the new fixture can be read back. Invalid
+offers cannot enter any replacement checkpoint. The Windows-only test holds
+an actual open handle that denies delete sharing, checks the failed rename
+preserves both old copies, then releases it and retries. The synthetic
+counterpart of an unrelated file remains unchanged.
+
+The process-injected cuts test observable operation boundaries, not sudden
+power loss, directory metadata durability, concurrent updaters, or a full
+process restart protocol. The test owns its directory for the whole run;
+nothing is staged at a live install location. Startup recovery, UI and
+protected signing keys remain separate.

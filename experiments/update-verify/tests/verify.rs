@@ -194,3 +194,85 @@ fn candidate_cannot_authorize_truncated_or_changed_payload_bytes() {
         Err(VerifyError::WrongDigest)
     );
 }
+
+#[test]
+fn interruption_at_each_checkpoint_leaves_a_good_copy_and_retry_converges() {
+    use mpei_update_verify_proof::recovery::{Checkpoint, Fixture as Disk, Offer, RecoveryError};
+    use std::io;
+    const OLD: &[u8] = b"previous synthetic installed payload";
+    let f = Fixture::new();
+    let m = f.bytes();
+    let sig = f.sign(&m);
+    let key = f.key.public_key();
+    let offer = || Offer {
+        installed_version: INSTALLED,
+        public_key: key.as_ref(),
+        manifest: &m,
+        signature: &sig,
+        payload: PAYLOAD,
+    };
+    for cut in [
+        Checkpoint::Staged,
+        Checkpoint::BackedUp,
+        Checkpoint::Promoted,
+    ] {
+        let mut disk = Disk::new(OLD).unwrap();
+        assert_eq!(
+            disk.replace(offer(), |step| if step == cut {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }),
+            Err(RecoveryError::Io(io::ErrorKind::Interrupted))
+        );
+        let current = disk.installed().unwrap();
+        assert!(
+            current.as_deref() == Some(OLD)
+                || current.as_deref() == Some(PAYLOAD)
+                || disk.backup().unwrap().as_deref() == Some(OLD)
+        );
+        disk.replace(offer(), |_| Ok(())).unwrap();
+        assert_eq!(disk.installed().unwrap().as_deref(), Some(PAYLOAD));
+        assert_eq!(disk.backup().unwrap(), None);
+        disk.replace(offer(), |_| Ok(())).unwrap();
+        assert_eq!(disk.installed().unwrap().as_deref(), Some(PAYLOAD));
+    }
+}
+
+#[test]
+fn rejected_offers_never_touch_the_simulated_installation() {
+    use mpei_update_verify_proof::recovery::{Fixture as Disk, Offer, RecoveryError};
+    const OLD: &[u8] = b"previous synthetic installed payload";
+    let f = Fixture::new();
+    let m = f.bytes();
+    let sig = f.sign(&m);
+    let key = f.key.public_key();
+    let mut disk = Disk::new(OLD).unwrap();
+    let denied = [
+        (INSTALLED, &[][..], PAYLOAD, VerifyError::UntrustedSignature),
+        (OFFER, sig.as_slice(), PAYLOAD, VerifyError::NotNewer),
+        (
+            INSTALLED,
+            sig.as_slice(),
+            &PAYLOAD[..3],
+            VerifyError::PayloadSize,
+        ),
+    ];
+    for (installed_version, signature, payload, expected) in denied {
+        assert_eq!(
+            disk.replace(
+                Offer {
+                    installed_version,
+                    public_key: key.as_ref(),
+                    manifest: &m,
+                    signature,
+                    payload
+                },
+                |_| panic!("untrusted offer reached replacement"),
+            ),
+            Err(RecoveryError::Authorization(expected))
+        );
+        assert_eq!(disk.installed().unwrap().as_deref(), Some(OLD));
+        assert_eq!(disk.backup().unwrap(), None);
+    }
+}
