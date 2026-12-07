@@ -202,16 +202,22 @@ experiments/gpui-smoke/target/release/mpei-gpui-updater
 ```
 
 Check for an offer, then choose **Позже** to leave the synthetic installation
-unchanged or **Обновить** to apply the authenticated fixture. The displayed
-version changes only after the worker finishes and the bytes in the disposable
-directory match. Closing and re-opening starts a new old-version demo; no
-executable is replaced or relaunched. `--unsigned` and `--none` demonstrate
-rejection and lack of an offer. The ephemeral signing key is fixture-only.
-Verification and worker I/O run off the UI thread; the #36 worker source is
-reused without changes. This demo drives the worker on a background thread;
-the worker's separate process and interruption behavior are covered by #36.
+unchanged or **Обновить** to apply the authenticated fixture. Two tiny programs
+with distinct compiled versions are embedded at build time. The old one runs
+while the offer is displayed. The sealed worker verifies the staged bytes, then
+the demo waits for the old process to exit before promoting into its own
+temporary executable path. The current version changes only after the new
+process itself reports the expected version. `--failed-relaunch` exercises a
+new process that fails at startup; the controller restores and checks the old
+copy once. `--unsigned` and `--none` demonstrate rejection and lack of an offer.
+
+Closing the demo removes its temporary files, and re-opening starts a new
+old-version rehearsal. The fixture accepts no launch paths, commands, real
+files, feed or credentials. Existing proof tests establish the worker's
+independent-process recovery; the demo invokes that same worker logic off the
+UI thread. This is not a power-loss test or a test of a real Windows install.
 
 On Linux, `smoke-update-linux.sh <binary> <evidence-directory>` drives actual
-keyboard and mouse input, confirms a stale result is ignored and captures the
-six rendered states. Hosted Windows checks start and close this window and
-exercise the proof tests; they are not production hardware validation.
+keyboard and mouse input, confirms a stale result is ignored, validates the
+old-exit → replacement → new-launch sequence and captures the rollback state.
+Hosted Windows runs both genuine process tests and a GPUI startup/close smoke.

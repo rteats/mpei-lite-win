@@ -3,26 +3,23 @@ use gpui::{
     App, Application, Bounds, Context, FocusHandle, KeyDownEvent, TitlebarOptions, Window,
     WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
-use mpei_update_verify_proof::{
-    consent::{Flow, OfferId, RawOffer, Status},
-    worker,
-};
+use mpei_update_verify_proof::consent::{Flow, OfferId, RawOffer, Status};
 use ring::{
     digest, rand,
     signature::{Ed25519KeyPair, KeyPair},
 };
 use std::{fmt::Write as _, sync::Arc, time::Duration};
 
-const OLD: &str = "2026.12.07.1";
-const NEW: &str = "2026.12.07.2";
-const OLD_BYTES: &[u8] = b"synthetic installed build 2026.12.07.1";
-const NEW_BYTES: &[u8] = b"synthetic installed build 2026.12.07.2";
+#[path = "updater/specimen.rs"]
+mod specimen;
+use specimen::{NEW, NEW_BYTES, OLD, Restart, Trial};
 
 #[derive(Clone, Copy)]
 enum Scenario {
     Signed,
     Unsigned,
     Unavailable,
+    FailedRelaunch,
 }
 
 impl Scenario {
@@ -52,22 +49,12 @@ impl Scenario {
     }
 }
 
-/// Validate the bytes on disk; a returned worker status alone is not success.
-fn apply_fixture(mut flow: Flow, id: OfferId) -> bool {
-    let Ok(fixture) = flow.stage(&id, OLD_BYTES) else {
-        return false;
-    };
-    eprintln!("staged {OLD}");
-    worker::resume(fixture.directory(), &fixture.seal(), |_| Ok(())).is_ok()
-        && std::fs::read(fixture.directory().join("installed.fixture"))
-            .is_ok_and(|bytes| bytes == NEW_BYTES)
-}
-
 struct Demo {
     focus: FocusHandle,
     key: Arc<Ed25519KeyPair>,
     scenario: Scenario,
     flow: Option<Flow>,
+    trial: Option<Trial>,
     request_count: usize,
     installed: &'static str,
     notice: &'static str,
@@ -145,21 +132,36 @@ impl Demo {
             self.flow = Some(flow);
             return;
         }
-        self.notice = "Применение тестовой сборки…";
-        let result = cx
-            .background_executor()
-            .spawn(async move { apply_fixture(flow, id) });
+        let Some(mut trial) = self.trial.take() else {
+            self.flow = Some(flow);
+            return;
+        };
+        let fail = matches!(self.scenario, Scenario::FailedRelaunch);
+        self.notice = "Перезапуск тестовой сборки…";
+        let result = cx.background_executor().spawn(async move {
+            let restarted = trial.apply(flow, id, fail);
+            (trial, restarted)
+        });
         cx.spawn(async move |this, cx| {
-            let applied = result.await;
+            let (trial, restarted) = result.await;
             let _ = this.update(cx, |this, cx| {
-                if applied {
-                    eprintln!("verified fixture {NEW}");
-                    this.installed = NEW;
-                    this.notice = "Тестовая сборка обновлена.";
-                    eprintln!("installed {NEW}");
-                } else {
-                    this.notice = "Не удалось обновить тестовую сборку.";
+                match restarted {
+                    Ok(Restart::Installed) => {
+                        eprintln!("verified fixture {NEW}");
+                        this.installed = NEW;
+                        this.notice = "Тестовая сборка обновлена и запущена.";
+                        eprintln!("installed {NEW}");
+                    }
+                    Ok(Restart::Restored) => {
+                        this.notice = "Новая сборка не запустилась. Восстановлена прежняя версия.";
+                        eprintln!("launch failed {OLD}");
+                    }
+                    Err(error) => {
+                        this.notice = "Не удалось перезапустить тестовую сборку.";
+                        eprintln!("restart error: {error}");
+                    }
                 }
+                this.trial = Some(trial);
                 this.flow = Some(this.make_flow());
                 cx.notify();
             });
@@ -287,9 +289,11 @@ fn main() {
     let scenario = match std::env::args().nth(1).as_deref() {
         Some("--unsigned") => Scenario::Unsigned,
         Some("--none") => Scenario::Unavailable,
+        Some("--failed-relaunch") => Scenario::FailedRelaunch,
         None => Scenario::Signed,
         _ => return,
     };
+    let trial = Trial::start().expect("launch the embedded old specimen");
     let random = rand::SystemRandom::new();
     let fixture_key =
         Ed25519KeyPair::generate_pkcs8(&random).expect("create ephemeral fixture key");
@@ -321,6 +325,7 @@ fn main() {
                         key,
                         scenario,
                         flow: None,
+                        trial: Some(trial),
                         request_count: 0,
                         installed: OLD,
                         notice: "",
