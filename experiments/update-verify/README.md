@@ -86,3 +86,20 @@ verify that corrupt or unrelated evidence leaves the old bytes and recovery
 copies unchanged. No real app is launched, and no caller supplies an
 installation path. Process exit is not spontaneous power loss; directory
 metadata durability and competing processes are still outside this proof.
+
+## Consent gate (#35)
+
+A fresh check carries an opaque identity, the expected installed version,
+and the independent fixture trust key. A pure worker verification step
+produces a result that can change the view only while that same check is
+pending. The visible offer owns its exact checked bytes. A new check or
+cancellation invalidates the displayed offer and approval; callbacks from
+other check instances do not match.
+
+No check creates files. The caller must explicitly approve the displayed
+offer identity, and only then may a worker consume that one approval to
+create a disposable fixture. The existing worker verifies the bundle
+again. Consumption cannot be repeated. The probe exercises a delayed
+out-of-order completion, independent check identity, invalid signature,
+decline/cancellation, superseded approval and staging of the approved
+fixture. There is no UI or live service in this crate.
