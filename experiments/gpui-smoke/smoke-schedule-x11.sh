@@ -105,11 +105,21 @@ run_search_scenario() {
     wait_for "returning to search retains highlighted target and Up selects the first" trace_line 'target group ТЕСТ-01'
 }
 
+clipboard_matches() {
+    timeout 2s xclip -selection clipboard -out -target UTF8_STRING >"$scratch/clipboard.txt" &&
+        cmp -s "$1" "$scratch/clipboard.txt"
+}
+
 run_schedule_scenario() {
     local current=2026-10-05 next=2026-10-12 previous=2026-09-28
     wait_for "compact layout" schedule_render '800 740 compact'
     run_search_scenario
     wait_for "fixed Moscow week" schedule_state "schedule $current none closed"
+    printf %s 'synthetic-clipboard-sentinel' >"$scratch/expected-clipboard.txt"
+    xclip -selection clipboard -in <"$scratch/expected-clipboard.txt"
+    xdotool key --clearmodifiers ctrl+c
+    sleep 0.12
+    wait_for "empty timetable selection leaves native clipboard unchanged" clipboard_matches "$scratch/expected-clipboard.txt"
     # Pixel coordinates are in the client. Check the visible late, off-slot
     # and Sunday cells, empty center grid, and the current-day column header.
     wait_for "weekly grid and current day pixels" schedule_frame 01-initial 800 740 \
@@ -146,6 +156,12 @@ run_schedule_scenario() {
     wait_for "off-slot detail opens" schedule_state "schedule $current 1:09:05 Вне сетки"
     wait_for "off-slot selection and detail panel pixels" schedule_frame 04-off-slot 800 740 \
         96,218,245d67 24,603,182338
+    {
+        printf '%s\r\n' 'Вне сетки' '' '2026-10-05' 'Время: 09:05–10:10 (МСК)' 'Тип: пр' 'Аудитория: Т-102'
+        printf %s 'Группы: ТЕСТ-01'
+    } >"$scratch/expected-clipboard.txt"
+    xdotool key --clearmodifiers ctrl+c
+    wait_for "single lesson exact native clipboard text" clipboard_matches "$scratch/expected-clipboard.txt"
 
     xdotool key --clearmodifiers Down
     wait_for "Down selects the late lesson period" schedule_state "schedule $current 1:20:30 closed"
@@ -155,6 +171,24 @@ run_schedule_scenario() {
         186,555,245d67 24,603,182338 600,655,245d67 600,690,293950
     schedule_click 132 697
     wait_for "second lesson is independently accessible" schedule_state "schedule $current 1:20:30 Эксперимент"
+    {
+        printf '%s\r\n' 'Алгебра' '' '2026-10-05' 'Время: 20:30–21:55 (МСК)' 'Тип: лек' \
+            'Преподаватель: Учебный преподаватель 1' 'Аудитория: Т-101' 'Группы: ТЕСТ-01' '' '──────────' '' \
+            'Эксперимент' '' '2026-10-05' 'Время: 20:30–21:55 (МСК)' 'Тип: лб' \
+            'Преподаватель: Учебный преподаватель 2' 'Аудитория: Т-206'
+        printf %s 'Группы: ТЕСТ-01, Подгруппа 2'
+    } >"$scratch/expected-clipboard.txt"
+    xdotool key --clearmodifiers ctrl+c
+    wait_for "both lessons reach the native clipboard even with second detail open" clipboard_matches "$scratch/expected-clipboard.txt"
+    cp -- "$scratch/clipboard.txt" "$out/schedule-copy-grouped.txt"
+    wait_for "copy preserves the open lesson" schedule_state "schedule $current 1:20:30 Эксперимент"
+    xdotool key --clearmodifiers ctrl+f ctrl+a
+    xdotool type --clearmodifiers 'T-206'
+    printf %s 'T-206' >"$scratch/expected-clipboard.txt"
+    xdotool key --clearmodifiers ctrl+a ctrl+c
+    wait_for "search input keeps its native copy behavior" clipboard_matches "$scratch/expected-clipboard.txt"
+    xdotool key --clearmodifiers Escape
+    wait_for "returning from search still shows the same lesson" schedule_state "schedule $current 1:20:30 Эксперимент"
     # The frame must show the compact panel ending above the bottom edge.
     # This caught the groups line being clipped after opening the second lesson.
     wait_for "second lesson details fit in the compact client" schedule_frame 06-lesson 800 740 \

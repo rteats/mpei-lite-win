@@ -31,6 +31,9 @@ else
     rm -f -- "$out"/{01-initial,02-clicked,03-keyboard,04-resized,04-bars,05-bars-clicked,06-mail,07-schedule-return,08-mail-reverse,09-schedule-direct,10-mail-direct,11-bars-mouse,12-schedule-restored,13-resized,14-compact-again,last-frame-on-failure}.png
 fi
 
+if [[ ${mode[0]:-} == --schedule ]]; then
+    command -v xclip >/dev/null || { echo "Missing command: xclip" >&2; exit 1; }
+fi
 for command in xdotool xdpyinfo import identify convert vulkaninfo timeout; do
     command -v "$command" >/dev/null || { echo "Missing command: $command" >&2; exit 1; }
 done

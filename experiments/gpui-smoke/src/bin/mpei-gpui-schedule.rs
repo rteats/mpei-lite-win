@@ -1,6 +1,8 @@
 //! Isolated, synthetic GPUI timetable. No production service or storage adapter.
 #[path = "../schedule/calendar.rs"]
 mod calendar;
+#[path = "../schedule/clipboard.rs"]
+mod clipboard;
 #[path = "../schedule/input.rs"]
 mod input;
 #[path = "../schedule/model.rs"]
@@ -150,6 +152,21 @@ impl Timetable {
                 && let Some(target) = self.search.selected_result()
             {
                 self.toggle_favorite(target, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "c"
+                && !mods.shift
+                && self.active == 0
+                && !self.search_open
+                && self.calendar.is_none()
+            {
+                if let Some(slot) = self.schedule.selected
+                    && let Some(day) = self.schedule.week().snapshot.days.get(slot.1)
+                    && let Some(text) = clipboard::slot_text(day.date, self.schedule.lessons(slot))
+                {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
                 cx.stop_propagation();
                 return;
             }
