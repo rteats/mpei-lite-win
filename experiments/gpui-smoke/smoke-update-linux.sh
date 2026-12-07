@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Synthetic updater window only. Output contains no user data.
+set -euo pipefail
+[[ $# == 2 && -x "$1" ]] || exit 2
+if [[ -z ${DISPLAY:-} ]]; then
+    exec xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' "$0" "$@"
+fi
+app=$(realpath "$1")
+mkdir -p "$2"
+out=$(realpath "$2")
+unset WAYLAND_DISPLAY WAYLAND_SOCKET
+export XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 LC_ALL=C.UTF-8
+if [[ -z ${VK_DRIVER_FILES:-} ]]; then
+    # Debian and Ubuntu package lavapipe under different JSON filenames.
+    shopt -s nullglob
+    icds=(/usr/share/vulkan/icd.d/lvp_icd*.json /etc/vulkan/icd.d/lvp_icd*.json)
+    [[ ${#icds[@]} -gt 0 ]] || { echo "Install the Mesa lavapipe Vulkan ICD." >&2; exit 1; }
+    export VK_DRIVER_FILES="${icds[0]}"
+fi
+current=
+pid=
+scratch=$(mktemp -d)
+cleanup() {
+    if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+await_state() {
+    for ((attempt=0; attempt<100; attempt++)); do
+        if grep -Fqx "$1" "$current"; then return; fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.05
+    done
+    cat "$current" >&2
+    echo "Missing updater state: $1" >&2
+    exit 1
+}
+start() {
+    current="$out/$1.log"
+    shift
+    TMPDIR="$scratch" "$app" "$@" > "$current" 2>&1 &
+    pid=$!
+    wid=
+    for ((attempt=0; attempt<160; attempt++)); do
+        if ! kill -0 "$pid" 2>/dev/null; then break; fi
+        if wid=$(xdotool search --onlyvisible --pid "$pid" --name '^MPEI Update Fixture$' | head -n1) &&
+            [[ -n $wid ]]; then
+            break
+        fi
+        sleep 0.05
+    done
+    if [[ -z $wid ]]; then
+        cat "$current" >&2
+        echo 'Updater window did not appear' >&2
+        exit 1
+    fi
+    xdotool windowfocus --sync "$wid"
+    await_state 'ready 2026.12.07.1'
+}
+frame() {
+    local path="$out/$1.png" expected=${2:-hidden} color
+    # Startup title and state can be reported before the renderer presents.
+    sleep 0.1
+    for ((attempt=0; attempt<60; attempt++)); do
+        if import -window "$wid" "$path" &&
+            [[ $(identify -format '%k' "$path") -gt 100 ]]; then
+            color=$(convert "$path" -depth 8 -format '%[hex:p{192,267}]' info:)
+            if [[ $expected == offered && $color == 12665E ]] ||
+                [[ $expected == hidden && $color != 12665E ]]; then
+                return
+            fi
+        fi
+        sleep 0.08
+    done
+    echo "No rendered updater frame: $1" >&2
+    return 1
+}
+assert_no_stage() {
+    if grep -q '^staged ' "$current" || compgen -G "$scratch/mpei-worker-proof-*" >/dev/null; then
+        echo 'A fixture was staged without consent' >&2
+        exit 1
+    fi
+}
+click() { xdotool mousemove --window "$wid" "$1" "$2" click 1; }
+stop() {
+    xdotool key Escape
+    for ((attempt=0; attempt<100; attempt++)); do
+        if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; pid=; return; fi
+        sleep 0.05
+    done
+    echo 'Fixture window did not close' >&2
+    exit 1
+}
+start accepted
+frame 01-ready
+xdotool key c
+await_state 'checking 1'
+xdotool key h
+await_state 'responsive'
+await_state 'offered 2026.12.07.2'
+frame 02-offer offered
+assert_no_stage
+click 67 284
+await_state 'declined 2026.12.07.1'
+assert_no_stage
+frame 03-declined
+xdotool key c c
+await_state 'checking 3'
+await_state 'stale ignored'
+await_state 'offered 2026.12.07.2'
+click 173 284
+await_state 'verified fixture 2026.12.07.2'
+await_state 'installed 2026.12.07.2'
+[[ $(grep -c '^staged ' "$current") == 1 ]]
+frame 04-applied
+stop
+start rejected --unsigned
+xdotool key c
+await_state 'rejected'
+if grep -q '^offered ' "$current"; then echo 'Unsigned fixture exposed an update' >&2; exit 1; fi
+assert_no_stage
+frame 05-rejected
+stop
+start unavailable --none
+xdotool key c
+await_state 'unavailable'
+frame 06-unavailable
+stop
+echo 'Linux GPUI updater passed real input, consent and verified disposable replacement.'

@@ -60,6 +60,12 @@ jobs:
           bash experiments/gpui-smoke/smoke-linux.sh --profile
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-profile-linux
+      - name: Drive the disposable update demo under X11
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/39-update-window'
+        run: |
+          cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
+          bash experiments/gpui-smoke/smoke-update-linux.sh \
+            experiments/gpui-smoke/target/release/mpei-gpui-updater gpui-evidence-update-linux
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -68,6 +74,7 @@ jobs:
             gpui-evidence-linux/
             gpui-evidence-schedule-linux/
             gpui-evidence-profile-linux/
+            gpui-evidence-update-linux/
           if-no-files-found: warn
 
   windows:
@@ -99,6 +106,40 @@ jobs:
             -Executable experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe `
             -Schedule -Samples 1 -NoScreenshots `
             -OutputDirectory gpui-evidence-schedule-windows
+      - name: Test proof and open the disposable updater window
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/39-update-window'
+        shell: powershell
+        run: |
+          cargo test --manifest-path experiments/update-verify/Cargo.toml --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Resolve-Path experiments/gpui-smoke/target/release/mpei-gpui-updater.exe
+          $log = Join-Path (Resolve-Path gpui-evidence-windows) 'update-fixture.log'
+          $start = [Diagnostics.ProcessStartInfo]::new($exe.Path)
+          $start.UseShellExecute = $false
+          $start.WorkingDirectory = Split-Path -Parent $exe.Path
+          $start.RedirectStandardError = $true
+          $app = [Diagnostics.Process]::Start($start)
+          $stderr = $app.StandardError.ReadToEndAsync()
+          try {
+              $deadline = [DateTime]::UtcNow.AddSeconds(20)
+              do {
+                  Start-Sleep -Milliseconds 100
+                  $app.Refresh()
+                  if ($app.HasExited) { throw 'Synthetic updater exited at startup.' }
+                  $visible = $app.MainWindowHandle -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq 'MPEI Update Fixture'
+              } until ($visible -or [DateTime]::UtcNow -gt $deadline)
+              if (!$visible) { throw 'Synthetic updater window did not appear.' }
+              if (!$app.CloseMainWindow()) { throw 'Could not post WM_CLOSE to the updater window.' }
+              if (!$app.WaitForExit(5000)) { throw 'Synthetic updater did not exit after WM_CLOSE.' }
+              if ($app.ExitCode -ne 0) { throw "Synthetic updater exited with code $($app.ExitCode)." }
+              if ($stderr.GetAwaiter().GetResult() -notmatch '(?m)^ready 2026\.12\.07\.1\r?$') {
+                  throw 'Synthetic updater did not reach ready state.'
+              }
+          } finally {
+              if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+              [IO.File]::WriteAllText($log, $stderr.GetAwaiter().GetResult())
+              $app.Dispose()
+          }
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -109,3 +150,23 @@ jobs:
             experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe
             experiments/gpui-smoke/target/release/mpei-gpui-smoke.exe
           if-no-files-found: warn
+
+  signal-update-demo:
+    needs: [audit, linux, windows]
+    if: always() && !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'experiment/39-update-window'
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Signal exact-head verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          VERIFY_RESULT: ${{ needs.audit.result == 'success' && needs.linux.result == 'success' && needs.windows.result == 'success' && 'success' || 'failure' }}
+        run: |
+          set -euo pipefail
+          [[ $PR =~ ^[0-9]+$ && $HEAD_SHA =~ ^[0-9a-f]{40}$ ]]
+          gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            -f "body=DOT_CI_READY_V1 head=$HEAD_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT verify=$VERIFY_RESULT"

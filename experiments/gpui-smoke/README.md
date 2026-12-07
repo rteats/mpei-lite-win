@@ -1,9 +1,9 @@
 # Isolated GPUI experiments
 
-This independent Cargo workspace builds two synthetic apps. The original issue
+This independent Cargo workspace builds synthetic apps. The original issue
 #18 counter and keyboard probe uses no MPEI core code at runtime. The issue #20
-Schedule experiment reuses the portable core for its embedded timetable; neither
-app opens a BARS/browser session, uses production files, or changes the Windows
+Schedule experiment reuses the portable core for its embedded timetable; no
+fixture opens a BARS/browser session, uses production files, or changes the Windows
 release.
 See [ADR 0009](../../docs/adr/0009-gpui-shared-presentation.md). Production work
 waits for #5 acceptance and review of this evidence.
@@ -191,3 +191,27 @@ serializes profile snapshots in UI order. Never test with real data.
 bash experiments/gpui-smoke/smoke-linux.sh --profile \
   experiments/gpui-smoke/target/release/mpei-gpui-schedule gpui-evidence-profile-linux
 ```
+
+## Disposable update window (#39)
+
+Build and open the standalone test window (not the installed app):
+
+```sh
+cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked --bin mpei-gpui-updater
+experiments/gpui-smoke/target/release/mpei-gpui-updater
+```
+
+Check for an offer, then choose **Позже** to leave the synthetic installation
+unchanged or **Обновить** to apply the authenticated fixture. The displayed
+version changes only after the worker finishes and the bytes in the disposable
+directory match. Closing and re-opening starts a new old-version demo; no
+executable is replaced or relaunched. `--unsigned` and `--none` demonstrate
+rejection and lack of an offer. The ephemeral signing key is fixture-only.
+Verification and worker I/O run off the UI thread; the #36 worker source is
+reused without changes. This demo drives the worker on a background thread;
+the worker's separate process and interruption behavior are covered by #36.
+
+On Linux, `smoke-update-linux.sh <binary> <evidence-directory>` drives actual
+keyboard and mouse input, confirms a stale result is ignored and captures the
+six rendered states. Hosted Windows checks start and close this window and
+exercise the proof tests; they are not production hardware validation.

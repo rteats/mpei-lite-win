@@ -152,7 +152,7 @@ run_schedule_scenario() {
     xdotool key --clearmodifiers Return
     wait_for "keyboard selects the late multi-lesson slot" schedule_state "schedule $current 1:20:30 list:2 active:1"
     wait_for "multi-lesson slot and list pixels" schedule_frame 05-slot-list 800 740 \
-        186,555,245d67 24,603,182338
+        186,555,245d67 24,603,182338 600,655,245d67 600,690,293950
     schedule_click 132 697
     wait_for "second lesson is independently accessible" schedule_state "schedule $current 1:20:30 Эксперимент"
     # The frame must show the compact panel ending above the bottom edge.

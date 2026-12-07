@@ -3380,6 +3380,19 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "mpei-core",
+ "mpei-update-verify-proof",
+ "ring",
+ "time",
+]
+
+[[package]]
+name = "mpei-update-verify-proof"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
  "time",
 ]
 
