@@ -110,6 +110,10 @@ clipboard_matches() {
         cmp -s "$1" "$scratch/clipboard.txt"
 }
 
+latest_schedule_target() {
+    [[ $(grep '^target ' "$MPEI_GPUI_TRACE" | tail -n 1) == "target $1" ]]
+}
+
 run_schedule_scenario() {
     local current=2026-10-05 next=2026-10-12 previous=2026-09-28
     wait_for "compact layout" schedule_render '800 740 compact'
@@ -156,6 +160,9 @@ run_schedule_scenario() {
     wait_for "off-slot detail opens" schedule_state "schedule $current 1:09:05 Вне сетки"
     wait_for "off-slot selection and detail panel pixels" schedule_frame 04-off-slot 800 740 \
         96,218,245d67 24,603,182338
+    schedule_click 95 682
+    schedule_click 475 682
+    wait_for "unmatched room and missing lecturer leave the lesson open" schedule_state "schedule $current 1:09:05 Вне сетки"
     {
         printf '%s\r\n' 'Вне сетки' '' '2026-10-05' 'Время: 09:05–10:10 (МСК)' 'Тип: пр' 'Аудитория: Т-102'
         printf %s 'Группы: ТЕСТ-01'
@@ -263,6 +270,37 @@ run_schedule_scenario() {
     wait_for "mouse confirms the chosen date" schedule_state 'schedule 2026-10-26 none closed'
     xdotool key --clearmodifiers Home
     wait_for "Today works after mouse confirmation" schedule_state "schedule $current none closed"
+
+    xdotool key --clearmodifiers Down Down Return Down Return
+    wait_for "related links are in the second grouped lesson" schedule_state "schedule $current 1:20:30 Эксперимент"
+    wait_for "second grouped lesson is painted before activating a related link" schedule_frame related-compact 800 740 \
+        186,555,245d67 24,603,182338 89,689,9acaec 424,689,9acaec
+    schedule_click 95 682
+    wait_for "clicking the room opens its typed schedule" grep -Fxq 'target auditorium Т-206'         "$MPEI_GPUI_TRACE"
+    wait_for "room opens on the origin week" schedule_state "schedule $current none closed"
+    xdotool key --clearmodifiers Down Return
+    wait_for "destination room shows its synthetic lesson" schedule_state "schedule $current 2:13:45 Стендовые измерения"
+
+    xdotool key --clearmodifiers ctrl+f ctrl+a
+    xdotool type --clearmodifiers 'TECT'
+    wait_for "group search can reopen the source timetable" search_state 'schedule open group ready "TECT" [ТЕСТ-01|ТЕСТ-02]'
+    schedule_click 104 270
+    wait_for "group is restored before changing weeks" latest_schedule_target 'group ТЕСТ-01'
+    xdotool key --clearmodifiers Page_Down Down Return
+    wait_for "non-current week contains a related lecturer" schedule_state "schedule $next 1:11:10 Моделирование"
+    timeout 5s xdotool windowsize --sync "$wid" 1120 740
+    wait_for "wide related link layout" schedule_render '1120 740 wide'
+    wait_for "wide lesson detail and repaint" schedule_frame related-wide 1120 740 \
+        852,134,182338 1100,710,101827 886,223,9acaec 899,251,9acaec
+    xdotool key --clearmodifiers Tab
+    wait_for "Tab visibly focuses the room" schedule_frame related-room-focus 1120 740 1080,217,365782
+    xdotool key --clearmodifiers Tab
+    wait_for "second Tab visibly focuses the lecturer" schedule_frame related-lecturer-focus 1120 740 1080,246,365782
+    xdotool key --clearmodifiers Return
+    wait_for "Tab and Enter open the lecturer, not the room" latest_schedule_target 'lecturer Учебный преподаватель 2'
+    wait_for "lecturer retains the non-current week" schedule_state "schedule $next none closed"
+    xdotool key --clearmodifiers Down Return
+    wait_for "lecturer destination shows its next-week lesson" schedule_state "schedule $next 2:11:10 Продолжение: Семинар по полям"
 
     xdotool key --clearmodifiers ctrl+q
     closed() { ! kill -0 "$pid" 2>/dev/null; }
