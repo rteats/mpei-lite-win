@@ -9,7 +9,8 @@ use std::ops::Range;
 
 pub struct QueryInput {
     pub focus: FocusHandle,
-    pub text: String,
+    text: String,
+    placeholder: gpui::SharedString,
     anchor: usize,
     caret: usize,
     marked: Option<Range<usize>>,
@@ -21,11 +22,22 @@ impl QueryInput {
         Self {
             focus: cx.focus_handle(),
             text: String::new(),
+            placeholder: "Группа, преподаватель или аудитория".into(),
             anchor: 0,
             caret: 0,
             marked: None,
             layout: None,
         }
+    }
+
+    pub fn set_alias(&mut self, value: &str, cx: &mut Context<Self>) {
+        self.placeholder = "Название избранного".into();
+        self.text = value.to_owned();
+        self.anchor = 0;
+        self.caret = self.text.len();
+        self.marked = None;
+        self.layout = None;
+        cx.notify();
     }
 
     pub fn committed(&self) -> Option<&str> {
@@ -342,7 +354,7 @@ impl Element for QueryLine {
         let marked = input.marked.clone();
         let empty = input.text.is_empty();
         let text: gpui::SharedString = if empty {
-            "Группа, преподаватель или аудитория".into()
+            input.placeholder.clone()
         } else {
             input.text.clone().into()
         };

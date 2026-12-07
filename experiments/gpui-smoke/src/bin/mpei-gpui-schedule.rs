@@ -3,6 +3,8 @@
 mod input;
 #[path = "../schedule/model.rs"]
 mod model;
+#[path = "../schedule/profile.rs"]
+mod profile;
 #[path = "../schedule/search.rs"]
 mod search;
 
@@ -14,7 +16,7 @@ use gpui::{
 use input::QueryInput;
 use model::{Detail, FixtureSchedule, Slot};
 use mpei_core::schedule::{
-    Lesson, SearchRequest, Target, TargetKey, TargetType, TimetableDirection,
+    Lesson, ScheduleProfile, SearchRequest, Target, TargetKey, TargetType, TimetableDirection,
 };
 use std::sync::mpsc::{Sender, channel};
 use std::{collections::HashMap, io::Write, time::Duration};
@@ -41,6 +43,9 @@ struct Timetable {
     fixtures: HashMap<TargetKey, FixtureSchedule>,
     search: search::Search,
     query: Entity<QueryInput>,
+    alias: Entity<QueryInput>,
+    editing: Option<TargetKey>,
+    save: Option<Sender<ScheduleProfile>>,
     search_open: bool,
     debounce: Option<Task<()>>,
     focus: FocusHandle,
@@ -49,6 +54,8 @@ struct Timetable {
     viewport: (u32, u32),
     scroll: ScrollHandle,
     reveal_slot: bool,
+    search_scroll: ScrollHandle,
+    reveal_result: bool,
 }
 
 impl Timetable {
@@ -83,12 +90,18 @@ impl Timetable {
 
     fn changed(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search_open && self.active == 0 {
-            self.query.read(cx).focus.focus(window);
+            let input = if self.editing.is_some() {
+                &self.alias
+            } else {
+                &self.query
+            };
+            input.read(cx).focus.focus(window);
         } else {
             self.focus.focus(window);
         }
         self.trace_state();
         self.trace_search();
+        self.trace_profile();
         cx.notify();
     }
 
@@ -118,6 +131,17 @@ impl Timetable {
                 ("tab", true) => Some((self.active + TABS.len() - 1) % TABS.len()),
                 _ => None,
             };
+            if key == "d"
+                && !mods.shift
+                && self.active == 0
+                && self.search_open
+                && self.editing.is_none()
+                && let Some(target) = self.search.selected_result()
+            {
+                self.toggle_favorite(target, window, cx);
+                cx.stop_propagation();
+                return;
+            }
             if key == "f" && !mods.shift && self.active == 0 {
                 self.open_search(window, cx);
                 cx.stop_propagation();
@@ -137,9 +161,28 @@ impl Timetable {
             return;
         }
         if self.search_open {
+            if self.editing.is_some() {
+                match key {
+                    "enter" => self.save_alias(window, cx),
+                    "escape" => {
+                        self.editing = None;
+                        self.changed(window, cx);
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+                return;
+            }
             match key {
-                "up" => self.search.move_highlight(-1),
-                "down" => self.search.move_highlight(1),
+                "f2" => {
+                    if let Some(target) = self.search.selected_result() {
+                        self.edit_alias(target.key(), window, cx);
+                    }
+                }
+                "up" | "down" => {
+                    self.search.move_highlight(if key == "up" { -1 } else { 1 });
+                    self.reveal_result = true;
+                }
                 "enter" => {
                     if let Some(target) = self.search.selected_result() {
                         self.open_target(target, window, cx);
@@ -208,6 +251,7 @@ impl Timetable {
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = true;
+        self.search_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.changed(window, cx);
     }
 
@@ -245,7 +289,11 @@ impl Timetable {
                         let _ = this.update(cx, |this, cx| {
                             let query = request.query.clone();
                             let kind = request.kind.map_or("all", TargetType::api_name);
+                            let succeeded = result.is_ok();
                             let accepted = this.search.finish(request, result);
+                            if succeeded && accepted {
+                                this.save_profile();
+                            }
                             this.trace(format_args!("completion {kind} {accepted} {query:?}"));
                             if accepted {
                                 this.trace_search();
@@ -277,6 +325,8 @@ impl Timetable {
         }
         self.search.highlighted = Some(wanted);
         self.search.profile.select(target.clone());
+        self.editing = None;
+        self.save_profile();
         self.search_open = false;
         self.reveal_slot = true;
         self.trace(format_args!(
@@ -287,7 +337,211 @@ impl Timetable {
         self.changed(window, cx);
     }
 
-    fn search_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn save_profile(&self) {
+        if let Some(save) = &self.save {
+            let _ = save.send(self.search.profile.clone());
+        }
+    }
+
+    fn trace_profile(&self) {
+        if self.trace.is_none() {
+            return;
+        }
+        let profile = &self.search.profile;
+        let faves = profile
+            .favorites()
+            .iter()
+            .map(|f| f.name())
+            .collect::<Vec<_>>()
+            .join("|");
+        let recent = profile
+            .recent()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+        self.trace(format_args!(
+            "profile favorites=[{faves}] recent=[{recent}] selected={}",
+            profile.selected().map_or("-", |t| t.name.as_str())
+        ));
+    }
+
+    fn toggle_favorite(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing == Some(target.key()) {
+            self.editing = None;
+        }
+        self.search.profile.toggle_favorite(target);
+        self.begin_search(Duration::ZERO, cx);
+        self.save_profile();
+        self.changed(window, cx);
+    }
+
+    fn edit_alias(&mut self, key: TargetKey, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(favorite) = self
+            .search
+            .profile
+            .favorites()
+            .iter()
+            .find(|f| f.target.key() == key)
+        {
+            let initial = if favorite.name() == favorite.target.name {
+                ""
+            } else {
+                favorite.name()
+            };
+            self.alias
+                .update(cx, |input, cx| input.set_alias(initial, cx));
+            self.editing = Some(key);
+            self.changed(window, cx);
+        }
+    }
+
+    fn save_alias(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.editing
+            && let Some(value) = self.alias.read(cx).committed()
+        {
+            self.search.profile.rename_favorite(key, value);
+            self.editing = None;
+            // Saved names affect core ranking, not just the favorites lane.
+            self.begin_search(Duration::ZERO, cx);
+            self.save_profile();
+            self.changed(window, cx);
+        }
+    }
+
+    fn target_row(
+        &self,
+        lane: &'static str,
+        i: usize,
+        target: &Target,
+        title: &str,
+        reveal: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let target_key = target.key();
+        let in_result = self
+            .search
+            .state
+            .search_results()
+            .iter()
+            .any(|t| t.key() == target_key);
+        let in_favorite = self
+            .search
+            .favorites()
+            .iter()
+            .any(|f| f.target.key() == target_key);
+        let active = self.search.highlighted == Some(target_key)
+            && lane
+                == if in_result {
+                    "result"
+                } else if in_favorite {
+                    "favorite"
+                } else {
+                    "recent"
+                };
+        let target = target.clone();
+        let favorite = self
+            .search
+            .profile
+            .favorites()
+            .iter()
+            .any(|f| f.target.key() == target.key());
+        let week_target = target.clone();
+        let toggle_target = target.clone();
+        let key = target.key();
+        let scroll = self.search_scroll.clone();
+        div()
+            .when(active && reveal, |row| {
+                row.on_children_prepainted(move |children, window, _| {
+                    let Some(bounds) = children.first() else {
+                        return;
+                    };
+                    let viewport = scroll.bounds();
+                    let delta = if bounds.top() < viewport.top() {
+                        viewport.top() - bounds.top()
+                    } else if bounds.bottom() > viewport.bottom() {
+                        viewport.bottom() - bounds.bottom()
+                    } else {
+                        return;
+                    };
+                    let offset = scroll.offset();
+                    scroll.set_offset(gpui::point(offset.x, offset.y + delta));
+                    window.refresh();
+                })
+            })
+            .id((lane, i))
+            .child(
+                div()
+                    .id(i)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(45.))
+                    .px(px(8.))
+                    .rounded_md()
+                    .bg(rgb(if active { SELECTED } else { PANEL }))
+                    .child(
+                        div()
+                            .id("open")
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .px(px(4.))
+                            .cursor_pointer()
+                            .rounded_md()
+                            .hover(|style| style.bg(rgb(0x415879)))
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(title.to_owned()),
+                            )
+                            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(
+                                match target.kind {
+                                    TargetType::Group => "Группа",
+                                    TargetType::Lecturer => "Преподаватель",
+                                    TargetType::Room => "Аудитория",
+                                    TargetType::Person => "Персона",
+                                },
+                            ))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_target(week_target.clone(), window, cx)
+                            })),
+                    )
+                    .when(lane == "favorite", |row| {
+                        row.child(button("rename", "Имя", true).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.edit_alias(key, window, cx)
+                            }),
+                        ))
+                    })
+                    .child(
+                        button(
+                            "favorite-toggle",
+                            if favorite {
+                                "Убрать"
+                            } else {
+                                "В избранное"
+                            },
+                            true,
+                        )
+                        .w(px(100.))
+                        .flex_shrink_0()
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.toggle_favorite(toggle_target.clone(), window, cx)
+                            },
+                        )),
+                    ),
+            )
+    }
+
+    fn search_view(&self, reveal: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let status = if self.search.state.search_pending() {
             "Ищем расписания…"
         } else if self.search.state.search_error().is_some() {
@@ -308,6 +562,7 @@ impl Timetable {
             .items_center()
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.search_scroll)
             .p(px(20.))
             .child(
                 div()
@@ -367,41 +622,76 @@ impl Timetable {
                             .text_color(rgb(if self.search.offline { 0xffc28c } else { MUTED }))
                             .child(status),
                     )
-                    .children(
-                        self.search
-                            .state
-                            .search_results()
-                            .iter()
-                            .cloned()
-                            .enumerate()
-                            .map(|(i, target)| {
-                                let active = self.search.highlighted == Some(target.key());
-                                div()
-                                    .id(("search-result", i))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.))
-                                    .cursor_pointer()
-                                    .rounded_md()
-                                    .h(px(45.))
-                                    .px(px(12.))
-                                    .bg(rgb(if active { SELECTED } else { PANEL }))
-                                    .hover(|style| style.bg(rgb(0x415879)))
-                                    .child(div().text_size(px(16.)).child(target.name.clone()))
-                                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(
-                                        match target.kind {
-                                            TargetType::Group => "Группа",
-                                            TargetType::Lecturer => "Преподаватель",
-                                            TargetType::Room => "Аудитория",
-                                            TargetType::Person => "Персона",
-                                        },
-                                    ))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_target(target.clone(), window, cx)
-                                    }))
-                            }),
-                    ),
+                    .when_some(self.editing, |body, _| {
+                        body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .child("Имя избранного · пустое поле вернёт исходное имя"),
+                                )
+                                .child(self.alias.clone())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(8.))
+                                        .child(button("save-alias", "Сохранить", true).on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.save_alias(window, cx)
+                                            }),
+                                        ))
+                                        .child(button("cancel-alias", "Отмена", true).on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.editing = None;
+                                                this.changed(window, cx);
+                                            }),
+                                        )),
+                                ),
+                        )
+                    })
+                    .children(self.search.state.search_results().iter().enumerate().map(
+                        |(i, target)| {
+                            self.target_row("result", i, target, &target.name, reveal, cx)
+                        },
+                    ))
+                    .when(!self.search.favorites().is_empty(), |body| {
+                        body.child(
+                            div()
+                                .text_size(px(17.))
+                                .font_weight(FontWeight::BOLD)
+                                .child("Избранное"),
+                        )
+                        .children(
+                            self.search
+                                .favorites()
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, favorite)| {
+                                    self.target_row(
+                                        "favorite",
+                                        i,
+                                        &favorite.target,
+                                        favorite.name(),
+                                        reveal,
+                                        cx,
+                                    )
+                                }),
+                        )
+                    })
+                    .when(self.search.recent().next().is_some(), |body| {
+                        body.child(
+                            div()
+                                .text_size(px(17.))
+                                .font_weight(FontWeight::BOLD)
+                                .child("Недавние"),
+                        )
+                        .children(self.search.recent().enumerate().map(|(i, target)| {
+                            self.target_row("recent", i, target, &target.name, reveal, cx)
+                        }))
+                    }),
             )
     }
 
@@ -822,6 +1112,7 @@ impl Render for Timetable {
                 if wide { "wide" } else { "compact" },
             ));
         }
+        let reveal_result = std::mem::take(&mut self.reveal_result);
         let reveal = std::mem::take(&mut self.reveal_slot)
             .then_some(self.schedule.selected)
             .flatten()
@@ -865,7 +1156,10 @@ impl Render for Timetable {
                     .child(self.tab_bar(cx)),
             )
             .child(if self.active == 0 && self.search_open {
-                self.search_view(cx).flex_1().min_h_0().into_any_element()
+                self.search_view(reveal_result, cx)
+                    .flex_1()
+                    .min_h_0()
+                    .into_any_element()
             } else {
                 div()
                     .id("service-content")
@@ -927,9 +1221,13 @@ impl Render for Timetable {
 fn main() {
     // Parse the bounded embedded data before starting the GPUI event loop.
     let mut fixtures = search::timetables();
+    let (saved, save, profile_worker) =
+        profile::start(std::env::var_os("MPEI_GPUI_PROFILE_DIR").map(Into::into));
+    let search = search::Search::with_profile(saved);
+    let restored = search.profile.selected().map(Target::key);
     let schedule = fixtures
-        .remove(&search::targets()[0].key())
-        .expect("primary fixture");
+        .remove(&restored.unwrap_or_else(|| search::targets()[0].key()))
+        .expect("canonical fixture");
     // Only the harness enables tracing; keep file I/O off the UI thread.
     let (trace, writer) = if let Some(path) = std::env::var_os("MPEI_GPUI_TRACE") {
         let mut file = std::fs::File::create(path).expect("open fixture trace");
@@ -968,15 +1266,23 @@ fn main() {
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
                     let query = cx.new(QueryInput::new);
-                    query.read(cx).focus.focus(window);
+                    let alias = cx.new(QueryInput::new);
+                    if restored.is_some() {
+                        focus.focus(window);
+                    } else {
+                        query.read(cx).focus.focus(window);
+                    }
                     cx.observe_in(&query, window, Timetable::query_changed)
                         .detach();
                     let app = Timetable {
                         schedule,
                         fixtures,
-                        search: search::Search::new(),
+                        search,
                         query,
-                        search_open: true,
+                        alias,
+                        editing: None,
+                        save,
+                        search_open: restored.is_none(),
                         debounce: None,
                         focus,
                         trace,
@@ -984,8 +1290,14 @@ fn main() {
                         viewport: (0, 0),
                         scroll: ScrollHandle::new(),
                         reveal_slot: false,
+                        search_scroll: ScrollHandle::new(),
+                        reveal_result: false,
                     };
+                    if restored.is_some() {
+                        app.trace_state();
+                    }
                     app.trace_search();
+                    app.trace_profile();
                     app
                 })
             },
@@ -993,6 +1305,9 @@ fn main() {
         .expect("open GPUI Schedule window");
         cx.activate(true);
     });
+    if let Some(worker) = profile_worker {
+        worker.join().expect("finish synthetic profile worker");
+    }
     if let Some(writer) = writer {
         writer.join().expect("finish fixture trace");
     }

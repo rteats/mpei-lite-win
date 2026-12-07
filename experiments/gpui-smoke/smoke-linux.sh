@@ -4,14 +4,14 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [--schedule] [--existing-display] /path/to/app /path/to/evidence" >&2
+    echo "Usage: $0 [--schedule|--profile] [--existing-display] /path/to/app /path/to/evidence" >&2
     exit 2
 }
 
 mode=()
 title='MPEI GPUI Feasibility'
-if [[ ${1:-} == --schedule ]]; then
-    mode=(--schedule)
+if [[ ${1:-} == --schedule || ${1:-} == --profile ]]; then
+    mode=("$1")
     title='MPEI GPUI Schedule'
     shift
 fi
@@ -43,6 +43,7 @@ if [[ -z ${VK_DRIVER_FILES:-} ]]; then
     export VK_DRIVER_FILES="${icds[0]}"
 fi
 scratch=$(mktemp -d)
+profile_dir=
 pid=
 cleanup() {
     local status=$?
@@ -59,6 +60,7 @@ cleanup() {
         done
     fi
     rm -rf "$scratch"
+    if [[ -n $profile_dir ]]; then rm -rf -- "$profile_dir"; fi
 }
 trap cleanup EXIT
 export XDG_RUNTIME_DIR="$scratch/runtime" XDG_CACHE_HOME="$scratch/cache"
@@ -69,6 +71,11 @@ grep -q -E 'deviceType + = PHYSICAL_DEVICE_TYPE_CPU' "$out/vulkan.log"
 grep -q -E 'deviceName + = llvmpipe' "$out/vulkan.log"
 
 export MPEI_GPUI_TRACE="$out/events.log"
+unset MPEI_GPUI_PROFILE_DIR
+if [[ ${mode[0]:-} == --profile ]]; then
+    profile_dir=$(mktemp -d "${TMPDIR:-/tmp}/mpei-gpui-profile.XXXXXXXX")
+    export MPEI_GPUI_PROFILE_DIR="$profile_dir"
+fi
 rm -f -- "$out/linux-metrics.txt"
 : >"$MPEI_GPUI_TRACE"
 started_ms=$(date +%s%3N)
@@ -152,7 +159,12 @@ timeout 5s xdotool windowfocus --sync "$wid"
 if (( ${#mode[@]} )); then
     # shellcheck source=./smoke-schedule-x11.sh
     source "$(dirname -- "$0")/smoke-schedule-x11.sh"
-    run_schedule_scenario
+    if [[ ${mode[0]} == --profile ]]; then
+        source "$(dirname -- "$0")/smoke-profile-x11.sh"
+        run_profile_scenario
+    else
+        run_schedule_scenario
+    fi
     exit 0
 fi
 wait_for "initial UI render" render_at_least 560 360
