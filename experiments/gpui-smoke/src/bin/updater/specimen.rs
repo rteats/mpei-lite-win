@@ -175,9 +175,7 @@ impl Trial {
         if fail {
             command.env("MPEI_FIXTURE_FAIL_START", "1");
         }
-        let mut process = Running(spawn_specimen(&mut command, || {
-            thread::sleep(Duration::from_millis(10))
-        })?);
+        let mut process = Running(spawn_specimen(&mut command, || {})?);
         let deadline = Instant::now() + TIMEOUT;
         loop {
             if process.0.try_wait()?.is_some() {
@@ -197,7 +195,7 @@ impl Trial {
     }
 }
 
-fn spawn_specimen(command: &mut Command, mut pause: impl FnMut()) -> io::Result<Child> {
+fn spawn_specimen(command: &mut Command, mut on_busy: impl FnMut()) -> io::Result<Child> {
     // A concurrent Linux fork can briefly keep a write handle alive. Retry
     // only a failed exec for this already-verified fixture, never a started
     // child or a launch that failed its version attestation.
@@ -207,7 +205,8 @@ fn spawn_specimen(command: &mut Command, mut pause: impl FnMut()) -> io::Result<
                 if cfg!(target_os = "linux")
                     && error.kind() == io::ErrorKind::ExecutableFileBusy =>
             {
-                pause();
+                on_busy();
+                thread::sleep(Duration::from_millis(10));
             }
             result => return result,
         }
