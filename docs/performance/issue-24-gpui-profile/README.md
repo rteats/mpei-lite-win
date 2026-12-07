@@ -52,3 +52,14 @@ Windows cold startup, private working set, idle CPU/GPU, or physical GPU
 performance. Hosted Windows smoke continues to run the experiment in the
 default no-storage configuration on Server 2022. No Windows 10/11 client,
 IME, DPI, accessibility, licensing, or hardware acceptance is claimed.
+
+## Technical review correction
+
+With an alias-only query active, renaming the matching favorite originally
+left a [stale selectable result](red-stale-alias.png). Renaming, resetting,
+or toggling a favorite now recomputes core search immediately and supersedes
+any pending completion. The native regression keeps the previous query
+unchanged, checks the row is gone, then types the new name and opens the
+same typed target. See the [corrected frame](fixed-stale-alias.png).
+The corrected release measured 17,011,808 bytes. First profile-smoke frame:
+1,723 ms and 123,760 KiB RSS (one sample; same harness limitations).

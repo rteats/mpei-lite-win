@@ -371,7 +371,7 @@ impl Timetable {
             self.editing = None;
         }
         self.search.profile.toggle_favorite(target);
-        self.search.sync_highlight();
+        self.begin_search(Duration::ZERO, cx);
         self.save_profile();
         self.changed(window, cx);
     }
@@ -402,7 +402,8 @@ impl Timetable {
         {
             self.search.profile.rename_favorite(key, value);
             self.editing = None;
-            self.search.sync_highlight();
+            // Saved names affect core ranking, not just the favorites lane.
+            self.begin_search(Duration::ZERO, cx);
             self.save_profile();
             self.changed(window, cx);
         }

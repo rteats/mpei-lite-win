@@ -40,19 +40,29 @@ run_profile_scenario() {
     xdotool key --clearmodifiers ctrl+a
     xdotool type --clearmodifiers 'Synthetic favorite'
     wait_for "custom name finds its original group target" search_state 'schedule open all ready "Synthetic favorite" [ТЕСТ-01]'
+    wait_for "alias-only result is visible" schedule_frame profile-01c-alias-result 800 740 80,268,245d67
+    xdotool key --clearmodifiers F2 ctrl+a
+    xdotool type --clearmodifiers 'Renamed favorite'
     xdotool key --clearmodifiers Return
-    wait_for "opening group records the recent target" profile_state 'favorites=[Synthetic favorite] recent=[ТЕСТ-01] selected=ТЕСТ-01'
+    wait_for "renamed favorite is saved" profile_state 'favorites=[Renamed favorite] recent=[] selected=-'
+    wait_for "old alias has no selectable row" schedule_frame profile-01d-no-stale-result 800 740 80,268,101827
+    wait_for "renaming removes the stale result without editing the query" search_state 'schedule open all empty "Synthetic favorite" []'
+    xdotool key --clearmodifiers ctrl+a
+    xdotool type --clearmodifiers 'Renamed favorite'
+    wait_for "new alias opens the same canonical target" search_state 'schedule open all ready "Renamed favorite" [ТЕСТ-01]'
+    xdotool key --clearmodifiers Return
+    wait_for "opening group records the recent target" profile_state 'favorites=[Renamed favorite] recent=[ТЕСТ-01] selected=ТЕСТ-01'
     xdotool key --clearmodifiers ctrl+f ctrl+a
     xdotool type --clearmodifiers 'T-206'
     wait_for "room found" search_state 'schedule open all ready "T-206" [Т-206]'
     xdotool key --clearmodifiers Return
-    wait_for "recent order newest first" profile_state 'favorites=[Synthetic favorite] recent=[Т-206|ТЕСТ-01] selected=Т-206'
+    wait_for "recent order newest first" profile_state 'favorites=[Renamed favorite] recent=[Т-206|ТЕСТ-01] selected=Т-206'
     xdotool key --clearmodifiers ctrl+f ctrl+a BackSpace Return
-    wait_for "keyboard opens saved room without duplicating recent" profile_state 'favorites=[Synthetic favorite] recent=[Т-206|ТЕСТ-01] selected=Т-206'
+    wait_for "keyboard opens saved room without duplicating recent" profile_state 'favorites=[Renamed favorite] recent=[Т-206|ТЕСТ-01] selected=Т-206'
     wait_for "room schedule displayed" search_state 'schedule closed all idle "" []'
 
     relaunch_profile restored
-    wait_for "profile restored before first input" profile_state 'favorites=[Synthetic favorite] recent=[Т-206|ТЕСТ-01] selected=Т-206'
+    wait_for "profile restored before first input" profile_state 'favorites=[Renamed favorite] recent=[Т-206|ТЕСТ-01] selected=Т-206'
     wait_for "restored room directly opens timetable" search_state 'schedule closed all idle "" []'
     xdotool key --clearmodifiers Down Return
     wait_for "restored typed key opens the room lesson" schedule_state 'schedule 2026-10-05 2:13:45 Стендовые измерения'

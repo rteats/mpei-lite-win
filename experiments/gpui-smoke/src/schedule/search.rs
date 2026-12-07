@@ -144,7 +144,7 @@ impl Search {
         true
     }
 
-    pub fn sync_highlight(&mut self) {
+    fn sync_highlight(&mut self) {
         let results = self.choices();
         if !results
             .iter()
