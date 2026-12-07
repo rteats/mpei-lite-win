@@ -15,7 +15,8 @@ ZIP_PATH = "docs/gpui-windows-third-party-notices.zip"
 
 
 def check(archive, lock, graph):
-    lock_hash = hashlib.sha256(lock).hexdigest()
+    # The published digest covers the LF Git blob, not Windows checkout line endings.
+    lock_hash = hashlib.sha256(lock.replace(b"\r\n", b"\n")).hexdigest()
     sources = {
         (p["name"], p["version"]): p["checksum"]
         for p in tomllib.loads(lock.decode())["package"]
