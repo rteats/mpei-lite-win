@@ -112,6 +112,8 @@ xdotool key c c
 await_state 'checking 3'
 await_state 'stale ignored'
 await_state 'offered 2026.12.07.2'
+xdotool mousemove --window "$wid" 550 320
+frame 03b-reoffered offered
 click 173 284
 await_state 'verified fixture 2026.12.07.2'
 await_state 'installed 2026.12.07.2'
@@ -135,6 +137,10 @@ frame 06-unavailable
 stop
 start rollback --failed-relaunch
 await_state 'offered 2026.12.07.2'
+# A model trace can precede paint and input registration. The neutral
+# cursor also keeps the button's hover color from defeating the pixel check.
+xdotool mousemove --window "$wid" 550 320
+frame 06b-rollback-offer offered
 click 173 284
 await_state 'restored executable 2026.12.07.1'
 await_state 'launch failed 2026.12.07.1'
