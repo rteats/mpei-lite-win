@@ -459,7 +459,9 @@ function Invoke-PortableSchedule {
     Add-Type -AssemblyName System.Drawing
     $folderName = (-join ([char[]]@(0x41C, 0x42D, 0x418))) + ' Portable Test'
     $folder = (New-Item -Path (Join-Path $scratch $folderName) -ItemType Directory).FullName
-    $profile = (New-Item -Path (Join-Path $scratch 'profile') -ItemType Directory).FullName
+    # The fixture only accepts a named direct child of the process temp root.
+    # Keep both the temp root and profile separate from the installation.
+    $profile = (New-Item -Path (Join-Path $scratch 'mpei-gpui-profile.portable') -ItemType Directory).FullName
     $exe = Join-Path $folder 'MPEI-Lite-GPUI.exe'
     Copy-Item -LiteralPath $gpuiPath -Destination $exe
     $digest = (Get-FileHash -LiteralPath $gpuiPath -Algorithm SHA256).Hash
@@ -477,6 +479,8 @@ function Invoke-PortableSchedule {
         $start.UseShellExecute = $false
         $start.WorkingDirectory = $folder
         $start.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
+        $start.EnvironmentVariables['TEMP'] = $scratch
+        $start.EnvironmentVariables['TMP'] = $scratch
         $start.EnvironmentVariables['LOCALAPPDATA'] = $profile
         $start.EnvironmentVariables['MPEI_GPUI_PROFILE_DIR'] = $profile
         $start.EnvironmentVariables['MPEI_GPUI_TRACE'] = $trace
@@ -515,6 +519,9 @@ function Invoke-PortableSchedule {
             [GpuiSmoke]::ControlKey($window, 0x51, $false)
             if (!$process.WaitForExit(10000) -or $process.ExitCode -ne 0) { throw 'Standalone client did not quit cleanly.' }
             if (@(Read-Trace $trace) -match '^app-update ') { throw 'Normal mode exposed the test updater.' }
+            if (!(Test-Path -LiteralPath (Join-Path $profile 'profile.json') -PathType Leaf)) {
+                throw 'Standalone client did not write the isolated fixture profile.'
+            }
         } finally {
             if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
             $process.Dispose()
