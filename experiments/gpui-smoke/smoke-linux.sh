@@ -17,7 +17,9 @@ if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --portable || ${1
 fi
 if [[ ${1:-} != --existing-display ]]; then
     [[ $# == 2 ]] || usage
-    exec xvfb-run -a -e /dev/stderr -s "-screen 0 1280x800x24 -nolisten tcp" \
+    # The last X client can disconnect between probes and either app launch.
+    # Keep this disposable server from resetting during those gaps.
+    exec xvfb-run -a -e /dev/stderr -s "-screen 0 1280x800x24 -nolisten tcp -noreset" \
         "$0" "${mode[@]}" --existing-display "$@"
 fi
 shift
