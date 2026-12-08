@@ -443,7 +443,9 @@ function Invoke-WireCache {
                     $state = Last-Trace $trace 'state '
                     $state -like 'state schedule 2026-10-12 1:11:10 *' -and $state -notlike '* closed'
                 } 'The cached upcoming lesson did not open.')
-                [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-10-12 error' } 'The upcoming week did not refresh automatically.')
+                # A displaced current-week reply can finish just after this error.
+                # Match the requested week, not the last event from any request.
+                [void](Wait-Smoke $proc { @(Read-Trace $trace) -ccontains 'public-week 701 2026-10-12 error' } 'The upcoming week did not refresh automatically.')
                 [void](Wait-Smoke $proc {
                     $state = Last-Trace $trace 'state '
                     $state -like 'state schedule 2026-10-12 1:11:10 *' -and $state -notlike '* closed'
