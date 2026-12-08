@@ -369,6 +369,35 @@ if (( ${#mode[@]} )); then
         wait_for "ordinary search opens without a lesson shortcut" latest_trace 'search ' 'search schedule open auditorium ready "Т-206" [Т-206]'
         xdotool key --clearmodifiers Return
         wait_for "ordinary room search uses the current week" trace_line 'public-week 703 2026-10-05 ready'
+        xdotool key --clearmodifiers ctrl+f
+        wait_for "ordinary search is open before restoring the group" latest_trace 'search ' 'search schedule open auditorium ready "Т-206" [Т-206]'
+        xdotool mousemove --window "$wid" 130 200 click 1
+        xdotool key --clearmodifiers ctrl+a
+        xdotool type --clearmodifiers '01'
+        wait_for "ordinary group search is restored" latest_trace 'search ' 'search schedule open group ready "01" [УЧЕБНАЯ-01|УЧЕБНАЯ-02]'
+        xdotool key --clearmodifiers Return
+        wait_for "the original group reopens" trace_count 'public-week 701 2026-10-05 ready' 3
+        xdotool key --clearmodifiers Page_Down
+        wait_for "the original group returns to its upcoming week" trace_count 'public-week 701 2026-10-12 ready' 4
+        xdotool key --clearmodifiers Down Return
+        wait_for "painted upcoming lesson lecturer" wire_detail_painted schedule-wire-lecturer-before.png
+        xdotool key --clearmodifiers Tab Tab Return
+        wait_for "lesson lecturer opens lecturer-filtered search" trace_line 'search schedule open lecturer searching "Учебный преподаватель 96" []'
+        wait_for "typed lecturer result appears" trace_line 'search schedule open lecturer ready "Учебный преподаватель 96" [Учебный преподаватель 96]'
+        trace_count 'public-week loading 704 2026-10-12' 0
+        timeout 5s import -silent -window "$wid" "$out/schedule-wire-lecturer-search.png"
+        xdotool key --clearmodifiers Escape
+        wait_for "cancelling lecturer search returns to the same lesson" latest_trace 'state ' 'state schedule 2026-10-12 1:11:10 Учебная физика'
+        wait_for "lecturer search has closed" latest_trace 'search ' 'search schedule closed lecturer ready "Учебный преподаватель 96" [Учебный преподаватель 96]'
+        wait_for "painted originating lesson after lecturer cancel" wire_detail_painted schedule-wire-lecturer-cancelled.png
+        xdotool mousemove --window "$wid" 480 633 click 1
+        wait_for "lecturer action opens search by mouse" latest_trace 'search ' 'search schedule open lecturer ready "Учебный преподаватель 96" [Учебный преподаватель 96]'
+        trace_count 'public-week loading 704 2026-10-12' 0
+        xdotool key --clearmodifiers Return
+        wait_for "selected lecturer opens the originating week" trace_line 'public-week 704 2026-10-12 ready'
+        xdotool key --clearmodifiers Down Return
+        wait_for "lecturer lesson appears on the originating week" trace_line 'state schedule 2026-10-12 1:15:35 Учебная оптика'
+        wait_for "lecturer timetable paints its lesson" wire_detail_painted schedule-wire-lecturer-destination.png
         xdotool key --clearmodifiers ctrl+q
         wait "$pid"
         pid=

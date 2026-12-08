@@ -113,7 +113,7 @@ impl UpdateSource {
 #[derive(Clone)]
 enum RelatedSchedule {
     Fixture(Target),
-    RoomSearch(String),
+    Search { query: String, kind: TargetType },
 }
 
 struct Timetable {
@@ -131,7 +131,7 @@ struct Timetable {
     editing: Option<TargetKey>,
     save: Option<Sender<profile::Save>>,
     search_open: bool,
-    room_search_week: Option<WeekStart>,
+    related_search: Option<(TargetType, WeekStart)>,
     calendar: Option<Calendar>,
     debounce: Option<Task<()>>,
     focus: FocusHandle,
@@ -663,7 +663,7 @@ impl Timetable {
 
     fn close_search(&mut self) {
         self.search_open = false;
-        self.room_search_week = None;
+        self.related_search = None;
         self.reveal_slot = true;
     }
 
@@ -727,8 +727,11 @@ impl Timetable {
     }
 
     fn open_target(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        let room_week = self.room_search_week.take();
-        let week = room_week.filter(|_| target.kind == TargetType::Room);
+        let week = self
+            .related_search
+            .take()
+            .filter(|(kind, _)| *kind == target.kind)
+            .map(|(_, week)| week);
         self.open_target_on_week(target, week, window, cx);
     }
 
@@ -1759,9 +1762,13 @@ impl Timetable {
 
     fn related_schedule(&self, value: &str, kind: TargetType) -> Option<RelatedSchedule> {
         if self.service.is_some() {
-            let room = value.trim();
-            (kind == TargetType::Room && !room.is_empty())
-                .then(|| RelatedSchedule::RoomSearch(room.to_owned()))
+            let query = value.trim();
+            (matches!(kind, TargetType::Room | TargetType::Lecturer) && !query.is_empty()).then(
+                || RelatedSchedule::Search {
+                    query: query.to_owned(),
+                    kind,
+                },
+            )
         } else {
             related_target(value, kind).map(RelatedSchedule::Fixture)
         }
@@ -1778,10 +1785,10 @@ impl Timetable {
             RelatedSchedule::Fixture(target) => {
                 self.open_target_on_week(target, Some(week), window, cx);
             }
-            RelatedSchedule::RoomSearch(room) => {
-                self.room_search_week = Some(week);
-                self.search.kind = Some(TargetType::Room);
-                self.search.query = self.query.update(cx, |input, cx| input.prefill(&room, cx));
+            RelatedSchedule::Search { query, kind } => {
+                self.related_search = Some((kind, week));
+                self.search.kind = Some(kind);
+                self.search.query = self.query.update(cx, |input, cx| input.prefill(&query, cx));
                 self.search.highlighted = None;
                 self.begin_search(Duration::ZERO, cx);
                 self.open_search(window, cx);
@@ -2416,7 +2423,7 @@ fn main() {
                         editing: None,
                         save,
                         search_open: restored.is_none(),
-                        room_search_week: None,
+                        related_search: None,
                         calendar: None,
                         debounce: None,
                         focus,

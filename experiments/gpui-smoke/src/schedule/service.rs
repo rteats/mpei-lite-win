@@ -79,6 +79,9 @@ impl ScheduleService {
                     TargetType::Room if request.query == "Т-206" => {
                         r#"[{"id":703,"label":"Т-206","type":"auditorium"}]"#
                     }
+                    TargetType::Lecturer if request.query == "Учебный преподаватель 96" => {
+                        r#"[{"id":704,"label":"Учебный преподаватель 96","type":"lecturer"}]"#
+                    }
                     _ => "[]",
                 };
                 mpei_core::schedule::parse_search(payload.as_bytes(), kind)
@@ -117,9 +120,14 @@ impl ScheduleService {
                 } else if target.kind == mpei_core::schedule::TargetType::Room && target.id == 703 {
                     r#"[{"date":"2026.10.12","beginLesson":"13:45","endLesson":"15:20",
                         "discipline":"Учебные измерения","auditorium":"Т-206"}]"#
+                } else if target.kind == mpei_core::schedule::TargetType::Lecturer
+                    && target.id == 704
+                {
+                    r#"[{"date":"2026.10.12","beginLesson":"15:35","endLesson":"17:10",
+                        "discipline":"Учебная оптика","lecturer":"Учебный преподаватель 96"}]"#
                 } else if target.id == 701 {
                     r#"[{"date":"2026.10.05","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная математика"},
-                        {"date":"2026.10.12","beginLesson":"11:10","endLesson":"12:45","discipline":"Учебная физика","auditorium":"Т-206"},
+                        {"date":"2026.10.12","beginLesson":"11:10","endLesson":"12:45","discipline":"Учебная физика","auditorium":"Т-206","lecturer":"Учебный преподаватель 96"},
                         {"date":"2026.09.28","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная история"}]"#
                 } else {
                     r#"[{"date":"2026.10.05","beginLesson":"13:45","endLesson":"15:20","discipline":"Учебная химия"}]"#
