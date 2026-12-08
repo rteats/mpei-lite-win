@@ -326,7 +326,11 @@ run_schedule_scenario() {
     xdotool key --clearmodifiers Home
     xdotool windowsize --sync "$wid" 680 500
     wait_for "compact minimum viewport for grouped slot" schedule_render '680 500 compact'
-    xdotool key --clearmodifiers Down Down Return
+    xdotool key --clearmodifiers Down Down
+    wait_for "offscreen late slot is selected before opening the list" schedule_state "schedule $current 1:20:30 closed"
+    wait_for "original scrolled position before opening the list" schedule_frame short-group-before 680 500 \
+        96,456,245d67 164,493,245d67
+    xdotool key --clearmodifiers Return
     wait_for "grouped list opens with first lesson selected" schedule_state "schedule $current 1:20:30 list:2 active:1"
     wait_for "first grouped lesson is visibly highlighted" schedule_frame short-group-list 680 500 \
         350x72+215+420@245d67
@@ -338,6 +342,8 @@ run_schedule_scenario() {
         350x72+215+420@245d67
     xdotool key --clearmodifiers Escape
     wait_for "returning to the timetable keeps the grouped slot" schedule_state "schedule $current 1:20:30 closed"
+    wait_for "closing the list restores the prior scrolled viewport" schedule_frame short-group-closed 680 500 \
+        96,456,245d67 164,493,245d67
 
     xdotool key --clearmodifiers ctrl+q
     closed() { ! kill -0 "$pid" 2>/dev/null; }

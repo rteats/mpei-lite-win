@@ -27,7 +27,7 @@ mod service;
 use calendar::Calendar;
 use gpui::{
     App, Application, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels,
-    ScrollHandle, Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    Point, ScrollHandle, Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
     prelude::*, px, rgb, size,
 };
 use input::QueryInput;
@@ -38,8 +38,8 @@ use mpei_core::schedule::{
 };
 use mpei_update_verify_proof::consent::{Flow, OfferId, Status};
 use service::ScheduleService;
-use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
+use std::{cell::Cell, path::PathBuf, rc::Rc};
 use std::{collections::HashMap, io::Write, time::Duration};
 
 const TITLE: &str = "MPEI GPUI Schedule";
@@ -151,6 +151,8 @@ struct Timetable {
     scroll: ScrollHandle,
     reveal_slot: bool,
     reveal_details: bool,
+    grid_viewport: Option<(WeekKey, Point<Pixels>)>,
+    scroll_revision: Rc<Cell<u64>>,
     search_scroll: ScrollHandle,
     reveal_result: bool,
 }
@@ -186,6 +188,8 @@ impl Timetable {
     }
 
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_revision
+            .set(self.scroll_revision.get().wrapping_add(1));
         if self.subject_editing.is_some() {
             self.alias.read(cx).focus.focus(window);
         } else if self.search_open && self.active == 0 {
@@ -396,10 +400,29 @@ impl Timetable {
         self.reveal_slot = true;
     }
 
+    fn lesson_panel_opened(&mut self, previous: Detail) {
+        if self.schedule.detail != Detail::Closed {
+            if previous == Detail::Closed {
+                self.grid_viewport =
+                    Some((self.schedule.week().snapshot.key(), self.scroll.offset()));
+            }
+            self.reveal_details = true;
+        }
+    }
+
     fn close_lesson_panel(&mut self) {
+        if self.schedule.detail == Detail::Closed {
+            return;
+        }
         self.schedule.close_detail();
         self.reveal_slot = self.schedule.detail == Detail::Closed;
         self.reveal_details = !self.reveal_slot;
+        if self.reveal_slot
+            && let Some((key, offset)) = self.grid_viewport.take()
+            && key == self.schedule.week().snapshot.key()
+        {
+            self.scroll.set_offset(offset);
+        }
     }
 
     fn show_today(&mut self) {
@@ -649,8 +672,9 @@ impl Timetable {
             "up" => self.move_selection(TimetableDirection::Up),
             "down" => self.move_selection(TimetableDirection::Down),
             "enter" => {
+                let previous = self.schedule.detail;
                 self.schedule.open_selection();
-                self.reveal_details = self.schedule.detail != Detail::Closed;
+                self.lesson_panel_opened(previous);
             }
             "escape" => self.close_lesson_panel(),
             _ => return,
@@ -1703,11 +1727,12 @@ impl Timetable {
             .child(header)
             .when_some(reveal, |grid, row_index| {
                 let scroll = self.scroll.clone();
+                let revision = self.scroll_revision.clone();
                 grid.on_children_prepainted(move |children, window, _| {
                     let Some(row) = children.get(row_index + 1) else {
                         return;
                     };
-                    reveal_in_scroll(&scroll, row.top(), row.bottom(), window);
+                    reveal_in_scroll(&scroll, &revision, row.top(), row.bottom(), window);
                 })
             })
             .children(week.rows.iter().enumerate().map(|(row_index, row)| {
@@ -1794,8 +1819,9 @@ impl Timetable {
                         .child(format!("{}–{}", lesson.start, lesson.end)),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    let previous = this.schedule.detail;
                     this.schedule.open_slot(slot);
-                    this.reveal_details = this.schedule.detail != Detail::Closed;
+                    this.lesson_panel_opened(previous);
                     this.changed(window, cx);
                 })),
         )
@@ -2112,7 +2138,13 @@ impl Timetable {
     }
 }
 
-fn reveal_in_scroll(scroll: &ScrollHandle, top: Pixels, bottom: Pixels, window: &mut Window) {
+fn reveal_in_scroll(
+    scroll: &ScrollHandle,
+    revision: &Rc<Cell<u64>>,
+    top: Pixels,
+    bottom: Pixels,
+    window: &mut Window,
+) {
     let viewport = scroll.bounds();
     let delta = if top < viewport.top() {
         viewport.top() - top
@@ -2126,9 +2158,14 @@ fn reveal_in_scroll(scroll: &ScrollHandle, top: Pixels, bottom: Pixels, window: 
     if next != offset.y {
         // The current frame already has the old offset baked into its layout.
         let scroll = scroll.clone();
+        let revision = revision.clone();
+        let expected = revision.get();
         window.on_next_frame(move |window, _| {
-            scroll.set_offset(gpui::point(offset.x, next));
-            window.refresh();
+            // A newer interactive action (e.g. Close) invalidates this reveal.
+            if revision.get() == expected {
+                scroll.set_offset(gpui::point(offset.x, next));
+                window.refresh();
+            }
         });
     }
 }
@@ -2356,6 +2393,7 @@ impl Render for Timetable {
                             .when(wide, |body| body.items_start())
                             .when(reveal_details, |body| {
                                 let scroll = self.scroll.clone();
+                                let revision = self.scroll_revision.clone();
                                 body.on_children_prepainted(move |children, window, _| {
                                     if let Some(panel) = children.get(1) {
                                         let viewport = scroll.bounds();
@@ -2370,6 +2408,7 @@ impl Render for Timetable {
                                         let height = panel.size.height.min(visible);
                                         reveal_in_scroll(
                                             &scroll,
+                                            &revision,
                                             panel.top(),
                                             panel.top() + height,
                                             window,
@@ -2637,6 +2676,8 @@ fn main() {
                         scroll: ScrollHandle::new(),
                         reveal_slot: false,
                         reveal_details: false,
+                        grid_viewport: None,
+                        scroll_revision: Rc::new(Cell::new(0)),
                         search_scroll: ScrollHandle::new(),
                         reveal_result: false,
                     };
