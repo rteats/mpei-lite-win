@@ -11,6 +11,7 @@ resolver = "3"
 [features]
 public-schedule = []
 schedule-update-test = ["public-schedule"]
+bars-login-fixture = []
 
 [dependencies]
 mpei-core = { path = "../../crates/core" }

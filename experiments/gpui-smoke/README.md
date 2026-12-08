@@ -293,3 +293,19 @@ consent and process exit before replacement, launch of the compiled newer
 version with the same profile, and rollback after an injected startup failure.
 Hosted Windows is not Windows 10/11 device acceptance. These fixture builds
 have no production feed, trusted production key, or public distribution.
+
+## Rehearse BARS sign-in without the university
+
+The opt-in `bars-login-fixture` build drives the existing portable BARS client
+through an in-process fake. No network client or real account is available.
+Use only the invented login `fixture` and password `demo-pass` in this test.
+
+```sh
+cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked --features bars-login-fixture --bin mpei-gpui-schedule
+bash experiments/gpui-smoke/smoke-linux.sh --bars-login experiments/gpui-smoke/target/release/mpei-gpui-schedule /tmp/gpui-bars-evidence
+```
+
+The test stops at the verification-code prompt; it does not send a code or
+load grades. The refusal and rejected-password cases have independent
+`--bars-refusal` and `--bars-rejected` replays. The public Schedule feature
+excludes this entire fixture even if both build features are selected.

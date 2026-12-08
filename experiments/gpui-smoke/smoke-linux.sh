@@ -4,13 +4,13 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [--schedule|--profile|--portable|--cache|--app-update|--wire|--wire-cache] [--existing-display] /path/to/app /path/to/evidence" >&2
+    echo "Usage: $0 [--schedule|--profile|--portable|--cache|--app-update|--wire|--wire-cache|--bars-login|--bars-refusal|--bars-rejected] [--existing-display] /path/to/app /path/to/evidence" >&2
     exit 2
 }
 
 mode=()
 title='MPEI GPUI Feasibility'
-if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --portable || ${1:-} == --cache || ${1:-} == --app-update || ${1:-} == --wire || ${1:-} == --wire-cache ]]; then
+if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --portable || ${1:-} == --cache || ${1:-} == --app-update || ${1:-} == --wire || ${1:-} == --wire-cache || ${1:-} == --bars-login || ${1:-} == --bars-refusal || ${1:-} == --bars-rejected ]]; then
     mode=("$1")
     title='MPEI GPUI Schedule'
     shift
@@ -118,6 +118,8 @@ launch_app() {
             "$app" --schedule-wire-test >"$1" 2>&1 &
     elif [[ ${mode[0]:-} == --wire-cache ]]; then
         "$app" --schedule-wire-test >"$1" 2>&1 &
+    elif [[ ${mode[0]:-} == --bars-* ]]; then
+        "$app" "${mode[0]}-fixture" >"$1" 2>&1 &
     else
         "$app" >"$1" 2>&1 &
     fi
@@ -251,7 +253,11 @@ timeout 5s xdotool windowfocus --sync "$wid"
 if (( ${#mode[@]} )); then
     # shellcheck source=./smoke-schedule-x11.sh
     source "$(dirname -- "$0")/smoke-schedule-x11.sh"
-    if [[ ${mode[0]} == --profile ]]; then
+    if [[ ${mode[0]} == --bars-* ]]; then
+        # shellcheck source=./smoke-bars-x11.sh
+        source "$(dirname -- "$0")/smoke-bars-x11.sh"
+        run_bars_scenario "${mode[0]}"
+    elif [[ ${mode[0]} == --profile ]]; then
         source "$(dirname -- "$0")/smoke-profile-x11.sh"
         run_profile_scenario
     elif [[ ${mode[0]} == --portable ]]; then
