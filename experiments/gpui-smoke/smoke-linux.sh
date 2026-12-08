@@ -457,12 +457,16 @@ if (( ${#mode[@]} )); then
             600,465,182338 230x92+24+385@e9eff8
         xdotool key --clearmodifiers Escape
         wait_for "Escape leaves the same slot selected" latest_trace 'state ' 'state schedule 2026-10-05 1:09:20 closed'
-        wait_for "selected slot is visible again" schedule_frame wire-short-slot 680 500 \
-            160,88,245d67
-        schedule_click 145 88
+        wait_for "Escape restores the same visible date and next-week controls" schedule_frame wire-short-slot 680 500 \
+            130,80,293950 640,85,293950 160,210,245d67
+        schedule_click 145 185
         wait_for "clicking the same slot shows the lesson panel" latest_trace 'state ' 'state schedule 2026-10-05 1:09:20 Учебная математика'
         wait_for "mouse-opened lesson panel is visible" schedule_frame wire-short-mouse 680 500 \
             600,465,182338 230x92+24+385@e9eff8
+        schedule_click 610 366
+        wait_for "Close leaves the same slot selected" latest_trace 'state ' 'state schedule 2026-10-05 1:09:20 closed'
+        wait_for "Close restores the same visible date and next-week controls" schedule_frame wire-short-button-closed 680 500 \
+            130,80,293950 640,85,293950 160,210,245d67
         xdotool key --clearmodifiers ctrl+q
         wait "$pid"
         pid=
