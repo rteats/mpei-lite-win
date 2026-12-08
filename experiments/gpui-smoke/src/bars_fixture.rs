@@ -12,6 +12,10 @@ enum Phase {
     Code,
     SendingCode,
     CodeSent,
+    ConfirmingCode,
+    CodeRejected,
+    Confirmed,
+    ConfirmationUnavailable,
     DeliveryLimited,
     DeliveryUnavailable,
     Denied,
@@ -20,6 +24,10 @@ enum Phase {
 }
 
 impl Phase {
+    fn accepts_code(self) -> bool {
+        matches!(self, Self::CodeSent | Self::CodeRejected)
+    }
+
     fn accepts_credentials(self) -> bool {
         matches!(
             self,
@@ -53,14 +61,25 @@ impl Flow {
         Some(self.generation)
     }
 
+    fn start_confirmation(&mut self) -> Option<u64> {
+        if !self.phase.accepts_code() {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.phase = Phase::ConfirmingCode;
+        Some(self.generation)
+    }
+
     fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.phase = Phase::SignIn;
     }
 
     fn finish(&mut self, generation: u64, result: Phase) -> bool {
-        if !matches!(self.phase, Phase::Pending | Phase::SendingCode)
-            || self.generation != generation
+        if !matches!(
+            self.phase,
+            Phase::Pending | Phase::SendingCode | Phase::ConfirmingCode
+        ) || self.generation != generation
         {
             return false;
         }
@@ -79,19 +98,27 @@ pub enum Scenario {
 
 const ACCOUNT: &str = "fixture";
 const PASSWORD: &str = "demo-pass";
+const WRONG_CODE: &str = "111111";
+const RIGHT_CODE: &str = "222222";
+const RETRY_FORM: &str = r#"<form method="post" action="/bars_web/Auth/LoginCode"><input name="AF2_Code"><input name="__RequestVerificationToken" type="hidden" value="synthetic-retry"></form>"#;
+const MAIN: &str = "/bars_web/ST_Study/Main/Main";
+const SUMMARY: &str = "/bars_web/ST_Study/Main/Summary";
+const MARKS: &str = include_str!("../../../crates/core/tests/fixtures/bars/marks.html");
+const REPORT: &str = include_str!("../../../crates/core/tests/fixtures/bars/summary.html");
 const LOGIN: &str = r#"<form method="post"><input name="Account"><input name="Password"><input name="__RequestVerificationToken" type="hidden" value="synthetic-login"></form>"#;
 const CODE: &str = r#"<form method="post" action="/bars_web/Auth/LoginCode"><input name="AF2_Code"><input name="__RequestVerificationToken" type="hidden" value="synthetic-code"></form>"#;
 
 // No socket, proxy, cookie export, or real credential is available to this adapter.
 struct Rehearsal {
     replies: u8,
+    rejected_code: bool,
     scenario: Scenario,
 }
 
 impl Transport for Rehearsal {
     async fn send(&mut self, request: Request) -> Result<Response, Failure> {
-        let (status, body) = match (self.replies, request.is_post, request.url.path()) {
-            (0, false, "/bars_web/") => (200, LOGIN),
+        let mut reply = match (self.replies, request.is_post, request.url.path()) {
+            (0, false, "/bars_web/") => reply(200, LOGIN),
             (1, true, "/bars_web/")
                 if request
                     .fields
@@ -103,9 +130,9 @@ impl Transport for Rehearsal {
                         .any(|(k, v)| k == "Password" && v == PASSWORD) =>
             {
                 match self.scenario {
-                    Scenario::Code | Scenario::DeliveryLimited => (200, CODE),
-                    Scenario::Denied => (403, ""),
-                    Scenario::BadPassword => (200, LOGIN),
+                    Scenario::Code | Scenario::DeliveryLimited => reply(200, CODE),
+                    Scenario::Denied => reply(403, ""),
+                    Scenario::BadPassword => reply(200, LOGIN),
                 }
             }
             (2, false, "/bars_web/Auth/JSON_SendAF2_Code")
@@ -116,27 +143,75 @@ impl Transport for Rehearsal {
                         .any(|(k, v)| k == "tid" && v == "3") =>
             {
                 match self.scenario {
-                    Scenario::Code => (200, r#"{"success":true}"#),
-                    Scenario::DeliveryLimited => (429, ""),
+                    Scenario::Code => reply(200, r#"{"success":true}"#),
+                    Scenario::DeliveryLimited => reply(429, ""),
                     _ => return Err(Failure::InvalidState),
                 }
             }
+            (3, true, "/bars_web/Auth/LoginCode") => {
+                let expected_token = if self.rejected_code {
+                    "synthetic-retry"
+                } else {
+                    "synthetic-code"
+                };
+                if !request
+                    .fields
+                    .iter()
+                    .any(|(k, v)| k == "__RequestVerificationToken" && v == expected_token)
+                {
+                    return Err(Failure::InvalidState);
+                }
+                if request
+                    .fields
+                    .iter()
+                    .any(|(k, v)| k == "AF2_Code" && v == RIGHT_CODE)
+                {
+                    let mut redirect = reply(302, "");
+                    redirect.location = Some(format!("{MAIN}?studentID=synthetic-a"));
+                    redirect
+                } else if request
+                    .fields
+                    .iter()
+                    .any(|(k, v)| k == "AF2_Code" && v == WRONG_CODE)
+                {
+                    self.rejected_code = true;
+                    return Ok(reply(200, RETRY_FORM));
+                } else {
+                    return Err(Failure::InvalidState);
+                }
+            }
+            (4, false, MAIN) if request.url.query() == Some("studentID=synthetic-a") => {
+                reply(200, MARKS)
+            }
+            (5, false, SUMMARY) if request.url.query() == Some("studentID=synthetic-a") => {
+                reply(200, REPORT)
+            }
             _ => return Err(Failure::InvalidState),
         };
+        if self.replies == 3 && reply.status == 302 {
+            reply
+                .set_cookie
+                .push("ses_bars=synthetic-session; Secure; HttpOnly; Path=/bars_web/".into());
+        }
         self.replies += 1;
-        Ok(Response {
-            status,
-            body: body.into(),
-            location: None,
-            set_cookie: Vec::new(),
-            retry_after: (status == 429).then_some(60),
-        })
+        Ok(reply)
+    }
+}
+
+fn reply(status: u16, body: &str) -> Response {
+    Response {
+        status,
+        body: body.into(),
+        location: None,
+        set_cookie: Vec::new(),
+        retry_after: (status == 429).then_some(60),
     }
 }
 
 async fn sign_in(scenario: Scenario) -> (Phase, Option<Client<Rehearsal>>) {
     let mut client = Client::new(Rehearsal {
         replies: 0,
+        rejected_code: false,
         scenario,
     });
     let outcome = match client.open_login().await {
@@ -159,6 +234,19 @@ async fn request_delivery(client: &mut Client<Rehearsal>) -> Phase {
     }
 }
 
+async fn confirm_code(client: &mut Client<Rehearsal>, code: &str) -> Phase {
+    let code = if code == RIGHT_CODE {
+        RIGHT_CODE
+    } else {
+        WRONG_CODE
+    };
+    match client.confirm(code).await {
+        Ok(_) => Phase::Confirmed,
+        Err(Failure::CodeRejected) => Phase::CodeRejected,
+        Err(_) => Phase::ConfirmationUnavailable,
+    }
+}
+
 pub struct Fixture {
     flow: Flow,
     client: Option<Client<Rehearsal>>,
@@ -168,8 +256,11 @@ pub struct Fixture {
     submit_focus: FocusHandle,
     cancel_focus: FocusHandle,
     delivery_focus: FocusHandle,
+    code_focus: FocusHandle,
+    confirm_focus: FocusHandle,
     account: String,
     password: String,
+    code: String,
     scenario: Scenario,
     trace: Option<Sender<String>>,
 }
@@ -185,8 +276,11 @@ impl Fixture {
             submit_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
             delivery_focus: cx.focus_handle(),
+            code_focus: cx.focus_handle(),
+            confirm_focus: cx.focus_handle(),
             account: String::new(),
             password: String::new(),
+            code: String::new(),
             scenario,
             trace,
         }
@@ -211,6 +305,7 @@ impl Fixture {
         self.client = None;
         self.account.clear();
         self.password.clear();
+        self.code.clear();
         self.focus(window);
         self.mark("cancelled");
         cx.notify();
@@ -292,6 +387,48 @@ impl Fixture {
         cx.notify();
     }
 
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.code.len() != 6 || self.client.is_none() {
+            return;
+        }
+        let Some(generation) = self.flow.start_confirmation() else {
+            return;
+        };
+        let Some(mut client) = self.client.take() else {
+            return;
+        };
+        let code = if self.code == RIGHT_CODE {
+            RIGHT_CODE
+        } else {
+            WRONG_CODE
+        };
+        self.code.clear();
+        self.focus(window);
+        self.mark("confirm-pending");
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            executor.timer(Duration::from_millis(850)).await;
+            let phase = confirm_code(&mut client, code).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.flow.finish(generation, phase) {
+                    if phase == Phase::CodeRejected {
+                        this.client = Some(client);
+                    }
+                    this.mark(match phase {
+                        Phase::Confirmed => "confirmed",
+                        Phase::CodeRejected => "code-rejected",
+                        _ => "confirmation-unavailable",
+                    });
+                    cx.notify();
+                } else {
+                    this.mark("confirm-ignored");
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         if stroke.modifiers.modified() {
@@ -302,6 +439,8 @@ impl Fixture {
         } else if stroke.key == "tab" {
             let stops: &[&FocusHandle] = if self.flow.phase == Phase::Code {
                 &[&self.delivery_focus, &self.cancel_focus]
+            } else if self.flow.phase.accepts_code() {
+                &[&self.code_focus, &self.confirm_focus, &self.cancel_focus]
             } else if self.flow.phase.accepts_credentials() {
                 &[
                     &self.account_focus,
@@ -320,10 +459,12 @@ impl Fixture {
             stops[index.map_or(0, |i| (i + step) % stops.len())].focus(window);
             cx.notify();
         } else {
-            let (field, next) = if self.account_focus.is_focused(window) {
-                (&mut self.account, &self.password_focus)
+            let (field, next, digits_only) = if self.code_focus.is_focused(window) {
+                (&mut self.code, &self.confirm_focus, true)
+            } else if self.account_focus.is_focused(window) {
+                (&mut self.account, &self.password_focus, false)
             } else if self.password_focus.is_focused(window) {
-                (&mut self.password, &self.submit_focus)
+                (&mut self.password, &self.submit_focus, false)
             } else {
                 return;
             };
@@ -335,9 +476,16 @@ impl Fixture {
                 .key_char
                 .as_deref()
                 .or(Some(stroke.key.as_str()))
-                .filter(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_graphic())
+                .filter(|s| {
+                    s.len() == 1
+                        && if digits_only {
+                            s.as_bytes()[0].is_ascii_digit()
+                        } else {
+                            s.as_bytes()[0].is_ascii_graphic()
+                        }
+                })
             {
-                if field.len() < 24 {
+                if field.len() < if digits_only { 6 } else { 24 } {
                     field.push_str(ch);
                 }
             } else {
@@ -380,7 +528,13 @@ impl Render for Fixture {
             Phase::Pending => "Проверяем вход…",
             Phase::Code => "Требуется код подтверждения. Код не отправлен.",
             Phase::SendingCode => "Запрашиваем учебный код…",
-            Phase::CodeSent => "Учебный код отправлен. Подтверждение пока недоступно.",
+            Phase::CodeSent => "Учебный код отправлен. Введите шесть цифр для подтверждения.",
+            Phase::ConfirmingCode => "Проверяем учебный код…",
+            Phase::CodeRejected => "Неверный учебный код. Введите код заново и подтвердите.",
+            Phase::Confirmed => "Учебный вход подтверждён. Реального сеанса БАРС нет.",
+            Phase::ConfirmationUnavailable => {
+                "Подтверждение недоступно. Начните учебный вход заново."
+            }
             Phase::DeliveryLimited => "Достигнут лимит отправки. Повторный запрос не запущен.",
             Phase::DeliveryUnavailable => "Не удалось запросить учебный код.",
             Phase::Denied => "В доступе отказано. Повторный вход не запущен.",
@@ -431,6 +585,22 @@ impl Render for Fixture {
                             b.bg(rgb(0x365782))
                         })
                         .on_click(cx.listener(|this, _, window, cx| this.deliver(window, cx))),
+                )
+            })
+            .when(self.flow.phase.accepts_code(), |view| {
+                view.child(field(
+                    "fixture-code",
+                    "Учебный код",
+                    &self.code,
+                    &self.code_focus,
+                ))
+                .child(
+                    super::button("fixture-confirm-code", "Подтвердить", self.code.len() == 6)
+                        .track_focus(&self.confirm_focus)
+                        .when(self.confirm_focus.is_focused(window), |b| {
+                            b.bg(rgb(0x365782))
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
                 )
             })
             .when(!editable, |view| {
@@ -512,6 +682,40 @@ mod delivery_tests {
         let send = flow.start_delivery().unwrap();
         flow.cancel();
         assert!(!flow.finish(send, Phase::CodeSent));
+        assert_eq!(flow.phase, Phase::SignIn);
+    }
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wrong_code_requires_a_new_submit_and_uses_the_refreshed_form() {
+        let (phase, client) = sign_in(Scenario::Code).await;
+        assert_eq!(phase, Phase::Code);
+        let mut client = client.unwrap();
+        assert_eq!(request_delivery(&mut client).await, Phase::CodeSent);
+        assert_eq!(
+            confirm_code(&mut client, "111111").await,
+            Phase::CodeRejected
+        );
+        assert_eq!(confirm_code(&mut client, "222222").await, Phase::Confirmed);
+    }
+
+    #[test]
+    fn cancellation_and_pending_suppress_old_or_duplicate_confirmation() {
+        let mut flow = Flow::default();
+        assert!(flow.start_confirmation().is_none());
+        let login = flow.submit().unwrap();
+        assert!(flow.finish(login, Phase::Code));
+        assert!(flow.start_confirmation().is_none());
+        let send = flow.start_delivery().unwrap();
+        assert!(flow.finish(send, Phase::CodeSent));
+        let confirm = flow.start_confirmation().unwrap();
+        assert!(flow.start_confirmation().is_none());
+        flow.cancel();
+        assert!(!flow.finish(confirm, Phase::Confirmed));
         assert_eq!(flow.phase, Phase::SignIn);
     }
 }

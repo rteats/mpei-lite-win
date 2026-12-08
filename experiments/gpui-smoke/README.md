@@ -305,8 +305,9 @@ cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked
 bash experiments/gpui-smoke/smoke-linux.sh --bars-login experiments/gpui-smoke/target/release/mpei-gpui-schedule /tmp/gpui-bars-evidence
 ```
 
-The test rehearses an explicit verification-code request and cancellation.
-No actual code is sent or confirmed and no grades are loaded.
+The test rehearses explicit delivery, cancellation, a rejected code and
+a fresh confirmation with invented digits. No actual code is sent, no real
+session is opened, and no grades are shown or saved.
 The `--bars-limited` case rehearses delivery rate limiting; sign-in refusal
 and rejected-password cases use `--bars-refusal` and `--bars-rejected`.
 The public Schedule feature excludes this entire fixture even if both build

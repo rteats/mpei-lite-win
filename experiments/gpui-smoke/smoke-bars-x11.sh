@@ -6,7 +6,7 @@ type_bars_fixture() {
     xdotool key --clearmodifiers Tab
 }
 
-delivery_frame() {
+bars_status_frame() {
     local label=$1 ink
     timeout 5s import -silent -window "$wid" "$scratch/frame.png" 2>/dev/null || return 1
     # The pending message ends left of this crop. Count light glyph pixels
@@ -14,7 +14,7 @@ delivery_frame() {
     ink=$(convert "$scratch/frame.png" -crop 250x20+240+158 +repage -colorspace Gray \
         -threshold 45% -format '%[fx:mean*w*h]' info:) || return 1
     awk -v ink="$ink" 'BEGIN { exit !(ink >= 30) }' || return 1
-    cp "$scratch/frame.png" "$out/schedule-bars-delivery-$label.png"
+    cp "$scratch/frame.png" "$out/schedule-bars-$label.png"
 }
 
 run_bars_scenario() {
@@ -50,7 +50,39 @@ run_bars_scenario() {
         xdotool key --clearmodifiers Tab Return Return
         wait_for "simulated code delivery succeeds" trace_count 'bars-fixture delivery-sent' 1
         trace_count 'bars-fixture delivery-pending' 2
-        wait_for "delivery status is painted" delivery_frame sent
+        wait_for "delivery status is painted" bars_status_frame delivery-sent
+        trace_count 'bars-fixture confirm-pending' 0
+        xdotool key --clearmodifiers Tab
+        xdotool type --clearmodifiers '11111'
+        xdotool key --clearmodifiers Tab
+        wait_for "masked code input is visible" schedule_frame bars-code-masked 800 740 30,200,293950
+        xdotool key --clearmodifiers Return
+        trace_count 'bars-fixture confirm-pending' 0
+        xdotool key --clearmodifiers Tab Tab
+        xdotool type --clearmodifiers '1'
+        xdotool key --clearmodifiers Tab Return Return
+        wait_for "one complete six-digit submission" trace_count 'bars-fixture confirm-pending' 1
+        xdotool key --clearmodifiers Escape
+        wait_for "cancelled confirmation stays signed out" trace_line 'bars-fixture confirm-ignored'
+        trace_count 'bars-fixture confirmed' 0
+        type_bars_fixture
+        xdotool key --clearmodifiers Return
+        wait_for "new sign-in asks for a code" trace_count 'bars-fixture code' 3
+        xdotool key --clearmodifiers Tab Return
+        wait_for "fresh delivery succeeds" trace_count 'bars-fixture delivery-sent' 2
+        xdotool key --clearmodifiers Tab
+        xdotool type --clearmodifiers '111111'
+        xdotool key --clearmodifiers Tab Return
+        wait_for "wrong code is distinctly rejected" trace_line 'bars-fixture code-rejected'
+        wait_for "wrong-code status is painted" bars_status_frame confirm-rejected
+        xdotool key --clearmodifiers Tab
+        xdotool type --clearmodifiers '222222'
+        xdotool key --clearmodifiers Tab Return Return
+        wait_for "correct retry completes the same challenge" trace_line 'bars-fixture confirmed'
+        wait_for "successful confirmation is painted" bars_status_frame confirmed
+        trace_count 'bars-fixture delivery-pending' 3
+        trace_count 'bars-fixture confirm-pending' 3
+        trace_count 'bars-fixture confirmed' 1
     elif [[ $scenario == --bars-limited ]]; then
         xdotool key --clearmodifiers Return
         wait_for "rate-limited fixture reaches the code prompt" trace_line 'bars-fixture code'
@@ -59,7 +91,7 @@ run_bars_scenario() {
         wait_for "simulated rate limit remains distinct" trace_line 'bars-fixture delivery-limited'
         trace_count 'bars-fixture delivery-pending' 1
         trace_count 'bars-fixture delivery-sent' 0
-        wait_for "delivery status is painted" delivery_frame limited
+        wait_for "delivery status is painted" bars_status_frame delivery-limited
     else
         local result=denied other=bad-password
         if [[ $scenario == --bars-rejected ]]; then
@@ -77,7 +109,7 @@ run_bars_scenario() {
         trace_count 'bars-fixture code' 0
         timeout 5s import -silent -window "$wid" "$out/schedule-bars-$result.png"
     fi
-    if grep -F 'demo-pass' "$out/events.log" "$out/app.log"; then
+    if grep -F -e 'demo-pass' -e '111111' -e '222222' "$out/events.log" "$out/app.log"; then
         printf 'The disposable test value appeared in a log.\n' >&2
         return 1
     fi
