@@ -1,7 +1,10 @@
 use mpei_core::schedule::{
     RemoteError, ScheduleHttp, ScheduleWeek, SearchRequest, Target, WeekStart,
 };
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::{runtime::Runtime, sync::OnceCell};
 
 #[derive(Clone)]
@@ -10,7 +13,7 @@ pub enum ScheduleService {
         runtime: Option<Arc<Runtime>>,
         client: Arc<OnceCell<ScheduleHttp>>,
     },
-    WireReplay,
+    WireReplay(Option<Arc<AtomicBool>>),
 }
 
 impl ScheduleService {
@@ -18,7 +21,10 @@ impl ScheduleService {
         if wire_replay
             && (!cfg!(feature = "public-schedule") || cfg!(feature = "schedule-update-test"))
         {
-            return Some(Self::WireReplay);
+            let offline_once = (std::env::var("MPEI_GPUI_WIRE_CACHE_TEST").as_deref()
+                == Ok("offline"))
+            .then(|| Arc::new(AtomicBool::new(true)));
+            return Some(Self::WireReplay(offline_once));
         }
         if cfg!(feature = "public-schedule") {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -40,7 +46,7 @@ impl ScheduleService {
     pub fn now(&self) -> time::OffsetDateTime {
         match self {
             Self::Public { .. } => time::OffsetDateTime::now_utc(),
-            Self::WireReplay => time::OffsetDateTime::from_unix_timestamp(1_791_153_000)
+            Self::WireReplay(_) => time::OffsetDateTime::from_unix_timestamp(1_791_153_000)
                 .expect("fixed fixture instant"),
         }
     }
@@ -62,7 +68,7 @@ impl ScheduleService {
                     .await
                     .map_err(|_| RemoteError::Unavailable)?
             }
-            Self::WireReplay => {
+            Self::WireReplay(_) => {
                 let payload = r#"[{"id":701,"label":"УЧЕБНАЯ-01","type":"group"},
                                    {"id":702,"label":"УЧЕБНАЯ-02","type":"group"}]"#;
                 let kind = request
@@ -90,14 +96,23 @@ impl ScheduleService {
                     .await
                     .map_err(|_| RemoteError::Unavailable)?
             }
-            Self::WireReplay => {
-                let payload = if target.id == 701 {
+            Self::WireReplay(offline_once) => {
+                if offline_once.as_ref().is_some_and(|first| {
+                    week.date().month() == time::Month::September
+                        || first.swap(false, Ordering::Relaxed)
+                }) {
+                    return Err(RemoteError::Unavailable);
+                }
+                let payload = if offline_once.is_some() && target.id == 701 {
+                    r#"[{"date":"2026.10.05","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная алгебра"}]"#
+                } else if target.id == 701 {
                     r#"[{"date":"2026.10.05","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная математика"},
-                        {"date":"2026.10.12","beginLesson":"11:10","endLesson":"12:45","discipline":"Учебная физика"}]"#
+                        {"date":"2026.10.12","beginLesson":"11:10","endLesson":"12:45","discipline":"Учебная физика"},
+                        {"date":"2026.09.28","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная история"}]"#
                 } else {
                     r#"[{"date":"2026.10.05","beginLesson":"13:45","endLesson":"15:20","discipline":"Учебная химия"}]"#
                 };
-                mpei_core::schedule::parse_week(payload.as_bytes(), target, week, 1)
+                mpei_core::schedule::parse_week(payload.as_bytes(), target, week, 1_791_153_000_000)
             }
         }
     }
