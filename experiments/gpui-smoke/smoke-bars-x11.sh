@@ -20,6 +20,12 @@ bars_status_frame() {
 run_bars_scenario() {
     local scenario=$1
     wait_for "synthetic Schedule startup" render_at_least 680 500
+    if [[ $scenario == --bars-login ]]; then
+        xdotool type --clearmodifiers '01'
+        wait_for "the Schedule target before BARS" trace_line 'completion all true "01"'
+        xdotool key --clearmodifiers Return Down Return
+        wait_for "open Schedule lesson before BARS" schedule_state 'schedule 2026-10-05 1:09:05 Вне сетки'
+    fi
     xdotool key --clearmodifiers ctrl+2
     wait_for "the fixture BARS form" schedule_frame bars-form 800 740 30,90,182338
     type_bars_fixture
@@ -80,9 +86,15 @@ run_bars_scenario() {
         xdotool key --clearmodifiers Tab Return Return
         wait_for "correct retry completes the same challenge" trace_line 'bars-fixture confirmed'
         wait_for "successful confirmation is painted" bars_status_frame confirmed
+        wait_for "verified grades and freshness are painted" schedule_frame bars-verified-grades 800 740 \
+            250x25+29+182@e9eff8 280x55+29+210@e9eff8
         trace_count 'bars-fixture delivery-pending' 3
         trace_count 'bars-fixture confirm-pending' 3
         trace_count 'bars-fixture confirmed' 1
+        xdotool key --clearmodifiers Escape
+        wait_for "cancelling the grades display clears the report" schedule_frame bars-grades-cleared 800 740 430,226,182338
+        xdotool key --clearmodifiers ctrl+1
+        wait_for "the same Schedule lesson returns from BARS" schedule_state 'schedule 2026-10-05 1:09:05 Вне сетки'
     elif [[ $scenario == --bars-limited ]]; then
         xdotool key --clearmodifiers Return
         wait_for "rate-limited fixture reaches the code prompt" trace_line 'bars-fixture code'
