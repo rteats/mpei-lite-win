@@ -145,6 +145,7 @@ struct Timetable {
     focus: FocusHandle,
     room_link_focus: FocusHandle,
     lecturer_link_focus: FocusHandle,
+    bars_browser_focus: FocusHandle,
     trace: Option<Sender<String>>,
     active: usize,
     viewport: (u32, u32),
@@ -386,12 +387,23 @@ impl Timetable {
         )
     }
 
+    fn tabs(&self) -> &[(&'static str, &'static str)] {
+        if self.service.is_some() {
+            &TABS[..2]
+        } else {
+            &TABS
+        }
+    }
+
     fn select_tab(&mut self, index: usize) {
-        if self.service.is_some() && index != 0 {
+        if index >= self.tabs().len() {
             return;
         }
         self.calendar = None;
-        self.reveal_slot |= self.active != index && index == 0;
+        if self.active != index && index == 0 {
+            self.reveal_slot = true;
+            self.reveal_details |= self.schedule.detail != Detail::Closed;
+        }
         self.active = index;
     }
 
@@ -463,12 +475,13 @@ impl Timetable {
                 window.remove_window();
                 return;
             }
+            let tab_count = self.tabs().len();
             let index = match (key, mods.shift) {
                 ("1", false) => Some(0),
                 ("2", false) => Some(1),
                 ("3", false) => Some(2),
-                ("tab", false) => Some((self.active + 1) % TABS.len()),
-                ("tab", true) => Some((self.active + TABS.len() - 1) % TABS.len()),
+                ("tab", false) => Some((self.active + 1) % tab_count),
+                ("tab", true) => Some((self.active + tab_count - 1) % tab_count),
                 _ => None,
             };
             if key == "d"
@@ -523,6 +536,16 @@ impl Timetable {
                 self.changed(window, cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+        if self.active == 1 && key == "tab" && !mods.modified() {
+            if self.bars_browser_focus.is_focused(window) {
+                self.focus.focus(window);
+            } else {
+                self.bars_browser_focus.focus(window);
+            }
+            cx.notify();
+            cx.stop_propagation();
             return;
         }
         if key == "f2" && !mods.modified() && !mods.shift && self.open_subject_alias(window, cx) {
@@ -1408,23 +1431,55 @@ impl Timetable {
             )
     }
 
+    fn bars_view(&self, window: &Window) -> Div {
+        div()
+            .bg(rgb(PANEL))
+            .p(px(12.))
+            .rounded_md()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(6.))
+            .child(div().font_weight(FontWeight::BOLD).child("БАРС"))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(MUTED))
+                    .child("Вход и оценки доступны на сайте МЭИ. Приложение не входит в аккаунт."),
+            )
+            .child(
+                button("open-bars-browser", "Открыть БАРС в браузере", true)
+                    .track_focus(&self.bars_browser_focus)
+                    .when(self.bars_browser_focus.is_focused(window), |button| {
+                        button.bg(rgb(TAB_ACTIVE))
+                    })
+                    .on_click(|_, _, cx| cx.open_url(mpei_core::bars::BROWSER_START)),
+            )
+    }
+
     fn tab_bar(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .gap(px(6.))
-            .children(TABS.into_iter().enumerate().map(|(index, (id, name))| {
-                button(id, name, true)
-                    .w(px(100.))
-                    .bg(rgb(if self.active == index {
-                        TAB_ACTIVE
-                    } else {
-                        PANEL
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_tab(index);
-                        this.changed(window, cx);
-                    }))
-            }))
+            .children(
+                self.tabs()
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(index, (id, name))| {
+                        button(id, name, true)
+                            .w(px(100.))
+                            .bg(rgb(if self.active == index {
+                                TAB_ACTIVE
+                            } else {
+                                PANEL
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_tab(index);
+                                this.changed(window, cx);
+                            }))
+                    }),
+            )
     }
 
     fn trace_refresh(&self) {
@@ -2310,7 +2365,7 @@ impl Render for Timetable {
                                 },
                             )),
                     )
-                    .when(self.service.is_none(), |bar| bar.child(self.tab_bar(cx))),
+                    .child(self.tab_bar(cx)),
             )
             .children(self.app_update_bar(cx))
             .child(if let Some(subject) = &self.subject_editing {
@@ -2334,7 +2389,9 @@ impl Render for Timetable {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
+                    .when(self.active == 0, |content| {
+                        content.track_scroll(&self.scroll)
+                    })
                     .p(px(16.))
                     .child(if self.active == 0 {
                         let grid = div()
@@ -2421,6 +2478,8 @@ impl Render for Timetable {
                                 self.details(wide, cx)
                                     .when(wide, |details| details.w(px(255.)).flex_shrink_0()),
                             )
+                    } else if self.active == 1 {
+                        self.bars_view(window)
                     } else {
                         div().bg(rgb(PANEL)).p(px(16.)).rounded_md().child(format!(
                             "{} · не входит в этот эксперимент",
@@ -2670,6 +2729,7 @@ fn main() {
                         focus,
                         room_link_focus: cx.focus_handle(),
                         lecturer_link_focus: cx.focus_handle(),
+                        bars_browser_focus: cx.focus_handle(),
                         trace,
                         active: 0,
                         viewport: (0, 0),
