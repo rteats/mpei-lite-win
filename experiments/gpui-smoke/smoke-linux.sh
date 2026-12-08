@@ -79,6 +79,17 @@ grep -q -E 'deviceName + = llvmpipe' "$out/vulkan.log"
 
 export MPEI_GPUI_TRACE="$out/events.log"
 unset MPEI_GPUI_PROFILE_DIR MPEI_GPUI_WEEK_SMOKE MPEI_GPUI_WIRE_CACHE_TEST
+if [[ ${mode[0]:-} == --wire ]]; then
+    # Observe the real OS-launch request without opening a browser or the portal.
+    mkdir "$scratch/browser-bin"
+    export BARS_BROWSER_LOG="$scratch/browser.log"
+    : >"$BARS_BROWSER_LOG"
+    cat >"$scratch/browser-bin/xdg-open" <<'BROWSER_STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >>"$BARS_BROWSER_LOG"
+BROWSER_STUB
+    chmod +x "$scratch/browser-bin/xdg-open"
+fi
 if [[ ${mode[0]:-} == --wire-cache ]]; then
     export XDG_DATA_HOME="$scratch/public-profile"
     export MPEI_GPUI_WIRE_CACHE_TEST=online
@@ -102,7 +113,10 @@ fi
 launch_app() {
     if [[ -n $portable_dir ]]; then
         (cd "$portable_dir"; PATH=/usr/bin:/bin exec ./MPEI-Lite-GPUI) >"$1" 2>&1 &
-    elif [[ ${mode[0]:-} == --wire || ${mode[0]:-} == --wire-cache ]]; then
+    elif [[ ${mode[0]:-} == --wire ]]; then
+        PATH="$scratch/browser-bin:$PATH" DBUS_SESSION_BUS_ADDRESS="unix:path=$scratch/no-portal" \
+            "$app" --schedule-wire-test >"$1" 2>&1 &
+    elif [[ ${mode[0]:-} == --wire-cache ]]; then
         "$app" --schedule-wire-test >"$1" 2>&1 &
     else
         "$app" >"$1" 2>&1 &
@@ -355,6 +369,20 @@ if (( ${#mode[@]} )); then
         xdotool key --clearmodifiers Down Return
         wait_for "the current week's lesson" trace_line 'state schedule 2026-10-05 1:09:20 Учебная математика'
         wait_for "painted current week details" wire_detail_painted schedule-wire-current.png
+        xdotool key --clearmodifiers ctrl+2
+        wait_for "BARS tab opens without leaving the app" latest_trace 'state ' 'state bars 2026-10-05 1:09:20 Учебная математика'
+        wait_for "BARS sign-in button is visible" schedule_frame wire-bars 800 740 \
+            35,154,293950 150x21+30+143@e9eff8
+        test ! -s "$BARS_BROWSER_LOG"
+        expected_bars='https://bars.mpei.ru/bars_web/Auth/Menu'
+        bars_launches() { [[ $(cat "$BARS_BROWSER_LOG") == "$1" ]]; }
+        schedule_click 95 153
+        wait_for "mouse opens only the official BARS sign-in" bars_launches "$expected_bars"
+        xdotool key --clearmodifiers Tab Return
+        wait_for "keyboard opens only the same official BARS sign-in" bars_launches "$(printf '%s\n%s' "$expected_bars" "$expected_bars")"
+        xdotool key --clearmodifiers ctrl+1
+        wait_for "returning from BARS keeps the open lesson" latest_trace 'state ' 'state schedule 2026-10-05 1:09:20 Учебная математика'
+        wait_for "restored lesson remains visible" wire_detail_painted schedule-wire-after-bars.png
         xdotool mousemove --window "$wid" 749 94 click 1
         wait_for "the next week" trace_line 'public-week 701 2026-10-12 ready'
         xdotool key --clearmodifiers Down Return
