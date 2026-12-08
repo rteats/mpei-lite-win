@@ -288,6 +288,11 @@ if (( ${#mode[@]} )); then
         wait_for "elapsed progress clears while details stay visible" progress_pixels 0 0 schedule-progress-ended.png
         wait_for "selected lesson stays open" wire_detail_painted schedule-progress-details.png
         trace_count 'public-week loading 701 2026-10-05' 1
+        xdotool key --clearmodifiers ctrl+r
+        wait_for "unchanged timetable refresh completes" trace_count 'public-week 701 2026-10-05 ready' 2
+        wait_for "unchanged refresh keeps the selected lesson open" latest_trace 'state ' 'state schedule 2026-10-05 1:09:20 Учебная математика'
+        wait_for "open details after unchanged refresh are painted" wire_detail_painted schedule-progress-after-refresh.png
+        trace_count 'public-week loading 701 2026-10-05' 2
         xdotool key --clearmodifiers ctrl+q
         wait "$pid"
         pid=

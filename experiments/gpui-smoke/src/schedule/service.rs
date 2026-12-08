@@ -138,7 +138,12 @@ impl ScheduleService {
                 } else {
                     r#"[{"date":"2026.10.05","beginLesson":"13:45","endLesson":"15:20","discipline":"Учебная химия"}]"#
                 };
-                mpei_core::schedule::parse_week(payload.as_bytes(), target, week, 1_791_153_000_000)
+                mpei_core::schedule::parse_week(
+                    payload.as_bytes(),
+                    target,
+                    week,
+                    self.now().unix_timestamp() as u64 * 1000,
+                )
             }
         }
     }
