@@ -87,6 +87,12 @@ jobs:
           bash experiments/gpui-smoke/smoke-linux.sh --wire
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-wire-linux
+      - name: Restart the public Schedule view with a cached week and unavailable network
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'main'
+        run: >-
+          bash experiments/gpui-smoke/smoke-linux.sh --wire-cache
+          experiments/gpui-smoke/target/release/mpei-gpui-schedule
+          gpui-evidence-wire-cache-linux
       - name: Verify the synthetic Schedule profile across app restarts
         run: >-
           bash experiments/gpui-smoke/smoke-linux.sh --profile
@@ -156,6 +162,7 @@ jobs:
             gpui-evidence-schedule-update-linux/
             gpui-evidence-portable-linux/
             gpui-evidence-wire-linux/
+            gpui-evidence-wire-cache-linux/
             gpui-release-update-linux/
           if-no-files-found: warn
 
@@ -220,6 +227,13 @@ jobs:
             -Executable experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe `
             -Schedule -WireSchedule -Samples 1 -NoScreenshots `
             -OutputDirectory gpui-evidence-wire-windows
+      - name: Reopen the cached public timetable on Windows after a failed refresh
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'main'
+        shell: powershell
+        run: |
+          ./experiments/gpui-smoke/smoke-windows.ps1 `
+            -Executable experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe `
+            -Schedule -WireCache -OutputDirectory gpui-evidence-wire-cache-windows
       - name: Test proof and open the disposable updater window
         if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update","experiment/45-gpui-release-cutover","experiment/75-gpui-rolling-publish","release/gpui-schedule-candidate"]'), github.head_ref)
         shell: powershell
@@ -391,6 +405,7 @@ jobs:
             gpui-evidence-schedule-update-windows/
             gpui-evidence-portable-windows/
             gpui-evidence-wire-windows/
+            gpui-evidence-wire-cache-windows/
             gpui-release-update-windows/
             gpui-performance-windows/
             experiments/gpui-smoke/target/release/mpei-gpui-schedule.exe
@@ -399,7 +414,7 @@ jobs:
 
   signal-update-demo:
     needs: [audit, linux, windows]
-    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update","experiment/45-gpui-release-cutover","experiment/75-gpui-rolling-publish","release/gpui-schedule-candidate","fix/75-windows-release-notices"]'), github.head_ref)
+    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update","experiment/45-gpui-release-cutover","experiment/75-gpui-rolling-publish","release/gpui-schedule-candidate","fix/75-windows-release-notices","fix/82-gpui-offline-schedule"]'), github.head_ref)
     permissions:
       pull-requests: write
     runs-on: ubuntu-24.04
