@@ -4,13 +4,13 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [--schedule|--profile|--portable|--cache|--app-update|--wire|--wire-cache] [--existing-display] /path/to/app /path/to/evidence" >&2
+    echo "Usage: $0 [--schedule|--profile|--portable|--cache|--app-update|--wire|--wire-cache|--wire-progress] [--existing-display] /path/to/app /path/to/evidence" >&2
     exit 2
 }
 
 mode=()
 title='MPEI GPUI Feasibility'
-if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --portable || ${1:-} == --cache || ${1:-} == --app-update || ${1:-} == --wire || ${1:-} == --wire-cache ]]; then
+if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --portable || ${1:-} == --cache || ${1:-} == --app-update || ${1:-} == --wire || ${1:-} == --wire-cache || ${1:-} == --wire-progress ]]; then
     mode=("$1")
     title='MPEI GPUI Schedule'
     shift
@@ -78,7 +78,12 @@ grep -q -E 'deviceType + = PHYSICAL_DEVICE_TYPE_CPU' "$out/vulkan.log"
 grep -q -E 'deviceName + = llvmpipe' "$out/vulkan.log"
 
 export MPEI_GPUI_TRACE="$out/events.log"
-unset MPEI_GPUI_PROFILE_DIR MPEI_GPUI_WEEK_SMOKE MPEI_GPUI_WIRE_CACHE_TEST
+unset MPEI_GPUI_PROFILE_DIR MPEI_GPUI_WEEK_SMOKE MPEI_GPUI_WIRE_CACHE_TEST MPEI_GPUI_WIRE_PROGRESS_CLOCK
+if [[ ${mode[0]:-} == --wire-progress ]]; then
+    export XDG_DATA_HOME="$scratch/public-profile" TZ=Pacific/Honolulu
+    export MPEI_GPUI_WIRE_PROGRESS_CLOCK="$scratch/clock"
+    date -u -d '2026-10-05 06:20:00' +%s >"$MPEI_GPUI_WIRE_PROGRESS_CLOCK"
+fi
 if [[ ${mode[0]:-} == --wire-cache ]]; then
     export XDG_DATA_HOME="$scratch/public-profile"
     export MPEI_GPUI_WIRE_CACHE_TEST=online
@@ -102,7 +107,7 @@ fi
 launch_app() {
     if [[ -n $portable_dir ]]; then
         (cd "$portable_dir"; PATH=/usr/bin:/bin exec ./MPEI-Lite-GPUI) >"$1" 2>&1 &
-    elif [[ ${mode[0]:-} == --wire || ${mode[0]:-} == --wire-cache ]]; then
+    elif [[ ${mode[0]:-} == --wire || ${mode[0]:-} == --wire-cache || ${mode[0]:-} == --wire-progress ]]; then
         "$app" --schedule-wire-test >"$1" 2>&1 &
     else
         "$app" >"$1" 2>&1 &
@@ -254,6 +259,38 @@ if (( ${#mode[@]} )); then
     elif [[ ${mode[0]} == --cache ]]; then
         source "$(dirname -- "$0")/smoke-cache-x11.sh"
         run_cache_scenario
+    elif [[ ${mode[0]} == --wire-progress ]]; then
+        progress_pixels() {
+            local min=$1 max=$2 dest=$3 count
+            timeout 5s import -silent -window "$wid" "$scratch/frame.png" 2>/dev/null || return 1
+            count=$(convert "$scratch/frame.png" -alpha off -colorspace sRGB -depth 8 \
+                -format %c histogram:info: | awk '/#54CCAA / {count += $1} END {print count+0}') || return 1
+            (( min <= count && count <= max )) || return 1
+            cp "$scratch/frame.png" "$out/$dest"
+        }
+        progress_clock() {
+            date -u -d "$1" +%s >"$scratch/next-clock"
+            mv "$scratch/next-clock" "$MPEI_GPUI_WIRE_PROGRESS_CLOCK"
+        }
+        wait_for "Schedule window" render_at_least 680 500
+        xdotool type --clearmodifiers '01'
+        wait_for "synthetic group search" trace_line 'completion all true "01"'
+        xdotool key --clearmodifiers Return
+        wait_for "Moscow week" trace_line 'public-week 701 2026-10-05 ready'
+        wait_for "no filled progress at class start" progress_pixels 0 0 schedule-progress-start.png
+        progress_clock '2026-10-05 06:43:45'
+        wait_for "quarter progress without user input" progress_pixels 60 100 schedule-progress-quarter.png
+        progress_clock '2026-10-05 07:31:15'
+        wait_for "three-quarter progress without user input" progress_pixels 200 300 schedule-progress-active.png
+        xdotool key --clearmodifiers Down Return
+        wait_for "open subject details" trace_line 'state schedule 2026-10-05 1:09:20 Учебная математика'
+        progress_clock '2026-10-05 07:55:00'
+        wait_for "elapsed progress clears while details stay visible" progress_pixels 0 0 schedule-progress-ended.png
+        wait_for "selected lesson stays open" wire_detail_painted schedule-progress-details.png
+        trace_count 'public-week loading 701 2026-10-05' 1
+        xdotool key --clearmodifiers ctrl+q
+        wait "$pid"
+        pid=
     elif [[ ${mode[0]} == --wire-cache ]]; then
         wait_for "Schedule window" render_at_least 680 500
         xdotool type --clearmodifiers '01'

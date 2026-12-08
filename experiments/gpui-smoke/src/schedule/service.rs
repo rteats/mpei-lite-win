@@ -46,8 +46,14 @@ impl ScheduleService {
     pub fn now(&self) -> time::OffsetDateTime {
         match self {
             Self::Public { .. } => time::OffsetDateTime::now_utc(),
-            Self::WireReplay(_) => time::OffsetDateTime::from_unix_timestamp(1_791_153_000)
-                .expect("fixed fixture instant"),
+            Self::WireReplay(_) => std::env::var_os("MPEI_GPUI_WIRE_PROGRESS_CLOCK")
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .and_then(|contents| contents.trim().parse().ok())
+                .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
+                .unwrap_or_else(|| {
+                    time::OffsetDateTime::from_unix_timestamp(1_791_153_000)
+                        .expect("fixed fixture instant")
+                }),
         }
     }
 
