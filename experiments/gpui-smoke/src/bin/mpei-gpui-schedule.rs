@@ -2329,7 +2329,11 @@ impl Render for Timetable {
                 }
             }
             self.viewport = dimensions;
-            self.reveal_slot = true;
+            if !wide && self.calendar.is_none() && self.schedule.detail != Detail::Closed {
+                self.reveal_details = true;
+            } else {
+                self.reveal_slot = true;
+            }
             self.trace(format_args!(
                 "render {} {} {}",
                 dimensions.0,

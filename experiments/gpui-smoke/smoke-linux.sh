@@ -498,8 +498,23 @@ if (( ${#mode[@]} )); then
             100,139,182338 110,191,365782 100,266,245d67
         xdotool key --clearmodifiers Return
         wait_for "the group reopens before the short-window test" trace_count 'public-week 701 2026-10-05 ready' 4
+        xdotool windowsize --sync "$wid" 1120 740
+        wait_for "wide viewport before opening the lesson" schedule_render '1120 740 wide'
+        xdotool key --clearmodifiers Down Return
+        wait_for "open the lesson before resizing" latest_trace 'state ' 'state schedule 2026-10-05 1:09:20 Учебная математика'
+        xdotool windowsize --sync "$wid" 680 500
+        wait_for "the open lesson survives resizing to a short window" schedule_render '680 500 compact'
+        wait_for "the same open lesson remains visible after resizing" schedule_frame wire-resized-open-lesson 680 500 \
+            600,465,182338 230x92+24+385@e9eff8
+        xdotool key --clearmodifiers Escape
+        wait_for "Escape still restores the highlighted slot after resizing" schedule_frame wire-resized-closed-lesson 680 500 \
+            130,80,293950 640,85,293950 70x38+96+179@245d67
+        xdotool windowsize --sync "$wid" 800 740
+        wait_for "restore the default viewport" schedule_render '800 740 compact'
         xdotool windowsize --sync "$wid" 680 500
         wait_for "supported minimum viewport" schedule_render '680 500 compact'
+        wait_for "resizing with details closed keeps the slot visible" schedule_frame wire-resized-closed-again 680 500 \
+            130,80,293950 640,85,293950 70x38+96+179@245d67
         xdotool key --clearmodifiers Down Return
         wait_for "Enter opens the short-window lesson" latest_trace 'state ' 'state schedule 2026-10-05 1:09:20 Учебная математика'
         wait_for "opened lesson panel is visible in the short window" schedule_frame wire-short-lesson 680 500 \
