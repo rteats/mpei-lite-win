@@ -53,7 +53,10 @@ run_search_scenario() {
     wait_for "first-run without a selected target" search_state 'schedule open all idle "" []'
     record_first_frame
 
-    xdotool key --clearmodifiers U0422 E C U0422 minus 0 1
+    # Paste the exact mixed-script query through the real editor. Xdotool's
+    # dynamic Unicode keymap can lose the first Cyrillic character on Xvfb.
+    printf '%s' 'ТECТ-01' | xclip -selection clipboard -in -target UTF8_STRING
+    xdotool key --clearmodifiers ctrl+v
     wait_for "mixed-script local group before fake completion" search_state 'schedule open all searching "ТECТ-01" [ТЕСТ-01]'
     wait_for "debounced query dispatched" trace_line 'dispatch all "ТECТ-01"'
     # Select a different filter while the first fake result is in flight.
