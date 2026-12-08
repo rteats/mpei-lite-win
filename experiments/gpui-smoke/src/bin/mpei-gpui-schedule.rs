@@ -3,6 +3,9 @@
 
 #[path = "../schedule/app_update.rs"]
 mod app_update;
+#[cfg(all(feature = "bars-login-fixture", not(feature = "public-schedule")))]
+#[path = "../bars_fixture.rs"]
+mod bars_fixture;
 #[path = "../schedule/calendar.rs"]
 mod calendar;
 #[path = "../schedule/clipboard.rs"]
@@ -146,6 +149,8 @@ struct Timetable {
     room_link_focus: FocusHandle,
     lecturer_link_focus: FocusHandle,
     bars_browser_focus: FocusHandle,
+    #[cfg(all(feature = "bars-login-fixture", not(feature = "public-schedule")))]
+    bars_fixture: Option<Entity<bars_fixture::Fixture>>,
     trace: Option<Sender<String>>,
     active: usize,
     viewport: (u32, u32),
@@ -202,6 +207,12 @@ impl Timetable {
             input.read(cx).focus.focus(window);
         } else {
             self.focus.focus(window);
+            #[cfg(all(feature = "bars-login-fixture", not(feature = "public-schedule")))]
+            if self.active == 1
+                && let Some(fixture) = &self.bars_fixture
+            {
+                fixture.read(cx).focus(window);
+            }
         }
         if let Some(refresh) = &mut self.refresh {
             refresh.select(self.schedule.week().snapshot.key());
@@ -1432,6 +1443,10 @@ impl Timetable {
     }
 
     fn bars_view(&self, window: &Window) -> Div {
+        #[cfg(all(feature = "bars-login-fixture", not(feature = "public-schedule")))]
+        if let Some(fixture) = &self.bars_fixture {
+            return div().child(fixture.clone());
+        }
         div()
             .bg(rgb(PANEL))
             .p(px(12.))
@@ -2495,6 +2510,13 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     let option = args.next();
     let mode = option.as_deref().and_then(std::ffi::OsStr::to_str);
+    #[cfg(all(feature = "bars-login-fixture", not(feature = "public-schedule")))]
+    let bars_scenario = match mode {
+        Some("--bars-login-fixture") => Some(bars_fixture::Scenario::Code),
+        Some("--bars-refusal-fixture") => Some(bars_fixture::Scenario::Denied),
+        Some("--bars-rejected-fixture") => Some(bars_fixture::Scenario::BadPassword),
+        _ => None,
+    };
     let trust = release_install::Trust::from_build();
     if mode == Some("--mpei-update-worker") {
         let run = || -> std::io::Result<()> {
@@ -2730,6 +2752,13 @@ fn main() {
                         room_link_focus: cx.focus_handle(),
                         lecturer_link_focus: cx.focus_handle(),
                         bars_browser_focus: cx.focus_handle(),
+                        #[cfg(all(
+                            feature = "bars-login-fixture",
+                            not(feature = "public-schedule")
+                        ))]
+                        bars_fixture: bars_scenario.map(|scenario| {
+                            cx.new(|cx| bars_fixture::Fixture::new(scenario, trace.clone(), cx))
+                        }),
                         trace,
                         active: 0,
                         viewport: (0, 0),
