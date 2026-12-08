@@ -131,6 +131,10 @@ impl ScheduleService {
                 {
                     r#"[{"date":"2026.10.12","beginLesson":"15:35","endLesson":"17:10",
                         "discipline":"Учебная оптика","lecturer":"Учебный преподаватель 96"}]"#
+                } else if target.id == 701 && self.now().unix_timestamp() == 1_791_187_800 {
+                    // The clock-controlled replay inserts a row before the selected class.
+                    r#"[{"date":"2026.10.05","beginLesson":"08:35","endLesson":"09:10","discipline":"Учебная консультация"},
+                        {"date":"2026.10.05","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная математика"}]"#
                 } else if target.id == 701 {
                     r#"[{"date":"2026.10.05","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная математика"},
                         {"date":"2026.10.12","beginLesson":"11:10","endLesson":"12:45","discipline":"Учебная физика","auditorium":"Т-206","lecturer":"Учебный преподаватель 96"},

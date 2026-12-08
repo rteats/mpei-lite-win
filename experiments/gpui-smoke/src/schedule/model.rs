@@ -213,9 +213,20 @@ impl FixtureSchedule {
             // A new fetch timestamp doesn't change row or lesson indices.
             current.snapshot = snapshot;
         } else {
-            *current = Week::from_snapshot(snapshot);
-            self.selected = None;
-            self.detail = Detail::Closed;
+            let updated = Week::from_snapshot(snapshot);
+            self.selected = self.selected.and_then(|(row, day)| {
+                let previous = current.rows.get(row)?;
+                let lessons = previous.cells.get(day)?;
+                let row = updated
+                    .rows
+                    .iter()
+                    .position(|row| row.start == previous.start && &row.cells[day] == lessons)?;
+                Some((row, day))
+            });
+            if self.selected.is_none() {
+                self.detail = Detail::Closed;
+            }
+            *current = updated;
         }
     }
 
@@ -327,6 +338,41 @@ mod tests {
         lesson.name = "Другое занятие".into();
         model.replace_current(changed);
         assert_eq!(model.lessons((0, 0))[0].name, "Другое занятие");
+        assert_eq!(model.selected, None);
+        assert!(model.detail == Detail::Closed);
+    }
+
+    #[test]
+    fn refresh_remaps_an_unchanged_open_slot_after_an_earlier_row_is_inserted() {
+        let now = OffsetDateTime::from_unix_timestamp(1_791_153_000).unwrap();
+        let mut model = FixtureSchedule::public(now);
+        let [target, _, _, _] = super::super::search::targets();
+        let monday = model.week().snapshot.week;
+        model.select_public(target.clone(), monday);
+        model.replace_current(parse_week(FIXTURE, target, monday, 1).unwrap());
+        model.open_slot((0, 0));
+        assert_eq!(model.lessons((0, 0))[0].name, "Вне сетки");
+
+        let mut changed = model.week().snapshot.clone();
+        let mut added = changed.days[0].lessons[0].clone();
+        added.start = "07:15".into();
+        added.end = "08:00".into();
+        added.name = "Новая консультация".into();
+        changed.days[0].lessons.push(added);
+        changed.fetched_at_ms = 2;
+        model.replace_current(changed);
+
+        assert_eq!(model.lessons((0, 0))[0].name, "Новая консультация");
+        let selected = model.selected.expect("the unchanged slot remains selected");
+        assert_eq!(selected, (1, 0));
+        assert_eq!(model.lessons(selected)[0].name, "Вне сетки");
+        assert!(model.detail == Detail::Lesson(0));
+
+        let mut removed = model.week().snapshot.clone();
+        removed.days[0]
+            .lessons
+            .retain(|lesson| lesson.name != "Вне сетки");
+        model.replace_current(removed);
         assert_eq!(model.selected, None);
         assert!(model.detail == Detail::Closed);
     }
