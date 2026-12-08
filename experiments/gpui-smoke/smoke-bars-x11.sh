@@ -6,6 +6,17 @@ type_bars_fixture() {
     xdotool key --clearmodifiers Tab
 }
 
+delivery_frame() {
+    local label=$1 ink
+    timeout 5s import -silent -window "$wid" "$scratch/frame.png" 2>/dev/null || return 1
+    # The pending message ends left of this crop. Count light glyph pixels
+    # rather than exact foreground colors, which vary with hinting and fonts.
+    ink=$(convert "$scratch/frame.png" -crop 250x20+240+158 +repage -colorspace Gray \
+        -threshold 45% -format '%[fx:mean*w*h]' info:) || return 1
+    awk -v ink="$ink" 'BEGIN { exit !(ink >= 30) }' || return 1
+    cp "$scratch/frame.png" "$out/schedule-bars-delivery-$label.png"
+}
+
 run_bars_scenario() {
     local scenario=$1
     wait_for "synthetic Schedule startup" render_at_least 680 500
@@ -27,6 +38,28 @@ run_bars_scenario() {
         trace_count 'bars-fixture pending' 2
         trace_count 'bars-fixture code' 1
         timeout 5s import -silent -window "$wid" "$out/schedule-bars-code.png"
+        trace_count 'bars-fixture delivery-pending' 0
+        xdotool key --clearmodifiers Tab Return Return
+        wait_for "one explicit delivery request" trace_count 'bars-fixture delivery-pending' 1
+        xdotool key --clearmodifiers Escape
+        wait_for "cancelled delivery cannot restore the challenge" trace_line 'bars-fixture delivery-ignored'
+        trace_count 'bars-fixture delivery-sent' 0
+        type_bars_fixture
+        xdotool key --clearmodifiers Return
+        wait_for "an explicit fresh sign-in restores the code prompt" trace_count 'bars-fixture code' 2
+        xdotool key --clearmodifiers Tab Return Return
+        wait_for "simulated code delivery succeeds" trace_count 'bars-fixture delivery-sent' 1
+        trace_count 'bars-fixture delivery-pending' 2
+        wait_for "delivery status is painted" delivery_frame sent
+    elif [[ $scenario == --bars-limited ]]; then
+        xdotool key --clearmodifiers Return
+        wait_for "rate-limited fixture reaches the code prompt" trace_line 'bars-fixture code'
+        trace_count 'bars-fixture delivery-pending' 0
+        schedule_click 65 201
+        wait_for "simulated rate limit remains distinct" trace_line 'bars-fixture delivery-limited'
+        trace_count 'bars-fixture delivery-pending' 1
+        trace_count 'bars-fixture delivery-sent' 0
+        wait_for "delivery status is painted" delivery_frame limited
     else
         local result=denied other=bad-password
         if [[ $scenario == --bars-rejected ]]; then

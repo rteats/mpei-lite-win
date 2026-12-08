@@ -4,13 +4,13 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [--schedule|--profile|--portable|--cache|--app-update|--wire|--wire-cache|--bars-login|--bars-refusal|--bars-rejected] [--existing-display] /path/to/app /path/to/evidence" >&2
+    echo "Usage: $0 [--schedule|--profile|--portable|--cache|--app-update|--wire|--wire-cache|--bars-login|--bars-refusal|--bars-rejected|--bars-limited] [--existing-display] /path/to/app /path/to/evidence" >&2
     exit 2
 }
 
 mode=()
 title='MPEI GPUI Feasibility'
-if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --portable || ${1:-} == --cache || ${1:-} == --app-update || ${1:-} == --wire || ${1:-} == --wire-cache || ${1:-} == --bars-login || ${1:-} == --bars-refusal || ${1:-} == --bars-rejected ]]; then
+if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --portable || ${1:-} == --cache || ${1:-} == --app-update || ${1:-} == --wire || ${1:-} == --wire-cache || ${1:-} == --bars-login || ${1:-} == --bars-refusal || ${1:-} == --bars-rejected || ${1:-} == --bars-limited ]]; then
     mode=("$1")
     title='MPEI GPUI Schedule'
     shift

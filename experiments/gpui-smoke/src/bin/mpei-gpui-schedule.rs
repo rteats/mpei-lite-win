@@ -2513,6 +2513,7 @@ fn main() {
     #[cfg(all(feature = "bars-login-fixture", not(feature = "public-schedule")))]
     let bars_scenario = match mode {
         Some("--bars-login-fixture") => Some(bars_fixture::Scenario::Code),
+        Some("--bars-limited-fixture") => Some(bars_fixture::Scenario::DeliveryLimited),
         Some("--bars-refusal-fixture") => Some(bars_fixture::Scenario::Denied),
         Some("--bars-rejected-fixture") => Some(bars_fixture::Scenario::BadPassword),
         _ => None,
