@@ -425,6 +425,17 @@ impl Timetable {
                 cx.stop_propagation();
                 return;
             }
+            if key == "r"
+                && !mods.shift
+                && self.active == 0
+                && !self.search_open
+                && self.calendar.is_none()
+                && self.service.is_some()
+            {
+                self.begin_public_week(true, cx);
+                cx.stop_propagation();
+                return;
+            }
             if key == "g" && !mods.shift && self.active == 0 && !self.search_open {
                 self.open_calendar(window, cx);
                 cx.stop_propagation();
@@ -738,17 +749,19 @@ impl Timetable {
         self.changed(window, cx);
     }
 
-    fn begin_public_week(&mut self, retry: bool, cx: &mut Context<Self>) {
+    fn begin_public_week(&mut self, manual: bool, cx: &mut Context<Self>) {
         let Some(service) = self.service.clone() else {
             return;
         };
         let snapshot = &self.schedule.week().snapshot;
         let key = snapshot.key();
-        if snapshot.target.id <= 0 || (!retry && self.requested_week == Some(key)) {
+        if snapshot.target.id <= 0
+            || (self.requested_week == Some(key) && (!manual || self.search.state.week_pending()))
+        {
             return;
         }
         self.requested_week = Some(key);
-        let force_network = retry || key.week >= self.schedule.today();
+        let force_network = manual || key.week >= self.schedule.today();
         let Some(request) = self.search.state.begin_week(key, None, force_network) else {
             return;
         };
@@ -759,7 +772,7 @@ impl Timetable {
             key.week.date()
         ));
         let executor = cx.background_executor().clone();
-        let cache = self.public_cache.clone().filter(|_| !retry);
+        let cache = self.public_cache.clone().filter(|_| !manual);
         cx.spawn(async move |this, cx| {
             if let Some(path) = cache {
                 let cached = executor
@@ -794,7 +807,7 @@ impl Timetable {
                         && key.week.date().day() == 5
                     {
                         let delay =
-                            if !retry && matches!(service, ScheduleService::WireReplay(Some(_))) {
+                            if !manual && matches!(service, ScheduleService::WireReplay(Some(_))) {
                                 2500
                             } else {
                                 1000
@@ -842,14 +855,32 @@ impl Timetable {
         cx.notify();
     }
 
+    fn public_refresh_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        self.service.as_ref()?;
+        let enabled =
+            self.schedule.week().snapshot.target.id > 0 && !self.search.state.week_pending();
+        Some(
+            button("refresh-public-week", "Обновить · Ctrl+R", enabled)
+                .h(px(18.))
+                .when(enabled, |button| {
+                    button.on_click(cx.listener(|this, _, _, cx| this.begin_public_week(true, cx)))
+                }),
+        )
+    }
+
     fn public_week_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
         self.service.as_ref()?;
         let snapshot = &self.schedule.week().snapshot;
-        let cached = self.search.state.visible_week().is_some_and(|visible| {
-            visible.week.key() == snapshot.key()
-                && visible.source == mpei_core::schedule::ScheduleSource::Cache
-        });
-        let freshness = if cached {
+        let visible = self
+            .search
+            .state
+            .visible_week()
+            .filter(|visible| visible.week.key() == snapshot.key());
+        let cached = visible
+            .is_some_and(|visible| visible.source == mpei_core::schedule::ScheduleSource::Cache);
+        let pending = self.search.state.week_pending();
+        let failed = self.search.state.week_error().is_some();
+        let freshness = if cached || (visible.is_some() && (pending || failed)) {
             snapshot
                 .fetched_at_moscow()
                 .map(|time| {
@@ -865,16 +896,18 @@ impl Timetable {
         } else {
             String::new()
         };
-        let pending = self.search.state.week_pending();
-        let failed = self.search.state.week_error().is_some();
         let message = if snapshot.target.id <= 0 {
             "Найдите свою группу через поиск."
         } else if cached && failed {
             "Кеш · не удалось обновить"
         } else if cached && pending {
             "Кеш · обновляем расписание…"
+        } else if pending && visible.is_some() {
+            "Обновляем расписание…"
         } else if pending {
             "Загружаем расписание…"
+        } else if failed && visible.is_some() {
+            "Не удалось обновить расписание."
         } else if failed {
             "Не удалось загрузить расписание."
         } else if snapshot.days.iter().all(|day| day.lessons.is_empty()) {
@@ -2045,11 +2078,20 @@ impl Render for Timetable {
                                         bar.gap(px(8.)).child(refresh)
                                     })
                                     .child(
-                                        button("open-search", "Поиск · Ctrl+F", true)
-                                            .h(px(18.))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_search(window, cx)
-                                            })),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .children(self.public_refresh_button(cx))
+                                            .child(
+                                                button("open-search", "Поиск · Ctrl+F", true)
+                                                    .h(px(18.))
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.open_search(window, cx)
+                                                        },
+                                                    )),
+                                            ),
                                     ),
                             )
                             .when(self.schedule.outside_fixtures(), |grid| {

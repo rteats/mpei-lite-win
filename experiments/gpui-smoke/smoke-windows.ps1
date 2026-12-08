@@ -421,9 +421,16 @@ function Invoke-WireCache {
                     $state -like 'state schedule 2026-09-28 1:09:20 *' -and $state -notlike '* closed'
                 } 'The cached historical lesson did not open.')
                 Save-NativeFrame $hwnd (Join-Path $evidence 'schedule-historical-offline.png')
+                if (@(Read-Trace $trace) -contains 'public-week 701 2026-09-28 error') { throw 'Opening the historical cache made a redundant request.' }
+                [GpuiSmoke]::ControlKey($hwnd, 0x52, $false) # Ctrl+R
+                [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-09-28 error' } 'Manual refresh did not request the open historical week.')
+                [void](Wait-Smoke $proc {
+                    $state = Last-Trace $trace 'state '
+                    $state -like 'state schedule 2026-09-28 1:09:20 *' -and $state -notlike '* closed'
+                } 'Failed manual refresh lost the open lesson.')
+                Save-NativeFrame $hwnd (Join-Path $evidence 'schedule-manual-refresh-offline.png')
                 [GpuiSmoke]::Key($hwnd, 0x21)
                 [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-09-21 error' } 'A never-viewed week did not request its timetable.')
-                if (@(Read-Trace $trace) -contains 'public-week 701 2026-09-28 error') { throw 'A cache hit made a redundant network request.' }
             }
             if (![GpuiSmoke]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) -or
                 !$proc.WaitForExit(5000) -or $proc.ExitCode -ne 0) { throw 'Schedule did not close cleanly.' }

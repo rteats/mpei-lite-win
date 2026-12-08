@@ -11,7 +11,8 @@ week was loaded successfully before, the cached timetable appears while the app
 refreshes. A failed refresh keeps lessons readable and shows the previous
 retrieval time in Moscow time. A previously viewed historical week in the
 Schedule retention window opens directly from the saved copy, without waiting
-for a request; an uncached week still uses the service. A locally built
+for a request; an uncached week still uses the service. Use Refresh or Ctrl+R
+to check the open timetable without changing weeks. A locally built
 application is not a published release.
 
 CI builds without the public feature for the UI tests. Its `--schedule-wire-test` mode sends bounded invented JSON through the existing parser without network access, and uses the same search UI, selection, and stale request handling. The normal fixture mode and its tests are unchanged. The public feature disables fixture selection, the fixture updater, and trace output. Hosted CI links but does not run the public executable or contact the university.
