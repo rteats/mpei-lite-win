@@ -6,7 +6,8 @@ Build the actual Schedule client from the repository root:
 cargo build --manifest-path experiments/gpui-smoke/Cargo.toml --release --locked --features public-schedule --bin mpei-gpui-schedule
 ```
 
-Open the app, type a group name or code, choose a result, and use the week buttons or Page Up and Page Down. The app uses the existing unauthenticated Schedule API and computes the starting week in Moscow time. A failed week request offers Retry; an empty valid week isn't treated as a failed request. There is no request until search or week selection, and no dummy timetable or fixtures in the public UI. The program restores its last selected group at the next launch. If its current
+Open the app, type a group name or code, choose a result, and use the week buttons or Page Up and Page Down. The app uses the existing unauthenticated Schedule API. Today or Home
+uses the current Moscow week, even if the app has stayed open overnight. A failed week request offers Retry; an empty valid week isn't treated as a failed request. There is no request until search or week selection, and no dummy timetable or fixtures in the public UI. The program restores its last selected group at the next launch. If its current
 week was loaded successfully before, the cached timetable appears while the app
 refreshes. A failed refresh keeps lessons readable and shows the previous
 retrieval time in Moscow time. A previously viewed historical week in the
