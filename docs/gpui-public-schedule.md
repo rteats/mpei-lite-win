@@ -11,7 +11,9 @@ week was loaded successfully before, the cached timetable appears while the app
 refreshes. A failed refresh keeps lessons readable and shows the previous
 retrieval time in Moscow time. A previously viewed historical week in the
 Schedule retention window opens directly from the saved copy, without waiting
-for a request; an uncached week still uses the service. Use Refresh or Ctrl+R
+for a request. Upcoming weeks you have already viewed within the retention
+window also stay readable while refreshing and when the refresh fails.
+An uncached week still uses the service. Use Refresh or Ctrl+R
 to check the open timetable without changing weeks. A locally built
 application is not a published release.
 

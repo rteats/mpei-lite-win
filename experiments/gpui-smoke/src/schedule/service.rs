@@ -98,8 +98,10 @@ impl ScheduleService {
             }
             Self::WireReplay(offline_once) => {
                 if offline_once.as_ref().is_some_and(|first| {
-                    week.date().month() == time::Month::September
-                        || first.swap(false, Ordering::Relaxed)
+                    matches!(
+                        (week.date().month(), week.date().day()),
+                        (time::Month::September, _) | (time::Month::October, 12)
+                    ) || first.swap(false, Ordering::Relaxed)
                 }) {
                     return Err(RemoteError::Unavailable);
                 }

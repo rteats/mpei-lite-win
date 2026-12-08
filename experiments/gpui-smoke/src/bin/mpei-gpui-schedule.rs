@@ -813,6 +813,11 @@ impl Timetable {
                                 1000
                             };
                         timer.timer(Duration::from_millis(delay)).await;
+                    } else if matches!(service, ScheduleService::WireReplay(Some(_)))
+                        && target.id == 701
+                        && key.week.date().day() == 12
+                    {
+                        timer.timer(Duration::from_millis(2500)).await;
                     }
                     service.week(target, key.week).await
                 })
@@ -825,7 +830,6 @@ impl Timetable {
                 if let Some(week) = this.search.state.visible_week() {
                     let current = this.schedule.today();
                     if this.public_cache.is_some()
-                        && key.week <= current
                         && current.retains(key.week)
                         && this.search.state.week_error().is_none()
                         && let Some(save) = &this.save
