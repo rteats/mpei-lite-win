@@ -1,6 +1,6 @@
 //! Opt-in BARS rehearsal. This module is excluded from distribution.
 use gpui::{Context, FocusHandle, KeyDownEvent, Window, div, prelude::*, px, rgb};
-use mpei_core::bars::{Auth, Client, Failure, Request, Response, Transport};
+use mpei_core::bars::{AcademicSnapshot, Auth, Client, Failure, Request, Response, Transport};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -234,22 +234,61 @@ async fn request_delivery(client: &mut Client<Rehearsal>) -> Phase {
     }
 }
 
-async fn confirm_code(client: &mut Client<Rehearsal>, code: &str) -> Phase {
+async fn confirm_code(
+    client: &mut Client<Rehearsal>,
+    code: &str,
+) -> (Phase, Option<AcademicSnapshot>) {
     let code = if code == RIGHT_CODE {
         RIGHT_CODE
     } else {
         WRONG_CODE
     };
     match client.confirm(code).await {
-        Ok(_) => Phase::Confirmed,
-        Err(Failure::CodeRejected) => Phase::CodeRejected,
-        Err(_) => Phase::ConfirmationUnavailable,
+        Ok(verified) => (Phase::Confirmed, Some(verified.academics)),
+        Err(Failure::CodeRejected) => (Phase::CodeRejected, None),
+        Err(_) => (Phase::ConfirmationUnavailable, None),
     }
+}
+
+fn grades(snapshot: &AcademicSnapshot) -> impl IntoElement + use<> {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(format!(
+            "Дисциплины · Обновлено {}",
+            snapshot.fetched_moscow()
+        ))
+        .when(snapshot.disciplines.is_empty(), |view| {
+            view.child("Нет дисциплин.")
+        })
+        .children(snapshot.disciplines.iter().map(|discipline| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .p(px(8.))
+                .rounded_md()
+                .bg(rgb(0x243650))
+                .child(if discipline.assessment.is_empty() {
+                    discipline.name.clone()
+                } else {
+                    format!("{} · {}", discipline.name, discipline.assessment)
+                })
+                .children(discipline.activities.iter().map(|activity| {
+                    let mark = activity.mark_and_date.as_deref().unwrap_or("—");
+                    div()
+                        .text_size(px(13.))
+                        .child(format!("{}: {mark}", activity.name))
+                }))
+        }))
 }
 
 pub struct Fixture {
     flow: Flow,
     client: Option<Client<Rehearsal>>,
+    academics: Option<AcademicSnapshot>,
     surface_focus: FocusHandle,
     account_focus: FocusHandle,
     password_focus: FocusHandle,
@@ -270,6 +309,7 @@ impl Fixture {
         Self {
             flow: Flow::default(),
             client: None,
+            academics: None,
             surface_focus: cx.focus_handle(),
             account_focus: cx.focus_handle(),
             password_focus: cx.focus_handle(),
@@ -303,6 +343,7 @@ impl Fixture {
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flow.cancel();
         self.client = None;
+        self.academics = None;
         self.account.clear();
         self.password.clear();
         self.code.clear();
@@ -408,9 +449,10 @@ impl Fixture {
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             executor.timer(Duration::from_millis(850)).await;
-            let phase = confirm_code(&mut client, code).await;
+            let (phase, academics) = confirm_code(&mut client, code).await;
             let _ = this.update(cx, |this, cx| {
                 if this.flow.finish(generation, phase) {
+                    this.academics = academics;
                     if phase == Phase::CodeRejected {
                         this.client = Some(client);
                     }
@@ -555,6 +597,9 @@ impl Render for Fixture {
             .child("БАРС · учебный вход")
             .child("Только вымышленные данные. Соединения с МЭИ нет.")
             .child(div().text_size(px(13.)).child(status))
+            .when_some(self.academics.as_ref(), |view, snapshot| {
+                view.child(grades(snapshot))
+            })
             .when(editable, |view| {
                 view.child(field(
                     "fixture-account",
@@ -696,11 +741,25 @@ mod confirmation_tests {
         assert_eq!(phase, Phase::Code);
         let mut client = client.unwrap();
         assert_eq!(request_delivery(&mut client).await, Phase::CodeSent);
-        assert_eq!(
-            confirm_code(&mut client, "111111").await,
-            Phase::CodeRejected
+        let (phase, rejected) = confirm_code(&mut client, "111111").await;
+        assert_eq!(phase, Phase::CodeRejected);
+        assert!(rejected.is_none());
+
+        let (phase, accepted) = confirm_code(&mut client, "222222").await;
+        assert_eq!(phase, Phase::Confirmed);
+        let snapshot = accepted.expect("verified confirmation carries grades");
+        let [algebra] = snapshot.disciplines.as_slice() else {
+            panic!("expected exactly the invented Algebra discipline");
+        };
+        assert_eq!(algebra.name, "Алгебра");
+        assert_eq!(algebra.assessment, "Экзамен");
+        assert!(
+            algebra
+                .activities
+                .iter()
+                .any(|a| a.mark_and_date.as_deref() == Some("5"))
         );
-        assert_eq!(confirm_code(&mut client, "222222").await, Phase::Confirmed);
+        assert!(snapshot.fetched_moscow().ends_with(" МСК"));
     }
 
     #[test]
