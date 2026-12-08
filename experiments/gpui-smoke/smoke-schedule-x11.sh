@@ -140,6 +140,8 @@ run_schedule_scenario() {
     xdotool key --clearmodifiers ctrl+c
     sleep 0.12
     wait_for "empty timetable selection leaves native clipboard unchanged" clipboard_matches "$scratch/expected-clipboard.txt"
+    xdotool key --clearmodifiers ctrl+shift+c
+    wait_for "copy open lesson leaves the clipboard unchanged without details" clipboard_matches "$scratch/expected-clipboard.txt"
     # Pixel coordinates are in the client. Check the visible late, off-slot
     # and Sunday cells, empty center grid, and the current-day column header.
     wait_for "weekly grid and current day pixels" schedule_frame 01-initial 800 740 \
@@ -204,6 +206,19 @@ run_schedule_scenario() {
     xdotool key --clearmodifiers ctrl+c
     wait_for "both lessons reach the native clipboard even with second detail open" clipboard_matches "$scratch/expected-clipboard.txt"
     cp -- "$scratch/clipboard.txt" "$out/schedule-copy-grouped.txt"
+    {
+        printf '%s\r\n' 'Эксперимент' '' '2026-10-05' 'Время: 20:30–21:55 (МСК)' 'Тип: лб' \
+            'Преподаватель: Учебный преподаватель 2' 'Аудитория: Т-206'
+        printf %s 'Группы: ТЕСТ-01, Подгруппа 2'
+    } >"$scratch/expected-clipboard.txt"
+    xdotool key --clearmodifiers ctrl+shift+c
+    wait_for "copy open lesson excludes its slot neighbor" clipboard_matches "$scratch/expected-clipboard.txt"
+    cp -- "$scratch/clipboard.txt" "$out/schedule-copy-open-lesson.txt"
+    wait_for "the copy action is visible in compact lesson details" schedule_frame copy-open-compact 800 740 \
+        765,708,293950 186,555,245d67
+    printf %s 'replace-me' | xclip -selection clipboard -in -target UTF8_STRING
+    schedule_click 724 708
+    wait_for "the copy button copies the same single lesson" clipboard_matches "$scratch/expected-clipboard.txt"
     wait_for "copy preserves the open lesson" schedule_state "schedule $current 1:20:30 Эксперимент"
     xdotool key --clearmodifiers ctrl+f ctrl+a
     xdotool type --clearmodifiers 'T-206'
@@ -235,6 +250,8 @@ run_schedule_scenario() {
     wait_for "wide layout" schedule_render '1120 740 wide'
     wait_for "wide sidebar and preserved cell" schedule_frame 10-wide 1120 740 \
         186,555,245d67 852,134,182338 24,603,101827
+    wait_for "the copy action stays visible in the wide sidebar" schedule_frame copy-open-wide 1120 740 \
+        867,316,293950 186,555,245d67
     timeout 5s xdotool windowsize --sync "$wid" 800 740
     wait_for "compact layout restored" schedule_render '800 740 compact'
     wait_for "compact detail returns below the grid" schedule_frame 11-compact 800 740 \

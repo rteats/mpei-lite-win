@@ -482,18 +482,8 @@ impl Timetable {
                 cx.stop_propagation();
                 return;
             }
-            if key == "c"
-                && !mods.shift
-                && self.active == 0
-                && !self.search_open
-                && self.calendar.is_none()
-            {
-                if let Some(slot) = self.schedule.selected
-                    && let Some(day) = self.schedule.week().snapshot.days.get(slot.1)
-                    && let Some(text) = clipboard::slot_text(day.date, self.schedule.lessons(slot))
-                {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                }
+            if key == "c" && self.active == 0 && !self.search_open && self.calendar.is_none() {
+                self.copy_timetable_selection(mods.shift, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -1988,6 +1978,30 @@ impl Timetable {
             )
     }
 
+    fn copy_timetable_selection(&self, only_open_lesson: bool, cx: &mut Context<Self>) {
+        let Some(slot) = self.schedule.selected else {
+            return;
+        };
+        let Some(day) = self.schedule.week().snapshot.days.get(slot.1) else {
+            return;
+        };
+        let lessons = self.schedule.lessons(slot);
+        let copied = if only_open_lesson {
+            let Detail::Lesson(index) = self.schedule.detail else {
+                return;
+            };
+            let Some(lesson) = lessons.get(index) else {
+                return;
+            };
+            std::slice::from_ref(lesson)
+        } else {
+            lessons
+        };
+        if let Some(text) = clipboard::slot_text(day.date, copied) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+    }
+
     fn details(&self, wide: bool, cx: &mut Context<Self>) -> Div {
         let panel = div()
             .bg(rgb(PANEL))
@@ -2132,7 +2146,22 @@ impl Timetable {
                                 .when(!wide, |col| col.flex_1()),
                             ),
                     )
-                    .child(field("Группы", &lesson.groups.join(", ")))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.))
+                            .child(field("Группы", &lesson.groups.join(", ")))
+                            .child(
+                                button("copy-lesson", "Копировать", true)
+                                    .h(px(18.))
+                                    .on_click(cx.listener(|me, _, _, cx| {
+                                        me.copy_timetable_selection(true, cx);
+                                    })),
+                            ),
+                    )
             }
         }
     }
