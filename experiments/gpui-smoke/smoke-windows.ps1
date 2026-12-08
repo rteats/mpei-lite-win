@@ -400,6 +400,8 @@ function Invoke-WireCache {
                 [void](Wait-Smoke $proc { (Last-Trace $trace 'completion ') -eq 'completion all true "01"' } 'Synthetic group not found.')
                 [GpuiSmoke]::Key($hwnd, 0x0D)
                 [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-10-05 ready' } 'Synthetic week did not load.')
+                [GpuiSmoke]::Key($hwnd, 0x21)
+                [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-09-28 ready' } 'The historical week did not load.')
             } else {
                 [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-10-05 error' } 'Startup did not experience the synthetic outage.')
                 if (@(Read-Trace $trace) -notcontains 'public-week 701 2026-10-05 cache') { throw 'No timetable was restored from disk.' }
@@ -410,6 +412,18 @@ function Invoke-WireCache {
                     $state -like 'state schedule 2026-10-05 1:09:20 *' -and $state -notlike '* closed'
                 } 'Cached timetable could not open a lesson after restart.')
                 Save-NativeFrame $hwnd (Join-Path $evidence 'schedule-reopened-offline.png')
+                [GpuiSmoke]::Key($hwnd, 0x21)
+                [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-09-28 cache' } 'The historical week was not restored from disk.')
+                [GpuiSmoke]::Key($hwnd, 0x28)
+                [GpuiSmoke]::Key($hwnd, 0x0D)
+                [void](Wait-Smoke $proc {
+                    $state = Last-Trace $trace 'state '
+                    $state -like 'state schedule 2026-09-28 1:09:20 *' -and $state -notlike '* closed'
+                } 'The cached historical lesson did not open.')
+                Save-NativeFrame $hwnd (Join-Path $evidence 'schedule-historical-offline.png')
+                [GpuiSmoke]::Key($hwnd, 0x21)
+                [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-09-21 error' } 'A never-viewed week did not request its timetable.')
+                if (@(Read-Trace $trace) -contains 'public-week 701 2026-09-28 error') { throw 'A cache hit made a redundant network request.' }
             }
             if (![GpuiSmoke]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) -or
                 !$proc.WaitForExit(5000) -or $proc.ExitCode -ne 0) { throw 'Schedule did not close cleanly.' }

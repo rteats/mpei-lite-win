@@ -88,7 +88,7 @@ jobs:
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
           gpui-evidence-wire-linux
       - name: Restart the public Schedule view with a cached week and unavailable network
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'main'
+        if: github.event.pull_request.head.repo.full_name == github.repository && (github.base_ref == 'main' || (github.base_ref == 'fix/82-gpui-offline-schedule' && github.head_ref == 'fix/84-gpui-offline-history'))
         run: >-
           bash experiments/gpui-smoke/smoke-linux.sh --wire-cache
           experiments/gpui-smoke/target/release/mpei-gpui-schedule
@@ -228,7 +228,7 @@ jobs:
             -Schedule -WireSchedule -Samples 1 -NoScreenshots `
             -OutputDirectory gpui-evidence-wire-windows
       - name: Reopen the cached public timetable on Windows after a failed refresh
-        if: github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'main'
+        if: github.event.pull_request.head.repo.full_name == github.repository && (github.base_ref == 'main' || (github.base_ref == 'fix/82-gpui-offline-schedule' && github.head_ref == 'fix/84-gpui-offline-history'))
         shell: powershell
         run: |
           ./experiments/gpui-smoke/smoke-windows.ps1 `
@@ -414,7 +414,7 @@ jobs:
 
   signal-update-demo:
     needs: [audit, linux, windows]
-    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update","experiment/45-gpui-release-cutover","experiment/75-gpui-rolling-publish","release/gpui-schedule-candidate","fix/75-windows-release-notices","fix/82-gpui-offline-schedule"]'), github.head_ref)
+    if: always() && !cancelled() && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["experiment/54-gpui-app-update","experiment/56-gpui-portable","experiment/58-gpui-update-blocked","experiment/60-gpui-license-inventory","experiment/62-gpui-gui-launch","experiment/64-gpui-startup-baseline","experiment/66-gpui-settled-idle","experiment/70-gpui-public-schedule","experiment/72-gpui-release-update","experiment/45-gpui-release-cutover","experiment/75-gpui-rolling-publish","release/gpui-schedule-candidate","fix/75-windows-release-notices","fix/82-gpui-offline-schedule","fix/84-gpui-offline-history"]'), github.head_ref)
     permissions:
       pull-requests: write
     runs-on: ubuntu-24.04
