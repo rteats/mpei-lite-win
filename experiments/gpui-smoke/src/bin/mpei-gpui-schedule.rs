@@ -110,6 +110,12 @@ impl UpdateSource {
     }
 }
 
+#[derive(Clone)]
+enum RelatedSchedule {
+    Fixture(Target),
+    RoomSearch(String),
+}
+
 struct Timetable {
     update: Option<ScheduleUpdate>,
     update_startup: Option<(release_install::Trust, PathBuf, bool)>,
@@ -125,6 +131,7 @@ struct Timetable {
     editing: Option<TargetKey>,
     save: Option<Sender<profile::Save>>,
     search_open: bool,
+    room_search_week: Option<WeekStart>,
     calendar: Option<Calendar>,
     debounce: Option<Task<()>>,
     focus: FocusHandle,
@@ -474,16 +481,15 @@ impl Timetable {
             && !mods.platform
             && !mods.function
             && self.active == 0
-            && self.service.is_none()
             && !self.search_open
             && self.calendar.is_none()
             && let (Some(slot), Detail::Lesson(index)) =
                 (self.schedule.selected, self.schedule.detail)
         {
             let lesson = &self.schedule.lessons(slot)[index];
-            let room = related_target(&lesson.room, TargetType::Room);
-            let lecturer = related_target(&lesson.lecturer, TargetType::Lecturer);
-            if key == "tab" {
+            let room = self.related_schedule(&lesson.room, TargetType::Room);
+            let lecturer = self.related_schedule(&lesson.lecturer, TargetType::Lecturer);
+            if key == "tab" && (room.is_some() || lecturer.is_some() || self.service.is_none()) {
                 let mut stops = vec![&self.focus];
                 if room.is_some() {
                     stops.push(&self.room_link_focus);
@@ -515,9 +521,8 @@ impl Timetable {
                 } else {
                     None
                 };
-                if let Some(target) = target {
-                    let week = self.schedule.week().snapshot.week;
-                    self.open_target_on_week(target, Some(week), window, cx);
+                if let Some(related) = target {
+                    self.follow_related(related, window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -558,8 +563,7 @@ impl Timetable {
                     }
                 }
                 "escape" if self.search.profile.selected().is_some() => {
-                    self.search_open = false;
-                    self.reveal_slot = true;
+                    self.close_search();
                 }
                 _ => return,
             }
@@ -657,6 +661,12 @@ impl Timetable {
         self.changed(window, cx);
     }
 
+    fn close_search(&mut self) {
+        self.search_open = false;
+        self.room_search_week = None;
+        self.reveal_slot = true;
+    }
+
     fn query_changed(&mut self, input: Entity<QueryInput>, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = input.read(cx).committed()
             && self.search.query != text
@@ -717,7 +727,9 @@ impl Timetable {
     }
 
     fn open_target(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_target_on_week(target, None, window, cx);
+        let room_week = self.room_search_week.take();
+        let week = room_week.filter(|_| target.kind == TargetType::Room);
+        self.open_target_on_week(target, week, window, cx);
     }
 
     fn open_target_on_week(
@@ -1205,8 +1217,7 @@ impl Timetable {
                                 line.child(
                                     button("back-to-timetable", "К расписанию", true).on_click(
                                         cx.listener(|this, _, window, cx| {
-                                            this.search_open = false;
-                                            this.reveal_slot = true;
+                                            this.close_search();
                                             this.changed(window, cx);
                                         }),
                                     ),
@@ -1746,6 +1757,38 @@ impl Timetable {
         )
     }
 
+    fn related_schedule(&self, value: &str, kind: TargetType) -> Option<RelatedSchedule> {
+        if self.service.is_some() {
+            let room = value.trim();
+            (kind == TargetType::Room && !room.is_empty())
+                .then(|| RelatedSchedule::RoomSearch(room.to_owned()))
+        } else {
+            related_target(value, kind).map(RelatedSchedule::Fixture)
+        }
+    }
+
+    fn follow_related(
+        &mut self,
+        related: RelatedSchedule,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let week = self.schedule.week().snapshot.week;
+        match related {
+            RelatedSchedule::Fixture(target) => {
+                self.open_target_on_week(target, Some(week), window, cx);
+            }
+            RelatedSchedule::RoomSearch(room) => {
+                self.room_search_week = Some(week);
+                self.search.kind = Some(TargetType::Room);
+                self.search.query = self.query.update(cx, |input, cx| input.prefill(&room, cx));
+                self.search.highlighted = None;
+                self.begin_search(Duration::ZERO, cx);
+                self.open_search(window, cx);
+            }
+        }
+    }
+
     fn related_field(
         &self,
         label: &str,
@@ -1754,10 +1797,7 @@ impl Timetable {
         cx: &mut Context<Self>,
     ) -> Div {
         let text = format!("{label}: {}", if value.is_empty() { "—" } else { value });
-        if self.service.is_some() {
-            return div().child(text);
-        }
-        let Some(target) = related_target(value, kind) else {
+        let Some(related) = self.related_schedule(value, kind) else {
             return div().child(text);
         };
         let focus = if kind == TargetType::Room {
@@ -1765,7 +1805,6 @@ impl Timetable {
         } else {
             &self.lecturer_link_focus
         };
-        let week = self.schedule.week().snapshot.week;
         div().child(
             div()
                 .id(if kind == TargetType::Room {
@@ -1781,7 +1820,7 @@ impl Timetable {
                 .hover(|style| style.text_color(rgb(TEXT)))
                 .child(text)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_target_on_week(target.clone(), Some(week), window, cx);
+                    this.follow_related(related.clone(), window, cx);
                 })),
         )
     }
@@ -2377,6 +2416,7 @@ fn main() {
                         editing: None,
                         save,
                         search_open: restored.is_none(),
+                        room_search_week: None,
                         calendar: None,
                         debounce: None,
                         focus,

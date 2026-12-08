@@ -40,6 +40,17 @@ impl QueryInput {
         cx.notify();
     }
 
+    pub fn prefill(&mut self, value: &str, cx: &mut Context<Self>) -> String {
+        self.text.clear();
+        self.anchor = 0;
+        self.caret = 0;
+        self.marked = None;
+        self.layout = None;
+        self.replacement(None, value);
+        cx.notify();
+        self.text.clone()
+    }
+
     pub fn committed(&self) -> Option<&str> {
         self.marked.is_none().then_some(&self.text)
     }
