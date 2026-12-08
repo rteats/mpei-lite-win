@@ -205,11 +205,15 @@ impl FixtureSchedule {
     }
 
     pub fn replace_current(&mut self, snapshot: ScheduleWeek) {
-        if self.empty.is_none()
-            && snapshot.key() == self.week().snapshot.key()
-            && snapshot != self.week().snapshot
-        {
-            self.weeks[self.current] = Week::from_snapshot(snapshot);
+        if self.empty.is_some() || snapshot.key() != self.week().snapshot.key() {
+            return;
+        }
+        let current = &mut self.weeks[self.current];
+        if snapshot.days == current.snapshot.days {
+            // A new fetch timestamp doesn't change row or lesson indices.
+            current.snapshot = snapshot;
+        } else {
+            *current = Week::from_snapshot(snapshot);
             self.selected = None;
             self.detail = Detail::Closed;
         }
@@ -301,6 +305,30 @@ mod tests {
         assert_eq!(model.week().snapshot.target, second);
         assert!(model.week().snapshot.days.is_empty());
         assert!(!model.outside_fixtures());
+    }
+
+    #[test]
+    fn unchanged_refresh_updates_freshness_without_closing_the_lesson() {
+        let now = OffsetDateTime::from_unix_timestamp(1_791_153_000).unwrap();
+        let mut model = FixtureSchedule::public(now);
+        let [target, _, _, _] = super::super::search::targets();
+        let monday = model.week().snapshot.week;
+        model.select_public(target.clone(), monday);
+        model.replace_current(parse_week(FIXTURE, target.clone(), monday, 1).unwrap());
+        model.open_slot((0, 0));
+
+        model.replace_current(parse_week(FIXTURE, target, monday, 2).unwrap());
+        assert_eq!(model.week().snapshot.fetched_at_ms, 2);
+        assert_eq!(model.selected, Some((0, 0)));
+        assert!(model.detail == Detail::Lesson(0));
+
+        let mut changed = model.week().snapshot.clone();
+        let lesson = &mut changed.days[0].lessons[0];
+        lesson.name = "Другое занятие".into();
+        model.replace_current(changed);
+        assert_eq!(model.lessons((0, 0))[0].name, "Другое занятие");
+        assert_eq!(model.selected, None);
+        assert!(model.detail == Detail::Closed);
     }
 
     #[test]
