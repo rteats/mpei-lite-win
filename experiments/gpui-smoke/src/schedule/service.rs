@@ -69,11 +69,18 @@ impl ScheduleService {
                     .map_err(|_| RemoteError::Unavailable)?
             }
             Self::WireReplay(_) => {
-                let payload = r#"[{"id":701,"label":"УЧЕБНАЯ-01","type":"group"},
-                                   {"id":702,"label":"УЧЕБНАЯ-02","type":"group"}]"#;
-                let kind = request
-                    .kind
-                    .unwrap_or(mpei_core::schedule::TargetType::Group);
+                use mpei_core::schedule::TargetType;
+                let kind = request.kind.unwrap_or(TargetType::Group);
+                let payload = match kind {
+                    TargetType::Group => {
+                        r#"[{"id":701,"label":"УЧЕБНАЯ-01","type":"group"},
+                            {"id":702,"label":"УЧЕБНАЯ-02","type":"group"}]"#
+                    }
+                    TargetType::Room if request.query == "Т-206" => {
+                        r#"[{"id":703,"label":"Т-206","type":"auditorium"}]"#
+                    }
+                    _ => "[]",
+                };
                 mpei_core::schedule::parse_search(payload.as_bytes(), kind)
                     .map(|hits| hits.into_iter().filter(|hit| hit.kind == kind).collect())
             }
@@ -107,9 +114,12 @@ impl ScheduleService {
                 }
                 let payload = if offline_once.is_some() && target.id == 701 {
                     r#"[{"date":"2026.10.05","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная алгебра"}]"#
+                } else if target.kind == mpei_core::schedule::TargetType::Room && target.id == 703 {
+                    r#"[{"date":"2026.10.12","beginLesson":"13:45","endLesson":"15:20",
+                        "discipline":"Учебные измерения","auditorium":"Т-206"}]"#
                 } else if target.id == 701 {
                     r#"[{"date":"2026.10.05","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная математика"},
-                        {"date":"2026.10.12","beginLesson":"11:10","endLesson":"12:45","discipline":"Учебная физика"},
+                        {"date":"2026.10.12","beginLesson":"11:10","endLesson":"12:45","discipline":"Учебная физика","auditorium":"Т-206"},
                         {"date":"2026.09.28","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная история"}]"#
                 } else {
                     r#"[{"date":"2026.10.05","beginLesson":"13:45","endLesson":"15:20","discipline":"Учебная химия"}]"#

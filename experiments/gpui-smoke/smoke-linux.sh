@@ -161,6 +161,9 @@ trace_line() {
 trace_count() {
     [[ $(grep -Fxc "$1" "$MPEI_GPUI_TRACE") == "$2" ]]
 }
+latest_trace() {
+    [[ $(grep "^$1" "$MPEI_GPUI_TRACE" | tail -n 1) == "$2" ]]
+}
 latest_tab() {
     [[ $(grep '^tab ' "$MPEI_GPUI_TRACE" | tail -n 1) == "$1" ]]
 }
@@ -341,6 +344,31 @@ if (( ${#mode[@]} )); then
         xdotool key --clearmodifiers Down Return
         wait_for "Today keeps the selected group" trace_count 'state schedule 2026-10-05 1:09:20 Учебная математика' 2
         wait_for "painted Today action" wire_detail_painted schedule-wire-today.png
+        xdotool key --clearmodifiers Page_Down
+        wait_for "returning to the upcoming week" trace_count 'public-week 701 2026-10-12 ready' 3
+        xdotool key --clearmodifiers Down Return
+        wait_for "painted upcoming lesson room" wire_detail_painted schedule-wire-room-before.png
+        xdotool key --clearmodifiers Tab Return
+        wait_for "lesson room opens room-filtered search" trace_line 'search schedule open auditorium searching "Т-206" []'
+        wait_for "room search returns a typed result" trace_line 'search schedule open auditorium ready "Т-206" [Т-206]'
+        trace_count 'public-week loading 703 2026-10-12' 0
+        timeout 5s import -silent -window "$wid" "$out/schedule-wire-room-search.png"
+        xdotool key --clearmodifiers Escape
+        wait_for "cancelling search returns to the same lesson" latest_trace 'state ' 'state schedule 2026-10-12 1:11:10 Учебная физика'
+        wait_for "cancel closes room search" latest_trace 'search ' 'search schedule closed auditorium ready "Т-206" [Т-206]'
+        wait_for "painted originating lesson after cancel" wire_detail_painted schedule-wire-room-cancelled.png
+        xdotool mousemove --window "$wid" 100 633 click 1
+        wait_for "room action opens search by mouse" latest_trace 'search ' 'search schedule open auditorium ready "Т-206" [Т-206]'
+        trace_count 'public-week loading 703 2026-10-12' 0
+        xdotool key --clearmodifiers Return
+        wait_for "selected room opens its timetable on the originating week" trace_line 'public-week 703 2026-10-12 ready'
+        xdotool key --clearmodifiers Down Return
+        wait_for "room lessons appear on the originating week" trace_line 'state schedule 2026-10-12 1:13:45 Учебные измерения'
+        wait_for "painted room timetable details" wire_detail_painted schedule-wire-room-destination.png
+        xdotool key --clearmodifiers ctrl+f
+        wait_for "ordinary search opens without a lesson shortcut" latest_trace 'search ' 'search schedule open auditorium ready "Т-206" [Т-206]'
+        xdotool key --clearmodifiers Return
+        wait_for "ordinary room search uses the current week" trace_line 'public-week 703 2026-10-05 ready'
         xdotool key --clearmodifiers ctrl+q
         wait "$pid"
         pid=
