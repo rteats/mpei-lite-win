@@ -384,6 +384,12 @@ if (( ${#mode[@]} )); then
         wait_for "cancelling search returns to the same lesson" latest_trace 'state ' 'state schedule 2026-10-12 1:11:10 Учебная физика'
         wait_for "cancel closes room search" latest_trace 'search ' 'search schedule closed auditorium ready "Т-206" [Т-206]'
         wait_for "painted originating lesson after cancel" wire_detail_painted schedule-wire-room-cancelled.png
+        xdotool key --clearmodifiers ctrl+f
+        wait_for "ordinary search restores the original group query after cancelling a room search" latest_trace 'search ' 'search schedule open all ready "01" [УЧЕБНАЯ-01|УЧЕБНАЯ-02]'
+        wait_for "restored group search and All filter are visible" schedule_frame wire-search-restored 800 740 \
+            100,139,182338 65,191,365782 100,266,245d67
+        xdotool key --clearmodifiers Escape
+        wait_for "closing restored search leaves the same lesson" latest_trace 'state ' 'state schedule 2026-10-12 1:11:10 Учебная физика'
         xdotool mousemove --window "$wid" 100 633 click 1
         wait_for "room action opens search by mouse" latest_trace 'search ' 'search schedule open auditorium ready "Т-206" [Т-206]'
         trace_count 'public-week loading 703 2026-10-12' 0
@@ -393,7 +399,11 @@ if (( ${#mode[@]} )); then
         wait_for "room lessons appear on the originating week" trace_line 'state schedule 2026-10-12 1:13:45 Учебные измерения'
         wait_for "painted room timetable details" wire_detail_painted schedule-wire-room-destination.png
         xdotool key --clearmodifiers ctrl+f
-        wait_for "ordinary search opens without a lesson shortcut" latest_trace 'search ' 'search schedule open auditorium ready "Т-206" [Т-206]'
+        wait_for "ordinary search restores the original query after selecting a room" latest_trace 'search ' 'search schedule open all ready "01" [УЧЕБНАЯ-01|УЧЕБНАЯ-02]'
+        schedule_click 335 197
+        printf '%s' 'Т-206' | xclip -selection clipboard -in -target UTF8_STRING
+        xdotool key --clearmodifiers ctrl+a ctrl+v
+        wait_for "ordinary search finds the room explicitly" latest_trace 'search ' 'search schedule open auditorium ready "Т-206" [Т-206]'
         xdotool key --clearmodifiers Return
         wait_for "ordinary room search uses the current week" trace_line 'public-week 703 2026-10-05 ready'
         xdotool key --clearmodifiers ctrl+f
@@ -418,6 +428,14 @@ if (( ${#mode[@]} )); then
         wait_for "lecturer search has closed" latest_trace 'search ' 'search schedule closed lecturer ready "Учебный преподаватель 96" [Учебный преподаватель 96]'
         wait_for "painted originating lesson after lecturer cancel" wire_detail_painted schedule-wire-lecturer-cancelled.png
         xdotool mousemove --window "$wid" 480 633 click 1
+        wait_for "the mouse starts a delayed lecturer lookup" trace_count 'dispatch lecturer "Учебный преподаватель 96"' 2
+        xdotool key --clearmodifiers Escape ctrl+f
+        wait_for "ordinary group search settles while the lecturer request is pending" latest_trace 'search ' 'search schedule open group ready "01" [УЧЕБНАЯ-01|УЧЕБНАЯ-02]'
+        wait_for "the delayed shortcut reply is rejected" trace_line 'completion lecturer false "Учебный преподаватель 96"'
+        latest_trace 'search ' 'search schedule open group ready "01" [УЧЕБНАЯ-01|УЧЕБНАЯ-02]'
+        xdotool key --clearmodifiers Escape
+        wait_for "return to the originating lesson" wire_detail_painted schedule-wire-lecturer-cancelled.png
+        xdotool mousemove --window "$wid" 480 633 click 1
         wait_for "lecturer action opens search by mouse" latest_trace 'search ' 'search schedule open lecturer ready "Учебный преподаватель 96" [Учебный преподаватель 96]'
         trace_count 'public-week loading 704 2026-10-12' 0
         xdotool key --clearmodifiers Return
@@ -425,6 +443,10 @@ if (( ${#mode[@]} )); then
         xdotool key --clearmodifiers Down Return
         wait_for "lecturer lesson appears on the originating week" trace_line 'state schedule 2026-10-12 1:15:35 Учебная оптика'
         wait_for "lecturer timetable paints its lesson" wire_detail_painted schedule-wire-lecturer-destination.png
+        xdotool key --clearmodifiers ctrl+f
+        wait_for "ordinary search restores the explicit group filter after selecting a lecturer" latest_trace 'search ' 'search schedule open group ready "01" [УЧЕБНАЯ-01|УЧЕБНАЯ-02]'
+        wait_for "restored group results and Groups filter are visible" schedule_frame wire-group-filter-restored 800 740 \
+            100,139,182338 110,191,365782 100,266,245d67
         xdotool key --clearmodifiers ctrl+q
         wait "$pid"
         pid=

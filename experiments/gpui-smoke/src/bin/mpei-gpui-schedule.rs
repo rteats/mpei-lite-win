@@ -116,6 +116,12 @@ enum RelatedSchedule {
     Search { query: String, kind: TargetType },
 }
 
+struct OrdinarySearch {
+    query: String,
+    kind: Option<TargetType>,
+    highlighted: Option<TargetKey>,
+}
+
 struct Timetable {
     update: Option<ScheduleUpdate>,
     update_startup: Option<(release_install::Trust, PathBuf, bool)>,
@@ -133,6 +139,7 @@ struct Timetable {
     save: Option<Sender<profile::Save>>,
     search_open: bool,
     related_search: Option<(TargetType, WeekStart)>,
+    ordinary_search: Option<OrdinarySearch>,
     calendar: Option<Calendar>,
     debounce: Option<Task<()>>,
     focus: FocusHandle,
@@ -672,6 +679,21 @@ impl Timetable {
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.related_search = None;
+        if let Some(saved) = self.ordinary_search.take() {
+            self.search.query = self
+                .query
+                .update(cx, |input, cx| input.prefill(&saved.query, cx));
+            self.search.kind = saved.kind;
+            self.search.highlighted = saved.highlighted;
+            // Use the existing request token to displace any shortcut reply.
+            // Defer this until ordinary search is opened, not while reading the timetable.
+            self.begin_search(Duration::ZERO, cx);
+        }
+        self.show_search(window, cx);
+    }
+
+    fn show_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.calendar = None;
         self.search_open = true;
         self.search_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -711,6 +733,12 @@ impl Timetable {
                     let service = this.service.clone();
                     let work = executor.clone().spawn(async move {
                         let result = if let Some(service) = service {
+                            if matches!(service, ScheduleService::WireReplay(_))
+                                && request.kind == Some(TargetType::Lecturer)
+                            {
+                                // Exercise a shortcut reply that arrives after ordinary search resumes.
+                                executor.timer(Duration::from_secs(3)).await;
+                            }
                             service.search(&request).await
                         } else {
                             executor.timer(search::delay(&request)).await;
@@ -1806,12 +1834,19 @@ impl Timetable {
                 self.open_target_on_week(target, Some(week), window, cx);
             }
             RelatedSchedule::Search { query, kind } => {
+                if self.ordinary_search.is_none() {
+                    self.ordinary_search = Some(OrdinarySearch {
+                        query: self.search.query.clone(),
+                        kind: self.search.kind,
+                        highlighted: self.search.highlighted,
+                    });
+                }
                 self.related_search = Some((kind, week));
                 self.search.kind = Some(kind);
                 self.search.query = self.query.update(cx, |input, cx| input.prefill(&query, cx));
                 self.search.highlighted = None;
                 self.begin_search(Duration::ZERO, cx);
-                self.open_search(window, cx);
+                self.show_search(window, cx);
             }
         }
     }
@@ -2551,6 +2586,7 @@ fn main() {
                         save,
                         search_open: restored.is_none(),
                         related_search: None,
+                        ordinary_search: None,
                         calendar: None,
                         debounce: None,
                         focus,
