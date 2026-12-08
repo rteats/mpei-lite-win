@@ -336,6 +336,11 @@ if (( ${#mode[@]} )); then
         wait_for "discarding the displaced reply" trace_line 'public-week stale'
         trace_count 'public-week 701 2026-10-05 ready' 1
         trace_count 'public-week 701 2026-10-12 ready' 2
+        xdotool mousemove --window "$wid" 655 94 click 1
+        wait_for "Today returns to the current Moscow week" trace_count 'public-week 701 2026-10-05 ready' 2
+        xdotool key --clearmodifiers Down Return
+        wait_for "Today keeps the selected group" trace_count 'state schedule 2026-10-05 1:09:20 Учебная математика' 2
+        wait_for "painted Today action" wire_detail_painted schedule-wire-today.png
         xdotool key --clearmodifiers ctrl+q
         wait "$pid"
         pid=

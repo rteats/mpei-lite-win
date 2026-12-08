@@ -33,8 +33,8 @@ use gpui::{
 use input::QueryInput;
 use model::{Detail, FixtureSchedule, Slot};
 use mpei_core::schedule::{
-    Lesson, ScheduleStore, SearchRequest, Target, TargetKey, TargetType, TimetableDirection,
-    WeekKey, WeekStart, related_targets,
+    Lesson, MoscowScheduleTime, ScheduleStore, SearchRequest, Target, TargetKey, TargetType,
+    TimetableDirection, WeekKey, WeekStart, related_targets,
 };
 use mpei_update_verify_proof::consent::{Flow, OfferId, Status};
 use service::ScheduleService;
@@ -378,6 +378,21 @@ impl Timetable {
         self.reveal_slot = true;
     }
 
+    fn show_today(&mut self) {
+        if let Some(service) = &self.service {
+            self.schedule.show_public_today(service.now());
+        } else {
+            self.schedule.show_week(1);
+        }
+    }
+
+    fn current_schedule_week(&self) -> WeekStart {
+        self.service.as_ref().map_or_else(
+            || self.schedule.today(),
+            |service| WeekStart::at_moscow(service.now()),
+        )
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
@@ -587,7 +602,7 @@ impl Timetable {
             }
             "pageup" => self.schedule.step_week(-1),
             "pagedown" => self.schedule.step_week(1),
-            "home" => self.schedule.show_week(1),
+            "home" => self.show_today(),
             "up" if matches!(self.schedule.detail, Detail::List(_)) => {
                 self.schedule.move_group_selection(-1);
             }
@@ -717,7 +732,7 @@ impl Timetable {
         if self.service.is_some() {
             self.schedule.select_public(
                 target.clone(),
-                week.unwrap_or_else(|| self.schedule.today()),
+                week.unwrap_or_else(|| self.current_schedule_week()),
             );
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         } else if current != wanted {
@@ -761,7 +776,7 @@ impl Timetable {
             return;
         }
         self.requested_week = Some(key);
-        let force_network = manual || key.week >= self.schedule.today();
+        let force_network = manual || key.week >= self.current_schedule_week();
         let Some(request) = self.search.state.begin_week(key, None, force_network) else {
             return;
         };
@@ -828,16 +843,13 @@ impl Timetable {
                     return;
                 }
                 if let Some(week) = this.search.state.visible_week() {
-                    let current = this.schedule.today();
+                    let current = this.current_schedule_week();
                     if this.public_cache.is_some()
                         && current.retains(key.week)
                         && this.search.state.week_error().is_none()
                         && let Some(save) = &this.save
                     {
-                        let _ = save.send(profile::Save::Week(
-                            week.week.clone(),
-                            this.schedule.today(),
-                        ));
+                        let _ = save.send(profile::Save::Week(week.week.clone(), current));
                     }
                     this.schedule.replace_current(week.week.clone());
                 }
@@ -1567,7 +1579,7 @@ impl Timetable {
                         button("today", "Сегодня", true)
                             .w(px(80.))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.schedule.show_week(1);
+                                this.show_today();
                                 this.changed(window, cx);
                             })),
                     )
@@ -1586,7 +1598,13 @@ impl Timetable {
 
     fn grid(&self, wide: bool, reveal: Option<usize>, cx: &mut Context<Self>) -> Div {
         let week = self.schedule.week();
-        let today = self.schedule.clock.day_in(week.snapshot.week);
+        let clock = self
+            .service
+            .as_ref()
+            .map_or(self.schedule.clock, |service| {
+                MoscowScheduleTime::from_instant(service.now())
+            });
+        let today = clock.day_in(week.snapshot.week);
         let header = div()
             .flex()
             .h(px(30.))

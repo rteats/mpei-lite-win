@@ -124,6 +124,11 @@ impl FixtureSchedule {
         self.empty.as_ref().unwrap_or(&self.weeks[self.current])
     }
 
+    pub fn show_public_today(&mut self, now: OffsetDateTime) {
+        let target = self.week().snapshot.target.clone();
+        self.select_public(target, WeekStart::at_moscow(now));
+    }
+
     pub fn show_week(&mut self, index: usize) {
         if self.public {
             self.select_public(self.week().snapshot.target.clone(), self.today);
@@ -296,6 +301,33 @@ mod tests {
         assert_eq!(model.week().snapshot.target, second);
         assert!(model.week().snapshot.days.is_empty());
         assert!(!model.outside_fixtures());
+    }
+
+    #[test]
+    fn today_keeps_the_target_and_uses_moscow_midnight_when_invoked() {
+        let sunday = Date::from_calendar_date(2026, time::Month::October, 11)
+            .unwrap()
+            .with_hms(20, 59, 59)
+            .unwrap()
+            .assume_utc();
+        let monday_moscow = sunday + time::Duration::seconds(1);
+        let mut model = FixtureSchedule::public(sunday);
+        let [target, _, _, _] = super::super::search::targets();
+        let week = model.week().snapshot.week;
+        model.select_public(target.clone(), week);
+        model.replace_current(parse_week(FIXTURE, target.clone(), week, 1).unwrap());
+        model.open_slot((0, 0));
+
+        model.show_public_today(sunday);
+        assert_eq!(model.week().snapshot.week, week);
+        assert_eq!(model.selected, Some((0, 0)));
+
+        model.show_public_today(monday_moscow);
+        assert_eq!(monday_moscow.date(), sunday.date());
+        assert_eq!(model.week().snapshot.week, week.offset(1).unwrap());
+        assert_eq!(model.week().snapshot.target, target);
+        assert!(model.week().snapshot.days.is_empty());
+        assert_eq!(model.selected, None);
     }
 
     #[test]
