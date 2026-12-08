@@ -97,17 +97,18 @@ impl ScheduleService {
                     .map_err(|_| RemoteError::Unavailable)?
             }
             Self::WireReplay(offline_once) => {
-                if offline_once
-                    .as_ref()
-                    .is_some_and(|first| first.swap(false, Ordering::Relaxed))
-                {
+                if offline_once.as_ref().is_some_and(|first| {
+                    week.date().month() == time::Month::September
+                        || first.swap(false, Ordering::Relaxed)
+                }) {
                     return Err(RemoteError::Unavailable);
                 }
                 let payload = if offline_once.is_some() && target.id == 701 {
                     r#"[{"date":"2026.10.05","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная алгебра"}]"#
                 } else if target.id == 701 {
                     r#"[{"date":"2026.10.05","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная математика"},
-                        {"date":"2026.10.12","beginLesson":"11:10","endLesson":"12:45","discipline":"Учебная физика"}]"#
+                        {"date":"2026.10.12","beginLesson":"11:10","endLesson":"12:45","discipline":"Учебная физика"},
+                        {"date":"2026.09.28","beginLesson":"09:20","endLesson":"10:55","discipline":"Учебная история"}]"#
                 } else {
                     r#"[{"date":"2026.10.05","beginLesson":"13:45","endLesson":"15:20","discipline":"Учебная химия"}]"#
                 };

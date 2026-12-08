@@ -244,6 +244,8 @@ if (( ${#mode[@]} )); then
         wait_for "the replayed group search" trace_line 'completion all true "01"'
         xdotool key --clearmodifiers Return
         wait_for "a successfully downloaded week" trace_line 'public-week 701 2026-10-05 ready'
+        xdotool key --clearmodifiers Page_Up
+        wait_for "a successfully downloaded historical week" trace_line 'public-week 701 2026-09-28 ready'
         xdotool key --clearmodifiers ctrl+q
         wait "$pid"
         pid=
@@ -263,6 +265,17 @@ if (( ${#mode[@]} )); then
         xdotool key --clearmodifiers Down Return
         wait_for "fresh lesson replaced the cached one" trace_line 'state schedule 2026-10-05 1:09:20 Учебная алгебра'
         timeout 5s import -silent -window "$wid" "$out/schedule-wire-cache-retried.png"
+        xdotool key --clearmodifiers Page_Up
+        wait_for "historical week reopened from disk" trace_line 'public-week 701 2026-09-28 cache'
+        xdotool key --clearmodifiers Down Return
+        wait_for "cached historical lesson opens" trace_line 'state schedule 2026-09-28 1:09:20 Учебная история'
+        wait_for "historical lesson details are painted" wire_detail_painted schedule-wire-cache-historical.png
+        xdotool key --clearmodifiers Page_Up
+        wait_for "a never-viewed week still requests its timetable" trace_line 'public-week 701 2026-09-21 error'
+        if trace_line 'public-week 701 2026-09-28 error' || trace_line 'public-week 701 2026-09-21 cache'; then
+            echo "Unexpected response or substituted cache for historical week" >&2
+            exit 1
+        fi
         xdotool key --clearmodifiers ctrl+q
         wait "$pid"
         pid=

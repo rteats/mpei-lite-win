@@ -748,11 +748,10 @@ impl Timetable {
             return;
         }
         self.requested_week = Some(key);
-        let request = self
-            .search
-            .state
-            .begin_week(key, None, true)
-            .expect("forced Schedule request");
+        let force_network = retry || key.week >= self.schedule.today();
+        let Some(request) = self.search.state.begin_week(key, None, force_network) else {
+            return;
+        };
         let target = snapshot.target.clone();
         self.trace(format_args!(
             "public-week loading {} {}",
@@ -780,6 +779,11 @@ impl Timetable {
                             cx.notify();
                         }
                     });
+                    // A historical cache hit consumes this request; no network
+                    // work is needed even if navigation superseded the cache read.
+                    if !force_network {
+                        return;
+                    }
                 }
             }
             let timer = executor.clone();
@@ -806,8 +810,10 @@ impl Timetable {
                     return;
                 }
                 if let Some(week) = this.search.state.visible_week() {
+                    let current = this.schedule.today();
                     if this.public_cache.is_some()
-                        && key.week == this.schedule.today()
+                        && key.week <= current
+                        && current.retains(key.week)
                         && this.search.state.week_error().is_none()
                         && let Some(save) = &this.save
                     {
@@ -872,7 +878,13 @@ impl Timetable {
         } else if failed {
             "Не удалось загрузить расписание."
         } else if snapshot.days.iter().all(|day| day.lessons.is_empty()) {
-            "На эту неделю занятий нет."
+            if cached {
+                "Кеш · на эту неделю занятий нет."
+            } else {
+                "На эту неделю занятий нет."
+            }
+        } else if cached {
+            "Кеш · сохранённое расписание"
         } else {
             return None;
         };
