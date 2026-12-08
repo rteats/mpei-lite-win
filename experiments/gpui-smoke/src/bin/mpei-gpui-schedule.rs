@@ -129,6 +129,7 @@ struct Timetable {
     query: Entity<QueryInput>,
     alias: Entity<QueryInput>,
     editing: Option<TargetKey>,
+    subject_editing: Option<String>,
     save: Option<Sender<profile::Save>>,
     search_open: bool,
     related_search: Option<(TargetType, WeekStart)>,
@@ -177,7 +178,9 @@ impl Timetable {
     }
 
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_open && self.active == 0 {
+        if self.subject_editing.is_some() {
+            self.alias.read(cx).focus.focus(window);
+        } else if self.search_open && self.active == 0 {
             let input = if self.editing.is_some() {
                 &self.alias
             } else {
@@ -403,6 +406,16 @@ impl Timetable {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
+        if self.subject_editing.is_some() {
+            if !mods.modified() && !mods.shift && matches!(key, "enter" | "escape") {
+                self.finish_subject_alias(key == "enter", window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key != "q" || !mods.control {
+                return;
+            }
+        }
         if mods.control && !mods.alt && !mods.platform && !mods.function {
             if key == "u" && !mods.shift && self.update.is_some() {
                 self.check_app_update(cx);
@@ -473,6 +486,10 @@ impl Timetable {
                 self.changed(window, cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+        if key == "f2" && !mods.modified() && !mods.shift && self.open_subject_alias(window, cx) {
+            cx.stop_propagation();
             return;
         }
         if matches!(key, "tab" | "enter" | "space")
@@ -1019,8 +1036,9 @@ impl Timetable {
             } else {
                 favorite.name()
             };
-            self.alias
-                .update(cx, |input, cx| input.set_alias(initial, cx));
+            self.alias.update(cx, |input, cx| {
+                input.set_alias(initial, "Название избранного", cx)
+            });
             self.editing = Some(key);
             self.changed(window, cx);
         }
@@ -1696,7 +1714,9 @@ impl Timetable {
         let Some(lesson) = lessons.first() else {
             return column().bg(rgb(BACKGROUND));
         };
-        let name = if wide || lesson.name.chars().count() <= 13 {
+        let name = if let Some(alias) = self.search.profile.subject_alias(&lesson.name) {
+            alias.to_owned()
+        } else if wide || lesson.name.chars().count() <= 13 {
             lesson.name.clone()
         } else {
             self.search.profile.compact_subject(&lesson.name)
@@ -1832,6 +1852,88 @@ impl Timetable {
         )
     }
 
+    fn open_subject_alias(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.active != 0 || self.search_open || self.calendar.is_some() || self.service.is_none()
+        {
+            return false;
+        }
+        let (Some(slot), Detail::Lesson(index)) = (self.schedule.selected, self.schedule.detail)
+        else {
+            return false;
+        };
+        let subject = &self.schedule.lessons(slot)[index].name;
+        if subject.trim().is_empty() {
+            return false;
+        }
+        let subject = subject.clone();
+        let initial = self.search.profile.subject_alias(&subject).unwrap_or("");
+        self.alias.update(cx, |input, cx| {
+            input.set_alias(initial, "Название предмета", cx)
+        });
+        self.trace(format_args!("subject-alias editing {subject:?}"));
+        self.trace(format_args!("subject-alias value {initial:?}"));
+        self.subject_editing = Some(subject);
+        self.changed(window, cx);
+        true
+    }
+
+    fn finish_subject_alias(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if save {
+            let (Some(subject), Some(alias)) = (
+                self.subject_editing.as_deref(),
+                self.alias.read(cx).committed(),
+            ) else {
+                return;
+            };
+            self.search.profile.set_subject_alias(subject, alias);
+            self.trace(format_args!(
+                "subject-alias saved {subject:?} {:?}",
+                self.search.profile.subject_alias(subject)
+            ));
+            self.save_profile();
+        }
+        self.subject_editing = None;
+        self.reveal_slot = true;
+        self.changed(window, cx);
+    }
+
+    fn subject_alias_view(&self, subject: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id("subject-alias-editor")
+            .flex()
+            .flex_col()
+            .items_center()
+            .overflow_y_scroll()
+            .p(px(20.))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(680.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(div().text_size(px(22.)).child("Название предмета"))
+                    .child(div().text_color(rgb(MUTED)).child(subject.to_owned()))
+                    .child(self.alias.clone())
+                    .child("Оставьте поле пустым, чтобы вернуть обычное название в расписании.")
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(button("save-subject-alias", "Сохранить", true).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.finish_subject_alias(true, window, cx);
+                                }),
+                            ))
+                            .child(button("cancel-subject-alias", "Отмена", true).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.finish_subject_alias(false, window, cx);
+                                }),
+                            )),
+                    ),
+            )
+    }
+
     fn details(&self, wide: bool, cx: &mut Context<Self>) -> Div {
         let panel = div()
             .bg(rgb(PANEL))
@@ -1875,20 +1977,39 @@ impl Timetable {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                 .when(selected != Detail::Closed, |row| {
                     row.child(
-                        button(
-                            "back",
-                            if matches!(selected, Detail::Lesson(_)) && lessons.len() > 1 {
-                                "Назад"
-                            } else {
-                                "Закрыть"
-                            },
-                            true,
-                        )
-                        .h(px(25.))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.schedule.close_detail();
-                            this.changed(window, cx);
-                        })),
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .when(
+                                self.service.is_some() && matches!(selected, Detail::Lesson(_)),
+                                |actions| {
+                                    actions.child(
+                                        button("edit-subject-alias", "Имя предмета · F2", true)
+                                            .h(px(25.))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_subject_alias(window, cx);
+                                            })),
+                                    )
+                                },
+                            )
+                            .child(
+                                button(
+                                    "back",
+                                    if matches!(selected, Detail::Lesson(_)) && lessons.len() > 1 {
+                                        "Назад"
+                                    } else {
+                                        "Закрыть"
+                                    },
+                                    true,
+                                )
+                                .h(px(25.))
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.schedule.close_detail();
+                                        this.changed(window, cx);
+                                    },
+                                )),
+                            ),
                     )
                 }),
         );
@@ -2104,7 +2225,12 @@ impl Render for Timetable {
                     .when(self.service.is_none(), |bar| bar.child(self.tab_bar(cx))),
             )
             .children(self.app_update_bar(cx))
-            .child(if self.active == 0 && self.search_open {
+            .child(if let Some(subject) = &self.subject_editing {
+                self.subject_alias_view(subject, cx)
+                    .flex_1()
+                    .min_h_0()
+                    .into_any_element()
+            } else if self.active == 0 && self.search_open {
                 self.search_view(reveal_result, cx)
                     .flex_1()
                     .min_h_0()
@@ -2421,6 +2547,7 @@ fn main() {
                         query,
                         alias,
                         editing: None,
+                        subject_editing: None,
                         save,
                         search_open: restored.is_none(),
                         related_search: None,
