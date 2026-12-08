@@ -318,6 +318,27 @@ run_schedule_scenario() {
     xdotool key --clearmodifiers Down Return
     wait_for "lecturer destination shows its next-week lesson" schedule_state "schedule $next 2:11:10 Продолжение: Семинар по полям"
 
+    xdotool key --clearmodifiers ctrl+f ctrl+a
+    xdotool type --clearmodifiers 'TECT'
+    wait_for "find the original fixture group for the short-window list" search_state 'schedule open group ready "TECT" [ТЕСТ-01|ТЕСТ-02]'
+    xdotool key --clearmodifiers Return
+    wait_for "fixture group opens before resizing" latest_schedule_target 'group ТЕСТ-01'
+    xdotool key --clearmodifiers Home
+    xdotool windowsize --sync "$wid" 680 500
+    wait_for "compact minimum viewport for grouped slot" schedule_render '680 500 compact'
+    xdotool key --clearmodifiers Down Down Return
+    wait_for "grouped list opens with first lesson selected" schedule_state "schedule $current 1:20:30 list:2 active:1"
+    wait_for "first grouped lesson is visibly highlighted" schedule_frame short-group-list 680 500 \
+        350x72+215+420@245d67
+    xdotool key --clearmodifiers Down Return
+    wait_for "opening the highlighted second lesson" schedule_state "schedule $current 1:20:30 Эксперимент"
+    xdotool key --clearmodifiers Escape
+    wait_for "returning from details keeps the second grouped lesson selected" schedule_state "schedule $current 1:20:30 list:2 active:2"
+    wait_for "return restores the second group selection visibly" schedule_frame short-group-return 680 500 \
+        350x72+215+420@245d67
+    xdotool key --clearmodifiers Escape
+    wait_for "returning to the timetable keeps the grouped slot" schedule_state "schedule $current 1:20:30 closed"
+
     xdotool key --clearmodifiers ctrl+q
     closed() { ! kill -0 "$pid" 2>/dev/null; }
     wait_for "normal window shutdown" closed

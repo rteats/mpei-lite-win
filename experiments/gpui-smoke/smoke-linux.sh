@@ -447,6 +447,22 @@ if (( ${#mode[@]} )); then
         wait_for "ordinary search restores the explicit group filter after selecting a lecturer" latest_trace 'search ' 'search schedule open group ready "01" [УЧЕБНАЯ-01|УЧЕБНАЯ-02]'
         wait_for "restored group results and Groups filter are visible" schedule_frame wire-group-filter-restored 800 740 \
             100,139,182338 110,191,365782 100,266,245d67
+        xdotool key --clearmodifiers Return
+        wait_for "the group reopens before the short-window test" trace_count 'public-week 701 2026-10-05 ready' 4
+        xdotool windowsize --sync "$wid" 680 500
+        wait_for "supported minimum viewport" schedule_render '680 500 compact'
+        xdotool key --clearmodifiers Down Return
+        wait_for "Enter opens the short-window lesson" latest_trace 'state ' 'state schedule 2026-10-05 1:09:20 Учебная математика'
+        wait_for "opened lesson panel is visible in the short window" schedule_frame wire-short-lesson 680 500 \
+            600,465,182338 230x92+24+385@e9eff8
+        xdotool key --clearmodifiers Escape
+        wait_for "Escape leaves the same slot selected" latest_trace 'state ' 'state schedule 2026-10-05 1:09:20 closed'
+        wait_for "selected slot is visible again" schedule_frame wire-short-slot 680 500 \
+            160,88,245d67
+        schedule_click 145 88
+        wait_for "clicking the same slot shows the lesson panel" latest_trace 'state ' 'state schedule 2026-10-05 1:09:20 Учебная математика'
+        wait_for "mouse-opened lesson panel is visible" schedule_frame wire-short-mouse 680 500 \
+            600,465,182338 230x92+24+385@e9eff8
         xdotool key --clearmodifiers ctrl+q
         wait "$pid"
         pid=
