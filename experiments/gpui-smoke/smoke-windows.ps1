@@ -400,6 +400,9 @@ function Invoke-WireCache {
                 [void](Wait-Smoke $proc { (Last-Trace $trace 'completion ') -eq 'completion all true "01"' } 'Synthetic group not found.')
                 [GpuiSmoke]::Key($hwnd, 0x0D)
                 [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-10-05 ready' } 'Synthetic week did not load.')
+                [GpuiSmoke]::Key($hwnd, 0x22)
+                [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-10-12 ready' } 'The upcoming week did not load.')
+                [GpuiSmoke]::Key($hwnd, 0x24)
                 [GpuiSmoke]::Key($hwnd, 0x21)
                 [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-09-28 ready' } 'The historical week did not load.')
             } else {
@@ -431,6 +434,23 @@ function Invoke-WireCache {
                 Save-NativeFrame $hwnd (Join-Path $evidence 'schedule-manual-refresh-offline.png')
                 [GpuiSmoke]::Key($hwnd, 0x21)
                 [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-09-21 error' } 'A never-viewed week did not request its timetable.')
+                [GpuiSmoke]::Key($hwnd, 0x24)
+                [GpuiSmoke]::Key($hwnd, 0x22)
+                [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-10-12 cache' } 'No upcoming timetable was restored from disk.')
+                [GpuiSmoke]::Key($hwnd, 0x28)
+                [GpuiSmoke]::Key($hwnd, 0x0D)
+                [void](Wait-Smoke $proc {
+                    $state = Last-Trace $trace 'state '
+                    $state -like 'state schedule 2026-10-12 1:11:10 *' -and $state -notlike '* closed'
+                } 'The cached upcoming lesson did not open.')
+                # A displaced current-week reply can finish just after this error.
+                # Match the requested week, not the last event from any request.
+                [void](Wait-Smoke $proc { @(Read-Trace $trace) -ccontains 'public-week 701 2026-10-12 error' } 'The upcoming week did not refresh automatically.')
+                [void](Wait-Smoke $proc {
+                    $state = Last-Trace $trace 'state '
+                    $state -like 'state schedule 2026-10-12 1:11:10 *' -and $state -notlike '* closed'
+                } 'Failed refresh lost the upcoming lesson.')
+                Save-NativeFrame $hwnd (Join-Path $evidence 'schedule-upcoming-offline.png')
             }
             if (![GpuiSmoke]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) -or
                 !$proc.WaitForExit(5000) -or $proc.ExitCode -ne 0) { throw 'Schedule did not close cleanly.' }
