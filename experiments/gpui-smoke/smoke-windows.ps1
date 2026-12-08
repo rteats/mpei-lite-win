@@ -14,6 +14,7 @@ param(
     [ValidateRange(0, 480)][int]$ExpectedDpi = 0,
     [switch]$Schedule,
     [switch]$WireSchedule,
+    [switch]$WireCache,
     [switch]$PortableSchedule,
     [switch]$CompareSchedule,
     [switch]$MeasureSettledIdle,
@@ -368,6 +369,55 @@ function Test-RestoredSchedulePaint([IntPtr]$Window) {
         }
         return $true
     } finally { $graphics.Dispose(); $bit.Dispose() }
+}
+
+# Same public presentation and storage as release, with fictional wire data.
+function Invoke-WireCache {
+    if (!$Schedule -or $WireSchedule -or $BaselineExecutable -or $NoScreenshots) {
+        throw 'Use -WireCache with -Schedule and screenshots.'
+    }
+    foreach ($phase in @('online', 'offline')) {
+        $trace = Join-Path $evidence "$phase.trace"
+        $info = [Diagnostics.ProcessStartInfo]::new($gpuiPath)
+        $info.Arguments = '--schedule-wire-test'
+        $info.UseShellExecute = $false
+        $info.EnvironmentVariables['LOCALAPPDATA'] = $scratch
+        $info.EnvironmentVariables['MPEI_GPUI_TRACE'] = $trace
+        $info.EnvironmentVariables['MPEI_GPUI_WIRE_CACHE_TEST'] = $phase
+        $proc = [Diagnostics.Process]::Start($info)
+        $hwnd = [IntPtr]::Zero
+        try {
+            $hwnd = Wait-Smoke $proc {
+                $window = [GpuiSmoke]::Find($proc.Id, $Title, '')
+                if ($window -ne [IntPtr]::Zero) { $window }
+            } 'Missing public Schedule replay window.'
+            [GpuiSmoke]::Place($hwnd, 800, 650)
+            [GpuiSmoke]::BringFront($hwnd, $proc.Id)
+            if ($phase -eq 'online') {
+                [void](Wait-Smoke $proc { (Last-Trace $trace 'render ') -like 'render *' } 'Schedule did not render.')
+                [GpuiSmoke]::Key($hwnd, 0x30)
+                [GpuiSmoke]::Key($hwnd, 0x31)
+                [void](Wait-Smoke $proc { (Last-Trace $trace 'completion ') -eq 'completion all true "01"' } 'Synthetic group not found.')
+                [GpuiSmoke]::Key($hwnd, 0x0D)
+                [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-10-05 ready' } 'Synthetic week did not load.')
+            } else {
+                [void](Wait-Smoke $proc { (Last-Trace $trace 'public-week ') -eq 'public-week 701 2026-10-05 error' } 'Startup did not experience the synthetic outage.')
+                if (@(Read-Trace $trace) -notcontains 'public-week 701 2026-10-05 cache') { throw 'No timetable was restored from disk.' }
+                [GpuiSmoke]::Key($hwnd, 0x28)
+                [GpuiSmoke]::Key($hwnd, 0x0D)
+                [void](Wait-Smoke $proc {
+                    $state = Last-Trace $trace 'state '
+                    $state -like 'state schedule 2026-10-05 1:09:20 *' -and $state -notlike '* closed'
+                } 'Cached timetable could not open a lesson after restart.')
+                Save-NativeFrame $hwnd (Join-Path $evidence 'schedule-reopened-offline.png')
+            }
+            if (![GpuiSmoke]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) -or
+                !$proc.WaitForExit(5000) -or $proc.ExitCode -ne 0) { throw 'Schedule did not close cleanly.' }
+        } finally {
+            if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+            $proc.Dispose()
+        }
+    }
 }
 
 function Invoke-ReleaseUpdateReplay {
@@ -904,6 +954,10 @@ try {
             throw 'The standalone rehearsal accepts only the Schedule executable.'
         }
         Invoke-PortableSchedule
+        return
+    }
+    if ($WireCache) {
+        Invoke-WireCache
         return
     }
     if ($ReleaseReplay) {

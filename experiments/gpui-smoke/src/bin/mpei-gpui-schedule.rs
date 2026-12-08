@@ -33,7 +33,7 @@ use gpui::{
 use input::QueryInput;
 use model::{Detail, FixtureSchedule, Slot};
 use mpei_core::schedule::{
-    Lesson, ScheduleProfile, SearchRequest, Target, TargetKey, TargetType, TimetableDirection,
+    Lesson, ScheduleStore, SearchRequest, Target, TargetKey, TargetType, TimetableDirection,
     WeekKey, WeekStart, related_targets,
 };
 use mpei_update_verify_proof::consent::{Flow, OfferId, Status};
@@ -115,6 +115,7 @@ struct Timetable {
     update_startup: Option<(release_install::Trust, PathBuf, bool)>,
     schedule: FixtureSchedule,
     service: Option<ScheduleService>,
+    public_cache: Option<PathBuf>,
     requested_week: Option<WeekKey>,
     refresh: Option<refresh::Refresh>,
     fixtures: HashMap<TargetKey, FixtureSchedule>,
@@ -122,7 +123,7 @@ struct Timetable {
     query: Entity<QueryInput>,
     alias: Entity<QueryInput>,
     editing: Option<TargetKey>,
-    save: Option<Sender<ScheduleProfile>>,
+    save: Option<Sender<profile::Save>>,
     search_open: bool,
     calendar: Option<Calendar>,
     debounce: Option<Task<()>>,
@@ -759,23 +760,62 @@ impl Timetable {
             key.week.date()
         ));
         let executor = cx.background_executor().clone();
-        let work = executor.clone().spawn(async move {
-            if matches!(service, ScheduleService::WireReplay)
-                && target.id == 701
-                && key.week.date().day() == 5
-            {
-                executor.timer(Duration::from_millis(1000)).await;
-            }
-            service.week(target, key.week).await
-        });
+        let cache = self.public_cache.clone().filter(|_| !retry);
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            if let Some(path) = cache {
+                let cached = executor
+                    .spawn(async move { ScheduleStore::new(path).read_week(key).ok().flatten() })
+                    .await;
+                if let Some(cached) = cached {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.search.state.apply_week_cache(request, cached)
+                            && let Some(week) = this.search.state.visible_week()
+                        {
+                            this.schedule.replace_current(week.week.clone());
+                            this.trace(format_args!(
+                                "public-week {} {} cache",
+                                key.target.id,
+                                key.week.date()
+                            ));
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            let timer = executor.clone();
+            let result = executor
+                .spawn(async move {
+                    if matches!(service, ScheduleService::WireReplay(_))
+                        && target.id == 701
+                        && key.week.date().day() == 5
+                    {
+                        let delay =
+                            if !retry && matches!(service, ScheduleService::WireReplay(Some(_))) {
+                                2500
+                            } else {
+                                1000
+                            };
+                        timer.timer(Duration::from_millis(delay)).await;
+                    }
+                    service.week(target, key.week).await
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.search.state.finish_week(request, result) {
                     this.trace(format_args!("public-week stale"));
                     return;
                 }
                 if let Some(week) = this.search.state.visible_week() {
+                    if this.public_cache.is_some()
+                        && key.week == this.schedule.today()
+                        && this.search.state.week_error().is_none()
+                        && let Some(save) = &this.save
+                    {
+                        let _ = save.send(profile::Save::Week(
+                            week.week.clone(),
+                            this.schedule.today(),
+                        ));
+                    }
                     this.schedule.replace_current(week.week.clone());
                 }
                 this.trace(format_args!(
@@ -799,38 +839,61 @@ impl Timetable {
     fn public_week_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
         self.service.as_ref()?;
         let snapshot = &self.schedule.week().snapshot;
-        let message =
-            if snapshot.target.id <= 0 {
-                "Найдите свою группу через поиск."
-            } else if self.search.state.week_pending() {
-                "Загружаем расписание…"
-            } else if self.search.state.week_error().is_some() {
-                return Some(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .child("Не удалось загрузить расписание.")
-                        .child(button("retry-public-week", "Повторить", true).on_click(
-                            cx.listener(|this, _, _, cx| this.begin_public_week(true, cx)),
-                        )),
-                );
-            } else if snapshot.days.iter().all(|day| day.lessons.is_empty()) {
-                "На эту неделю занятий нет."
-            } else {
-                return None;
-            };
+        let cached = self.search.state.visible_week().is_some_and(|visible| {
+            visible.week.key() == snapshot.key()
+                && visible.source == mpei_core::schedule::ScheduleSource::Cache
+        });
+        let freshness = if cached {
+            snapshot
+                .fetched_at_moscow()
+                .map(|time| {
+                    format!(
+                        " · {:02}.{:02} {:02}:{:02} МСК",
+                        time.day(),
+                        time.month() as u8,
+                        time.hour(),
+                        time.minute()
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let pending = self.search.state.week_pending();
+        let failed = self.search.state.week_error().is_some();
+        let message = if snapshot.target.id <= 0 {
+            "Найдите свою группу через поиск."
+        } else if cached && failed {
+            "Кеш · не удалось обновить"
+        } else if cached && pending {
+            "Кеш · обновляем расписание…"
+        } else if pending {
+            "Загружаем расписание…"
+        } else if failed {
+            "Не удалось загрузить расписание."
+        } else if snapshot.days.iter().all(|day| day.lessons.is_empty()) {
+            "На эту неделю занятий нет."
+        } else {
+            return None;
+        };
         Some(
             div()
+                .flex()
+                .gap(px(8.))
+                .items_center()
                 .text_size(px(13.))
                 .text_color(rgb(MUTED))
-                .child(message),
+                .child(format!("{message}{freshness}"))
+                .children(failed.then(|| {
+                    button("retry-public-week", "Повторить", true)
+                        .on_click(cx.listener(|this, _, _, cx| this.begin_public_week(true, cx)))
+                })),
         )
     }
 
     fn save_profile(&self) {
         if let Some(save) = &self.save {
-            let _ = save.send(self.search.profile.clone());
+            let _ = save.send(profile::Save::Profile(self.search.profile.clone()));
         }
     }
 
@@ -2116,12 +2179,19 @@ fn main() {
     {
         std::process::exit(24);
     }
-    let (saved, save, profile_worker) =
-        if service.is_some() && (cfg!(feature = "public-schedule") || replay.is_some()) {
-            profile::start_public(replay.as_deref())
-        } else {
-            profile::start(fixture_path.clone())
-        };
+    let public_storage = service.is_some()
+        && (cfg!(feature = "public-schedule")
+            || replay.is_some()
+            || matches!(service, Some(ScheduleService::WireReplay(_)))
+                && std::env::var_os("MPEI_GPUI_WIRE_CACHE_TEST").is_some());
+    let public_cache = public_storage
+        .then(|| profile::public_path(replay.as_deref()))
+        .flatten();
+    let (saved, save, profile_worker) = if public_storage {
+        profile::start_public(public_cache.clone())
+    } else {
+        profile::start(fixture_path.clone())
+    };
     let search = if service.is_none() {
         search::Search::with_profile(saved)
     } else {
@@ -2221,6 +2291,7 @@ fn main() {
                         update_startup,
                         schedule,
                         service,
+                        public_cache,
                         requested_week: None,
                         refresh,
                         fixtures,
@@ -2266,7 +2337,7 @@ fn main() {
         cx.activate(true);
     });
     if let Some(worker) = profile_worker {
-        worker.join().expect("finish synthetic profile worker");
+        worker.join().expect("finish Schedule cache worker");
     }
     if let Some(refresh_writer) = refresh_writer {
         refresh_writer

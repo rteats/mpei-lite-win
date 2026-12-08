@@ -4,13 +4,13 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [--schedule|--profile|--portable|--cache|--app-update|--wire] [--existing-display] /path/to/app /path/to/evidence" >&2
+    echo "Usage: $0 [--schedule|--profile|--portable|--cache|--app-update|--wire|--wire-cache] [--existing-display] /path/to/app /path/to/evidence" >&2
     exit 2
 }
 
 mode=()
 title='MPEI GPUI Feasibility'
-if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --portable || ${1:-} == --cache || ${1:-} == --app-update || ${1:-} == --wire ]]; then
+if [[ ${1:-} == --schedule || ${1:-} == --profile || ${1:-} == --portable || ${1:-} == --cache || ${1:-} == --app-update || ${1:-} == --wire || ${1:-} == --wire-cache ]]; then
     mode=("$1")
     title='MPEI GPUI Schedule'
     shift
@@ -76,7 +76,11 @@ grep -q -E 'deviceType + = PHYSICAL_DEVICE_TYPE_CPU' "$out/vulkan.log"
 grep -q -E 'deviceName + = llvmpipe' "$out/vulkan.log"
 
 export MPEI_GPUI_TRACE="$out/events.log"
-unset MPEI_GPUI_PROFILE_DIR MPEI_GPUI_WEEK_SMOKE
+unset MPEI_GPUI_PROFILE_DIR MPEI_GPUI_WEEK_SMOKE MPEI_GPUI_WIRE_CACHE_TEST
+if [[ ${mode[0]:-} == --wire-cache ]]; then
+    export XDG_DATA_HOME="$scratch/public-profile"
+    export MPEI_GPUI_WIRE_CACHE_TEST=online
+fi
 if [[ ${mode[0]:-} == --profile || ${mode[0]:-} == --portable || ${mode[0]:-} == --cache ]]; then
     profile_dir=$(mktemp -d "${TMPDIR:-/tmp}/mpei-gpui-profile.XXXXXXXX")
     export MPEI_GPUI_PROFILE_DIR="$profile_dir"
@@ -96,7 +100,7 @@ fi
 launch_app() {
     if [[ -n $portable_dir ]]; then
         (cd "$portable_dir"; PATH=/usr/bin:/bin exec ./MPEI-Lite-GPUI) >"$1" 2>&1 &
-    elif [[ ${mode[0]:-} == --wire ]]; then
+    elif [[ ${mode[0]:-} == --wire || ${mode[0]:-} == --wire-cache ]]; then
         "$app" --schedule-wire-test >"$1" 2>&1 &
     else
         "$app" >"$1" 2>&1 &
@@ -195,6 +199,21 @@ wire_detail_painted() {
     cp "$scratch/frame.png" "$out/$1"
 }
 
+wire_cache_painted() {
+    timeout 5s import -silent -window "$wid" "$scratch/frame.png" 2>/dev/null || return 1
+    local lesson
+    lesson=$(pixel "$scratch/frame.png" 178 228) || return 1
+    [[ ${lesson,,} == 243b55 ]] || return 1
+    if [[ $1 == *checking* ]]; then
+        ! trace_line 'public-week 701 2026-10-05 error' || return 1
+    else
+        local retry_button
+        retry_button=$(pixel "$scratch/frame.png" 385 151) || return 1
+        [[ ${retry_button,,} == 293950 || ${retry_button,,} == 415879 ]] || return 1
+    fi
+    cp "$scratch/frame.png" "$out/$1"
+}
+
 wait_for "visible GPUI window" window
 timeout 5s xdotool windowfocus --sync "$wid"
 if (( ${#mode[@]} )); then
@@ -217,6 +236,34 @@ if (( ${#mode[@]} )); then
     elif [[ ${mode[0]} == --cache ]]; then
         source "$(dirname -- "$0")/smoke-cache-x11.sh"
         run_cache_scenario
+    elif [[ ${mode[0]} == --wire-cache ]]; then
+        wait_for "Schedule window" render_at_least 680 500
+        xdotool type --clearmodifiers '01'
+        wait_for "the replayed group search" trace_line 'completion all true "01"'
+        xdotool key --clearmodifiers Return
+        wait_for "a successfully downloaded week" trace_line 'public-week 701 2026-10-05 ready'
+        xdotool key --clearmodifiers ctrl+q
+        wait "$pid"
+        pid=
+        : >"$MPEI_GPUI_TRACE"
+        export MPEI_GPUI_WIRE_CACHE_TEST=offline
+        launch_app "$out/offline-app.log"
+        wait_for "reopened Schedule window" window
+        timeout 5s xdotool windowfocus --sync "$wid"
+        wait_for "cached week while checking" trace_line 'public-week 701 2026-10-05 cache'
+        wait_for "cached lessons painted before refresh ends" wire_cache_painted schedule-wire-cache-checking.png
+        wait_for "failed refresh on restart" trace_line 'public-week 701 2026-10-05 error'
+        wait_for "cached lessons and Retry painted" wire_cache_painted schedule-wire-cache-offline.png
+        xdotool key --clearmodifiers Down Return
+        wait_for "cached lesson can still open" trace_line 'state schedule 2026-10-05 1:09:20 Учебная математика'
+        xdotool mousemove --window "$wid" 345 158 click 1
+        wait_for "retry gets the fresh week" trace_line 'public-week 701 2026-10-05 ready'
+        xdotool key --clearmodifiers Down Return
+        wait_for "fresh lesson replaced the cached one" trace_line 'state schedule 2026-10-05 1:09:20 Учебная алгебра'
+        timeout 5s import -silent -window "$wid" "$out/schedule-wire-cache-retried.png"
+        xdotool key --clearmodifiers ctrl+q
+        wait "$pid"
+        pid=
     elif [[ ${mode[0]} == --wire ]]; then
         wait_for "initial Schedule window" render_at_least 680 500
         xdotool type --clearmodifiers '01'
