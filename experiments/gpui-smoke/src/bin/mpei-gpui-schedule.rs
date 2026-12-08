@@ -26,7 +26,7 @@ mod service;
 
 use calendar::Calendar;
 use gpui::{
-    App, Application, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent,
+    App, Application, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels,
     ScrollHandle, Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
     prelude::*, px, rgb, size,
 };
@@ -150,6 +150,7 @@ struct Timetable {
     viewport: (u32, u32),
     scroll: ScrollHandle,
     reveal_slot: bool,
+    reveal_details: bool,
     search_scroll: ScrollHandle,
     reveal_result: bool,
 }
@@ -393,6 +394,12 @@ impl Timetable {
     fn move_selection(&mut self, direction: TimetableDirection) {
         self.schedule.move_slot(direction);
         self.reveal_slot = true;
+    }
+
+    fn close_lesson_panel(&mut self) {
+        self.schedule.close_detail();
+        self.reveal_slot = self.schedule.detail == Detail::Closed;
+        self.reveal_details = !self.reveal_slot;
     }
 
     fn show_today(&mut self) {
@@ -641,8 +648,11 @@ impl Timetable {
             "right" => self.move_selection(TimetableDirection::Right),
             "up" => self.move_selection(TimetableDirection::Up),
             "down" => self.move_selection(TimetableDirection::Down),
-            "enter" => self.schedule.open_selection(),
-            "escape" => self.schedule.close_detail(),
+            "enter" => {
+                self.schedule.open_selection();
+                self.reveal_details = self.schedule.detail != Detail::Closed;
+            }
+            "escape" => self.close_lesson_panel(),
             _ => return,
         }
         self.changed(window, cx);
@@ -1697,25 +1707,7 @@ impl Timetable {
                     let Some(row) = children.get(row_index + 1) else {
                         return;
                     };
-                    let viewport = scroll.bounds();
-                    let delta = if row.top() < viewport.top() {
-                        viewport.top() - row.top()
-                    } else if row.bottom() > viewport.bottom() {
-                        viewport.bottom() - row.bottom()
-                    } else {
-                        return;
-                    };
-                    let offset = scroll.offset();
-                    let next = (offset.y + delta).clamp(-scroll.max_offset().height, px(0.));
-                    if next != offset.y {
-                        // Apply after the current frame; this pass has already laid out the
-                        // scroll container at its old offset. A reveal is a one-shot request.
-                        let scroll = scroll.clone();
-                        window.on_next_frame(move |window, _| {
-                            scroll.set_offset(gpui::point(offset.x, next));
-                            window.refresh();
-                        });
-                    }
+                    reveal_in_scroll(&scroll, row.top(), row.bottom(), window);
                 })
             })
             .children(week.rows.iter().enumerate().map(|(row_index, row)| {
@@ -1803,6 +1795,7 @@ impl Timetable {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.schedule.open_slot(slot);
+                    this.reveal_details = this.schedule.detail != Detail::Closed;
                     this.changed(window, cx);
                 })),
         )
@@ -2040,7 +2033,7 @@ impl Timetable {
                                 .h(px(25.))
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
-                                        this.schedule.close_detail();
+                                        this.close_lesson_panel();
                                         this.changed(window, cx);
                                     },
                                 )),
@@ -2069,6 +2062,7 @@ impl Timetable {
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.schedule.detail = Detail::Lesson(index);
+                            this.reveal_details = true;
                             this.changed(window, cx);
                         }))
                 })),
@@ -2115,6 +2109,27 @@ impl Timetable {
                     .child(field("Группы", &lesson.groups.join(", ")))
             }
         }
+    }
+}
+
+fn reveal_in_scroll(scroll: &ScrollHandle, top: Pixels, bottom: Pixels, window: &mut Window) {
+    let viewport = scroll.bounds();
+    let delta = if top < viewport.top() {
+        viewport.top() - top
+    } else if bottom > viewport.bottom() {
+        viewport.bottom() - bottom
+    } else {
+        return;
+    };
+    let offset = scroll.offset();
+    let next = (offset.y + delta).clamp(-scroll.max_offset().height, px(0.));
+    if next != offset.y {
+        // The current frame already has the old offset baked into its layout.
+        let scroll = scroll.clone();
+        window.on_next_frame(move |window, _| {
+            scroll.set_offset(gpui::point(offset.x, next));
+            window.refresh();
+        });
     }
 }
 
@@ -2216,7 +2231,8 @@ impl Render for Timetable {
             }
         }
         let reveal_result = std::mem::take(&mut self.reveal_result);
-        let reveal = std::mem::take(&mut self.reveal_slot)
+        let reveal_details = std::mem::take(&mut self.reveal_details) && !wide;
+        let reveal = (std::mem::take(&mut self.reveal_slot) && !reveal_details)
             .then_some(self.schedule.selected)
             .flatten()
             .map(|(row, _)| row);
@@ -2338,6 +2354,29 @@ impl Render for Timetable {
                             .gap(px(12.))
                             .when(!wide, |body| body.flex_col())
                             .when(wide, |body| body.items_start())
+                            .when(reveal_details, |body| {
+                                let scroll = self.scroll.clone();
+                                body.on_children_prepainted(move |children, window, _| {
+                                    if let Some(panel) = children.get(1) {
+                                        let viewport = scroll.bounds();
+                                        // On short windows make room to read the whole panel.
+                                        // In taller compact windows keep the grid visible when the
+                                        // panel is already readable. For a long list, show its start.
+                                        let visible = if viewport.size.height < px(560.) {
+                                            viewport.size.height
+                                        } else {
+                                            px(112.)
+                                        };
+                                        let height = panel.size.height.min(visible);
+                                        reveal_in_scroll(
+                                            &scroll,
+                                            panel.top(),
+                                            panel.top() + height,
+                                            window,
+                                        );
+                                    }
+                                })
+                            })
                             .child(grid)
                             .child(
                                 self.details(wide, cx)
@@ -2597,6 +2636,7 @@ fn main() {
                         viewport: (0, 0),
                         scroll: ScrollHandle::new(),
                         reveal_slot: false,
+                        reveal_details: false,
                         search_scroll: ScrollHandle::new(),
                         reveal_result: false,
                     };
