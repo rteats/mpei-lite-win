@@ -10,9 +10,22 @@ enum Phase {
     SignIn,
     Pending,
     Code,
+    SendingCode,
+    CodeSent,
+    DeliveryLimited,
+    DeliveryUnavailable,
     Denied,
     BadPassword,
     Unavailable,
+}
+
+impl Phase {
+    fn accepts_credentials(self) -> bool {
+        matches!(
+            self,
+            Self::SignIn | Self::Denied | Self::BadPassword | Self::Unavailable
+        )
+    }
 }
 
 #[derive(Default)]
@@ -23,11 +36,20 @@ struct Flow {
 
 impl Flow {
     fn submit(&mut self) -> Option<u64> {
-        if matches!(self.phase, Phase::Pending | Phase::Code) {
+        if !self.phase.accepts_credentials() {
             return None;
         }
         self.generation = self.generation.wrapping_add(1);
         self.phase = Phase::Pending;
+        Some(self.generation)
+    }
+
+    fn start_delivery(&mut self) -> Option<u64> {
+        if self.phase != Phase::Code {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.phase = Phase::SendingCode;
         Some(self.generation)
     }
 
@@ -37,7 +59,9 @@ impl Flow {
     }
 
     fn finish(&mut self, generation: u64, result: Phase) -> bool {
-        if self.phase != Phase::Pending || self.generation != generation {
+        if !matches!(self.phase, Phase::Pending | Phase::SendingCode)
+            || self.generation != generation
+        {
             return false;
         }
         self.phase = result;
@@ -48,6 +72,7 @@ impl Flow {
 #[derive(Clone, Copy)]
 pub enum Scenario {
     Code,
+    DeliveryLimited,
     Denied,
     BadPassword,
 }
@@ -65,12 +90,9 @@ struct Rehearsal {
 
 impl Transport for Rehearsal {
     async fn send(&mut self, request: Request) -> Result<Response, Failure> {
-        if request.url.path() != "/bars_web/" {
-            return Err(Failure::InvalidState);
-        }
-        let (status, body) = match (self.replies, request.is_post) {
-            (0, false) => (200, LOGIN),
-            (1, true)
+        let (status, body) = match (self.replies, request.is_post, request.url.path()) {
+            (0, false, "/bars_web/") => (200, LOGIN),
+            (1, true, "/bars_web/")
                 if request
                     .fields
                     .iter()
@@ -81,9 +103,22 @@ impl Transport for Rehearsal {
                         .any(|(k, v)| k == "Password" && v == PASSWORD) =>
             {
                 match self.scenario {
-                    Scenario::Code => (200, CODE),
+                    Scenario::Code | Scenario::DeliveryLimited => (200, CODE),
                     Scenario::Denied => (403, ""),
                     Scenario::BadPassword => (200, LOGIN),
+                }
+            }
+            (2, false, "/bars_web/Auth/JSON_SendAF2_Code")
+                if request.ajax
+                    && request
+                        .url
+                        .query_pairs()
+                        .any(|(k, v)| k == "tid" && v == "3") =>
+            {
+                match self.scenario {
+                    Scenario::Code => (200, r#"{"success":true}"#),
+                    Scenario::DeliveryLimited => (429, ""),
+                    _ => return Err(Failure::InvalidState),
                 }
             }
             _ => return Err(Failure::InvalidState),
@@ -94,12 +129,12 @@ impl Transport for Rehearsal {
             body: body.into(),
             location: None,
             set_cookie: Vec::new(),
-            retry_after: None,
+            retry_after: (status == 429).then_some(60),
         })
     }
 }
 
-async fn authenticate(scenario: Scenario) -> Phase {
+async fn sign_in(scenario: Scenario) -> (Phase, Option<Client<Rehearsal>>) {
     let mut client = Client::new(Rehearsal {
         replies: 0,
         scenario,
@@ -109,20 +144,30 @@ async fn authenticate(scenario: Scenario) -> Phase {
         Err(failure) => Err(failure),
     };
     match outcome {
-        Ok(Auth::NeedsCode) => Phase::Code,
-        Err(Failure::AccessDenied) => Phase::Denied,
-        Err(Failure::CredentialsRejected) => Phase::BadPassword,
-        _ => Phase::Unavailable,
+        Ok(Auth::NeedsCode) => (Phase::Code, Some(client)),
+        Err(Failure::AccessDenied) => (Phase::Denied, None),
+        Err(Failure::CredentialsRejected) => (Phase::BadPassword, None),
+        _ => (Phase::Unavailable, None),
+    }
+}
+
+async fn request_delivery(client: &mut Client<Rehearsal>) -> Phase {
+    match client.request_code().await {
+        Ok(()) => Phase::CodeSent,
+        Err(Failure::RateLimited) => Phase::DeliveryLimited,
+        Err(_) => Phase::DeliveryUnavailable,
     }
 }
 
 pub struct Fixture {
     flow: Flow,
+    client: Option<Client<Rehearsal>>,
     surface_focus: FocusHandle,
     account_focus: FocusHandle,
     password_focus: FocusHandle,
     submit_focus: FocusHandle,
     cancel_focus: FocusHandle,
+    delivery_focus: FocusHandle,
     account: String,
     password: String,
     scenario: Scenario,
@@ -133,11 +178,13 @@ impl Fixture {
     pub fn new(scenario: Scenario, trace: Option<Sender<String>>, cx: &mut Context<Self>) -> Self {
         Self {
             flow: Flow::default(),
+            client: None,
             surface_focus: cx.focus_handle(),
             account_focus: cx.focus_handle(),
             password_focus: cx.focus_handle(),
             submit_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
+            delivery_focus: cx.focus_handle(),
             account: String::new(),
             password: String::new(),
             scenario,
@@ -146,7 +193,7 @@ impl Fixture {
     }
 
     pub fn focus(&self, window: &mut Window) {
-        if matches!(self.flow.phase, Phase::Pending | Phase::Code) {
+        if !self.flow.phase.accepts_credentials() {
             self.surface_focus.focus(window);
         } else {
             self.account_focus.focus(window);
@@ -161,6 +208,7 @@ impl Fixture {
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flow.cancel();
+        self.client = None;
         self.account.clear();
         self.password.clear();
         self.focus(window);
@@ -184,13 +232,14 @@ impl Fixture {
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             executor.timer(Duration::from_millis(850)).await;
-            let phase = if invented {
-                authenticate(scenario).await
+            let (phase, client) = if invented {
+                sign_in(scenario).await
             } else {
-                Phase::BadPassword
+                (Phase::BadPassword, None)
             };
             let _ = this.update(cx, |this, cx| {
                 if this.flow.finish(generation, phase) {
+                    this.client = client;
                     this.mark(match phase {
                         Phase::Code => "code",
                         Phase::Denied => "denied",
@@ -207,6 +256,42 @@ impl Fixture {
         cx.notify();
     }
 
+    fn deliver(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.client.is_none() {
+            return;
+        }
+        let Some(generation) = self.flow.start_delivery() else {
+            return;
+        };
+        let Some(mut client) = self.client.take() else {
+            return;
+        };
+        self.focus(window);
+        self.mark("delivery-pending");
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            executor.timer(Duration::from_millis(850)).await;
+            let phase = request_delivery(&mut client).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.flow.finish(generation, phase) {
+                    if phase == Phase::CodeSent {
+                        this.client = Some(client);
+                    }
+                    this.mark(match phase {
+                        Phase::CodeSent => "delivery-sent",
+                        Phase::DeliveryLimited => "delivery-limited",
+                        _ => "delivery-unavailable",
+                    });
+                    cx.notify();
+                } else {
+                    this.mark("delivery-ignored");
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         if stroke.modifiers.modified() {
@@ -215,26 +300,24 @@ impl Fixture {
         if stroke.key == "escape" {
             self.cancel(window, cx);
         } else if stroke.key == "tab" {
-            let stops: &[&FocusHandle] = if matches!(self.flow.phase, Phase::Pending | Phase::Code)
-            {
-                &[&self.cancel_focus]
-            } else {
+            let stops: &[&FocusHandle] = if self.flow.phase == Phase::Code {
+                &[&self.delivery_focus, &self.cancel_focus]
+            } else if self.flow.phase.accepts_credentials() {
                 &[
                     &self.account_focus,
                     &self.password_focus,
                     &self.submit_focus,
                 ]
+            } else {
+                &[&self.cancel_focus]
             };
-            let index = stops
-                .iter()
-                .position(|f| f.is_focused(window))
-                .unwrap_or_default();
+            let index = stops.iter().position(|f| f.is_focused(window));
             let step = if stroke.modifiers.shift {
                 stops.len() - 1
             } else {
                 1
             };
-            stops[(index + step) % stops.len()].focus(window);
+            stops[index.map_or(0, |i| (i + step) % stops.len())].focus(window);
             cx.notify();
         } else {
             let (field, next) = if self.account_focus.is_focused(window) {
@@ -291,11 +374,15 @@ impl Render for Fixture {
                 })
                 .on_click(move |_, window, _| target.focus(window))
         };
-        let editable = !matches!(self.flow.phase, Phase::Pending | Phase::Code);
+        let editable = self.flow.phase.accepts_credentials();
         let status = match self.flow.phase {
             Phase::SignIn => "Введите тестовый логин и пароль.",
             Phase::Pending => "Проверяем вход…",
             Phase::Code => "Требуется код подтверждения. Код не отправлен.",
+            Phase::SendingCode => "Запрашиваем учебный код…",
+            Phase::CodeSent => "Учебный код отправлен. Подтверждение пока недоступно.",
+            Phase::DeliveryLimited => "Достигнут лимит отправки. Повторный запрос не запущен.",
+            Phase::DeliveryUnavailable => "Не удалось запросить учебный код.",
             Phase::Denied => "В доступе отказано. Повторный вход не запущен.",
             Phase::BadPassword => "Неверный тестовый логин или пароль.",
             Phase::Unavailable => "Учебный сценарий недоступен.",
@@ -336,6 +423,16 @@ impl Render for Fixture {
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                 )
             })
+            .when(self.flow.phase == Phase::Code, |view| {
+                view.child(
+                    super::button("fixture-send-code", "Отправить код", true)
+                        .track_focus(&self.delivery_focus)
+                        .when(self.delivery_focus.is_focused(window), |b| {
+                            b.bg(rgb(0x365782))
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| this.deliver(window, cx))),
+                )
+            })
             .when(!editable, |view| {
                 view.child(
                     super::button("fixture-cancel", "Отмена", true)
@@ -354,7 +451,7 @@ mod tests {
         let mut flow = Flow::default();
         let request = flow.submit().expect("signed-out permits submit");
         assert!(flow.submit().is_none(), "pending must not submit twice");
-        let result = authenticate(Scenario::Code).await;
+        let result = sign_in(Scenario::Code).await.0;
         assert!(flow.finish(request, result));
         assert_eq!(flow.phase, Phase::Code);
     }
@@ -365,18 +462,56 @@ mod tests {
         let stale = flow.submit().unwrap();
         flow.cancel();
         let current = flow.submit().unwrap();
-        assert!(!flow.finish(stale, authenticate(Scenario::Code).await));
+        assert!(!flow.finish(stale, sign_in(Scenario::Code).await.0));
         assert_eq!(flow.phase, Phase::Pending);
-        assert!(flow.finish(current, authenticate(Scenario::Denied).await));
+        assert!(flow.finish(current, sign_in(Scenario::Denied).await.0));
         assert_eq!(flow.phase, Phase::Denied);
     }
 
     #[tokio::test]
     async fn denial_and_bad_password_are_distinct() {
-        assert_eq!(authenticate(Scenario::Denied).await, Phase::Denied);
-        assert_eq!(
-            authenticate(Scenario::BadPassword).await,
-            Phase::BadPassword
-        );
+        assert_eq!(sign_in(Scenario::Denied).await.0, Phase::Denied);
+        assert_eq!(sign_in(Scenario::BadPassword).await.0, Phase::BadPassword);
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn explicit_delivery_uses_the_same_challenged_client_once() {
+        let (phase, client) = sign_in(Scenario::Code).await;
+        assert_eq!(phase, Phase::Code);
+        let mut flow = Flow::default();
+        let login = flow.submit().unwrap();
+        assert!(flow.finish(login, phase));
+        let send = flow.start_delivery().unwrap();
+        assert!(flow.start_delivery().is_none());
+        let outcome = request_delivery(&mut client.unwrap()).await;
+        assert_eq!(outcome, Phase::CodeSent);
+        assert!(flow.finish(send, outcome));
+        assert!(flow.start_delivery().is_none());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_is_terminal_and_cancel_invalidates_late_delivery() {
+        let (phase, client) = sign_in(Scenario::DeliveryLimited).await;
+        let mut flow = Flow::default();
+        let login = flow.submit().unwrap();
+        assert!(flow.finish(login, phase));
+        let send = flow.start_delivery().unwrap();
+        let outcome = request_delivery(&mut client.unwrap()).await;
+        assert_eq!(outcome, Phase::DeliveryLimited);
+        assert!(flow.finish(send, outcome));
+        assert!(flow.start_delivery().is_none());
+
+        flow.cancel();
+        let login = flow.submit().unwrap();
+        assert!(flow.finish(login, Phase::Code));
+        let send = flow.start_delivery().unwrap();
+        flow.cancel();
+        assert!(!flow.finish(send, Phase::CodeSent));
+        assert_eq!(flow.phase, Phase::SignIn);
     }
 }
