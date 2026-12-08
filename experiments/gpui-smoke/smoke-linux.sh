@@ -216,6 +216,13 @@ wire_cache_painted() {
     cp "$scratch/frame.png" "$out/$1"
 }
 
+wire_manual_error_painted() {
+    wire_detail_painted schedule-wire-cache-manual-error.png || return 1
+    local retry
+    retry=$(pixel "$out/schedule-wire-cache-manual-error.png" 385 151) || return 1
+    [[ ${retry,,} == 293950 || ${retry,,} == 415879 ]]
+}
+
 wait_for "visible GPUI window" window
 timeout 5s xdotool windowfocus --sync "$wid"
 if (( ${#mode[@]} )); then
@@ -244,6 +251,12 @@ if (( ${#mode[@]} )); then
         wait_for "the replayed group search" trace_line 'completion all true "01"'
         xdotool key --clearmodifiers Return
         wait_for "a successfully downloaded week" trace_line 'public-week 701 2026-10-05 ready'
+        xdotool key --clearmodifiers --repeat 2 ctrl+r
+        wait_for "manual refresh completes on the open week" trace_count 'public-week 701 2026-10-05 ready' 2
+        if ! trace_count 'public-week loading 701 2026-10-05' 2; then
+            echo "Repeated refresh started more than one request" >&2
+            exit 1
+        fi
         xdotool key --clearmodifiers Page_Up
         wait_for "a successfully downloaded historical week" trace_line 'public-week 701 2026-09-28 ready'
         xdotool key --clearmodifiers ctrl+q
@@ -270,9 +283,19 @@ if (( ${#mode[@]} )); then
         xdotool key --clearmodifiers Down Return
         wait_for "cached historical lesson opens" trace_line 'state schedule 2026-09-28 1:09:20 Учебная история'
         wait_for "historical lesson details are painted" wire_detail_painted schedule-wire-cache-historical.png
+        if trace_line 'public-week 701 2026-09-28 error'; then
+            echo "Historical cache hit alone unexpectedly contacted the service" >&2
+            exit 1
+        fi
+        xdotool mousemove --window "$wid" 610 125 click 1
+        wait_for "explicit refresh checks the historical week" trace_count 'public-week loading 701 2026-09-28' 2
+        wait_for "historical refresh reports the outage" trace_line 'public-week 701 2026-09-28 error'
+        wait_for "lesson survives failed manual refresh" wire_manual_error_painted
+        xdotool key --clearmodifiers ctrl+r
+        wait_for "Ctrl+R checks the open week again" trace_count 'public-week 701 2026-09-28 error' 2
         xdotool key --clearmodifiers Page_Up
         wait_for "a never-viewed week still requests its timetable" trace_line 'public-week 701 2026-09-21 error'
-        if trace_line 'public-week 701 2026-09-28 error' || trace_line 'public-week 701 2026-09-21 cache'; then
+        if trace_line 'public-week 701 2026-09-21 cache'; then
             echo "Unexpected response or substituted cache for historical week" >&2
             exit 1
         fi
