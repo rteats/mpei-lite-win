@@ -372,14 +372,17 @@ if (( ${#mode[@]} )); then
         xdotool key --clearmodifiers ctrl+2
         wait_for "BARS tab opens without leaving the app" latest_trace 'state ' 'state bars 2026-10-05 1:09:20 Учебная математика'
         wait_for "BARS sign-in button is visible" schedule_frame wire-bars 800 740 \
-            35,154,293950 150x21+30+143@e9eff8
+            20x8+31+151@293950 710,19,365782
         test ! -s "$BARS_BROWSER_LOG"
         expected_bars='https://bars.mpei.ru/bars_web/Auth/Menu'
         bars_launches() { [[ $(cat "$BARS_BROWSER_LOG") == "$1" ]]; }
-        schedule_click 95 153
-        wait_for "mouse opens only the official BARS sign-in" bars_launches "$expected_bars"
-        xdotool key --clearmodifiers Tab Return
-        wait_for "keyboard opens only the same official BARS sign-in" bars_launches "$(printf '%s\n%s' "$expected_bars" "$expected_bars")"
+        xdotool key --clearmodifiers Tab
+        wait_for "Tab visibly focuses the BARS action" schedule_frame wire-bars-focused 800 740 \
+            20x8+31+151@365782
+        xdotool key --clearmodifiers Return
+        wait_for "keyboard opens only the official BARS sign-in" bars_launches "$expected_bars"
+        schedule_click 95 164
+        wait_for "mouse opens only the same official BARS sign-in" bars_launches "$(printf '%s\n%s' "$expected_bars" "$expected_bars")"
         xdotool key --clearmodifiers ctrl+1
         wait_for "returning from BARS keeps the open lesson" latest_trace 'state ' 'state schedule 2026-10-05 1:09:20 Учебная математика'
         wait_for "restored lesson remains visible" wire_detail_painted schedule-wire-after-bars.png

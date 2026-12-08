@@ -538,25 +538,15 @@ impl Timetable {
             }
             return;
         }
-        if self.active == 1 && !mods.modified() {
-            if key == "tab" {
-                if self.bars_browser_focus.is_focused(window) {
-                    self.focus.focus(window);
-                } else {
-                    self.bars_browser_focus.focus(window);
-                }
-                cx.notify();
-                cx.stop_propagation();
-                return;
+        if self.active == 1 && key == "tab" && !mods.modified() {
+            if self.bars_browser_focus.is_focused(window) {
+                self.focus.focus(window);
+            } else {
+                self.bars_browser_focus.focus(window);
             }
-            if !mods.shift
-                && matches!(key, "enter" | "space")
-                && self.bars_browser_focus.is_focused(window)
-            {
-                cx.open_url(mpei_core::bars::BROWSER_START);
-                cx.stop_propagation();
-                return;
-            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
         }
         if key == "f2" && !mods.modified() && !mods.shift && self.open_subject_alias(window, cx) {
             cx.stop_propagation();
