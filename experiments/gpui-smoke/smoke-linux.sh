@@ -293,6 +293,13 @@ if (( ${#mode[@]} )); then
         wait_for "unchanged refresh keeps the selected lesson open" latest_trace 'state ' 'state schedule 2026-10-05 1:09:20 Учебная математика'
         wait_for "open details after unchanged refresh are painted" wire_detail_painted schedule-progress-after-refresh.png
         trace_count 'public-week loading 701 2026-10-05' 2
+        progress_clock '2026-10-05 08:10:00'
+        xdotool key --clearmodifiers ctrl+r
+        wait_for "refresh inserts an earlier class" trace_count 'public-week 701 2026-10-05 ready' 3
+        wait_for "row insertion keeps the same lesson open" latest_trace 'state ' 'state schedule 2026-10-05 1:09:20 Учебная математика'
+        wait_for "new earlier row and remapped selected lesson paint together" schedule_frame wire-after-row-shift 800 740 \
+            65x32+115+185@243b55 65x32+115+233@245d67 20,648,182338
+        trace_count 'public-week loading 701 2026-10-05' 3
         xdotool key --clearmodifiers ctrl+q
         wait "$pid"
         pid=
