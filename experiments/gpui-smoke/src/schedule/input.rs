@@ -30,8 +30,8 @@ impl QueryInput {
         }
     }
 
-    pub fn set_alias(&mut self, value: &str, cx: &mut Context<Self>) {
-        self.placeholder = "Название избранного".into();
+    pub fn set_alias(&mut self, value: &str, placeholder: &str, cx: &mut Context<Self>) {
+        self.placeholder = placeholder.to_owned().into();
         self.text = value.to_owned();
         self.anchor = 0;
         self.caret = self.text.len();

@@ -199,8 +199,9 @@ painted() {
 }
 wire_detail_painted() {
     timeout 5s import -silent -window "$wid" "$scratch/frame.png" 2>/dev/null || return 1
-    [[ $(pixel "$scratch/frame.png" 30 645) == 182338 &&
-       $(pixel "$scratch/frame.png" 770 645) == 182338 ]] || return 1
+    # Probe the panel padding, not the lesson text shifted by an offline notice.
+    [[ $(pixel "$scratch/frame.png" 20 640) == 182338 &&
+       $(pixel "$scratch/frame.png" 778 640) == 182338 ]] || return 1
     cp "$scratch/frame.png" "$out/$1"
 }
 
@@ -259,6 +260,26 @@ if (( ${#mode[@]} )); then
         wait_for "the replayed group search" trace_line 'completion all true "01"'
         xdotool key --clearmodifiers Return
         wait_for "a successfully downloaded week" trace_line 'public-week 701 2026-10-05 ready'
+        xdotool key --clearmodifiers Down Return
+        wait_for "open subject details" trace_line 'state schedule 2026-10-05 1:09:20 Учебная математика'
+        xdotool key --clearmodifiers F2
+        wait_for "subject opens its alias editor" trace_line 'subject-alias editing "Учебная математика"'
+        xdotool type --clearmodifiers 'Math'
+        xdotool key --clearmodifiers Return
+        wait_for "subject alias was saved" trace_line 'subject-alias saved "Учебная математика" Some("Math")'
+        wait_for "grid and official lesson details repaint together" wire_detail_painted schedule-wire-subject-alias.png
+        xdotool mousemove --window "$wid" 610 548 click 1
+        wait_for "details button reopens the editor" trace_line 'subject-alias value "Math"'
+        xdotool key --clearmodifiers ctrl+a
+        xdotool type --clearmodifiers 'Pending'
+        xdotool key --clearmodifiers Escape
+        wait_for "cancel returns to lesson details" wire_detail_painted schedule-wire-subject-alias-cancelled.png
+        xdotool key --clearmodifiers F2
+        wait_for "cancel kept the saved name" trace_count 'subject-alias value "Math"' 2
+        xdotool key --clearmodifiers ctrl+a
+        xdotool type --clearmodifiers 'Math Lab'
+        xdotool key --clearmodifiers Return
+        wait_for "saved name can be changed" trace_line 'subject-alias saved "Учебная математика" Some("Math Lab")'
         xdotool key --clearmodifiers --repeat 2 ctrl+r
         wait_for "manual refresh completes on the open week" trace_count 'public-week 701 2026-10-05 ready' 2
         if ! trace_count 'public-week loading 701 2026-10-05' 2; then
@@ -283,6 +304,12 @@ if (( ${#mode[@]} )); then
         wait_for "cached lessons and Retry painted" wire_cache_painted schedule-wire-cache-offline.png
         xdotool key --clearmodifiers Down Return
         wait_for "cached lesson can still open" trace_line 'state schedule 2026-10-05 1:09:20 Учебная математика'
+        wait_for "restored alias and official details paint offline" wire_detail_painted schedule-wire-subject-alias-offline.png
+        xdotool key --clearmodifiers F2
+        wait_for "saved alias survives restarting offline" trace_line 'subject-alias value "Math Lab"'
+        xdotool key --clearmodifiers ctrl+a BackSpace Return
+        wait_for "clearing alias restores ordinary display" trace_line 'subject-alias saved "Учебная математика" None'
+        wait_for "restored ordinary subject name paints" wire_detail_painted schedule-wire-subject-alias-cleared.png
         xdotool mousemove --window "$wid" 345 158 click 1
         wait_for "retry gets the fresh week" trace_line 'public-week 701 2026-10-05 ready'
         xdotool key --clearmodifiers Down Return
