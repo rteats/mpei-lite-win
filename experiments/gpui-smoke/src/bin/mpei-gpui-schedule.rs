@@ -28,7 +28,7 @@ use calendar::Calendar;
 use gpui::{
     App, Application, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels,
     Point, ScrollHandle, Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, rgb, size,
+    prelude::*, px, relative, rgb, size,
 };
 use input::QueryInput;
 use model::{Detail, FixtureSchedule, Slot};
@@ -56,6 +56,7 @@ const TEXT: u32 = 0xe9eff8;
 const MUTED: u32 = 0xa9bad0;
 const TAB_ACTIVE: u32 = 0x365782;
 const OCCUPIED: u32 = 0x243b55;
+const LESSON_PROGRESS: u32 = 0x54ccaa;
 const SELECTED: u32 = 0x245d67;
 const TODAY: u32 = 0x264664;
 
@@ -158,6 +159,39 @@ struct Timetable {
 }
 
 impl Timetable {
+    fn start_timetable_clock(&self, cx: &mut Context<Self>) {
+        let interval = match &self.service {
+            Some(ScheduleService::Public { .. }) => Duration::from_secs(30),
+            Some(ScheduleService::WireReplay(_))
+                if std::env::var_os("MPEI_GPUI_WIRE_PROGRESS_CLOCK").is_some() =>
+            {
+                Duration::from_millis(200)
+            }
+            _ => return,
+        };
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                executor.timer(interval).await;
+                if this
+                    .update(cx, |this, cx| {
+                        if this.active == 0
+                            && !this.search_open
+                            && this.calendar.is_none()
+                            && this.subject_editing.is_none()
+                        {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn trace(&self, event: std::fmt::Arguments<'_>) {
         if let Some(trace) = &self.trace {
             let _ = trace.send(event.to_string());
@@ -1736,16 +1770,23 @@ impl Timetable {
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .child(gutter(time, 47.))
-                    .children(
-                        row.cells
-                            .iter()
-                            .enumerate()
-                            .map(|(day, lessons)| self.cell((row_index, day), lessons, wide, cx)),
-                    )
+                    .children(row.cells.iter().enumerate().map(|(day, lessons)| {
+                        let progress = lessons.iter().find_map(|lesson| {
+                            clock.lesson_progress(week.snapshot.week, day, lesson)
+                        });
+                        self.cell((row_index, day), lessons, wide, progress, cx)
+                    }))
             }))
     }
 
-    fn cell(&self, slot: Slot, lessons: &[Lesson], wide: bool, cx: &mut Context<Self>) -> Div {
+    fn cell(
+        &self,
+        slot: Slot,
+        lessons: &[Lesson],
+        wide: bool,
+        progress: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Some(lesson) = lessons.first() else {
             return column().bg(rgb(BACKGROUND));
         };
@@ -1762,6 +1803,7 @@ impl Timetable {
         column().overflow_hidden().child(
             div()
                 .id(("slot", slot.0 * 7 + slot.1))
+                .relative()
                 .size_full()
                 .bg(rgb(fill))
                 .cursor_pointer()
@@ -1808,6 +1850,17 @@ impl Timetable {
                         .text_color(rgb(MUTED))
                         .child(format!("{}–{}", lesson.start, lesson.end)),
                 )
+                .when_some(progress, |cell, fraction| {
+                    cell.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .h(px(3.))
+                            .w(relative(fraction))
+                            .bg(rgb(LESSON_PROGRESS)),
+                    )
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let previous = this.schedule.detail;
                     this.schedule.open_slot(slot);
@@ -2717,6 +2770,7 @@ fn main() {
                     app.trace_profile();
                     app.begin_refresh(cx);
                     app.begin_public_week(false, cx);
+                    app.start_timetable_clock(cx);
                     if !restored_update
                         && matches!(
                             app.update.as_ref().map(|u| &u.source),
